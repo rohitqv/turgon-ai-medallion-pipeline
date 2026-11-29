@@ -30,7 +30,7 @@ trace:
 	@echo "not yet implemented"
 
 docs:
-	@echo "not yet implemented"
+	docker compose run --rm -p 8080:8080 app python -m pipeline.gold docs
 
 drift-demo:
 	@echo "not yet implemented"

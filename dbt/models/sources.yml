@@ -1,0 +1,21 @@
+version: 2
+
+sources:
+  - name: bronze
+    schema: bronze
+    tables:
+      - name: tickets
+        meta:
+          produced_by: "pipeline/bronze.py"
+          rules: "config/silver_rules.yml"
+  - name: silver
+    schema: silver
+    tables:
+      - name: tickets
+        meta:
+          produced_by: "pipeline/silver/engine.py"
+          rules: "config/silver_rules.yml"
+      - name: tickets_quarantine
+        meta:
+          produced_by: "pipeline/silver/engine.py"
+          rules: "config/silver_rules.yml"

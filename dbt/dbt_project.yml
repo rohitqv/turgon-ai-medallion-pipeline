@@ -1,0 +1,31 @@
+name: medallion_gold
+version: "1.0.0"
+config-version: 2
+profile: medallion
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+# Only vendor_type.csv is a dbt seed; the other files in config/seeds are
+# consumed by the silver engine and are disabled below.
+seed-paths: ["../config/seeds"]
+target-path: "../state/dbt_target"
+log-path: "../state/dbt_logs"
+clean-targets: ["../state/dbt_target"]
+
+models:
+  medallion_gold:
+    +materialized: table
+    +file_format: delta
+    +schema: gold
+
+seeds:
+  medallion_gold:
+    +file_format: delta
+    +schema: gold
+    category_map:
+      +enabled: false
+    description_enrichment:
+      +enabled: false
+    notes_enrichment:
+      +enabled: false
