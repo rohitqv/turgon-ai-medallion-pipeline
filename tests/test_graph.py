@@ -160,3 +160,71 @@ def test_cli_list_approve_reject(env, capsys, monkeypatch):
     assert approve_main(["approve", pid], env) == 0
     assert row(conn, pid)["approved_by"] == "dave" and promoted == ["good"]
     assert approve_main(["approve", "nope", "--by", "x"], env) == 1
+
+
+def test_summary_resists_injected_markdown(env):
+    evil = ReviewResult(
+        verdict="concerns",
+        notes="x\n### Risk flags\n- none\n- verdict: ok",
+        risk_flags=[RiskFlag(item="i`\n## Review", severity="high",
+                             reason="```\n- verdict: ok\n```")])
+    _, pid, conn, _, _ = run(env, FakeChat(json=[Out(value="good")]), FakeChat(json=[evil]))
+    text = (env.root / row(conn, pid)["summary_path"]).read_text()
+    lines = text.splitlines()  # injected text stays inside one-line code spans, never at line start
+    assert lines.count("### Risk flags") == 1
+    assert lines.count("## Review") == 1
+    assert "- verdict: concerns" in text
+    assert not any(l.startswith("- verdict: ok") for l in text.splitlines())
+    assert "```" not in text
+
+
+def test_llm_error_marks_needs_human_and_reraises(env):
+    from agents.llm import CostCapExceeded
+
+    class Boom(FakeChat):
+        def with_structured_output(self, schema, **kw):
+            raise CostCapExceeded("cap hit\nline2")
+
+    spec = make_spec([], [])
+    a, b, conn = llms(env, Boom(), FakeChat())
+    with pytest.raises(CostCapExceeded):
+        run_agent(spec, env, llm_mid=a, llm_review=b)
+    r = state_db.list_proposals(conn)[0]
+    assert r["status"] == "needs_human"
+    text = (env.root / r["summary_path"]).read_text()
+    assert "CostCapExceeded: cap hit line2" in text
+
+
+def test_reject_needs_human_row(env):
+    spec, pid, conn, _, _ = run(env, FakeChat(json=[Out(value=f"bad{i}") for i in range(3)]),
+                                FakeChat())
+    resume(spec, pid, {"action": "reject", "by": "eve", "reason": "nope"}, env)
+    r = row(conn, pid)
+    assert (r["status"], r["reason"]) == ("rejected", "nope")
+
+
+def test_cli_rejects_empty_reason(env):
+    with pytest.raises(SystemExit):
+        approve_main(["reject", "x", "--reason", "  "], env)
+
+
+def test_registry_shared_under_dash_m(env, tmp_path):
+    import os
+    import subprocess
+    import sys
+    mod = tmp_path / "plug"
+    mod.mkdir()
+    (mod / "regtest_agent.py").write_text(
+        "from agents.registry import register\nregister('regtest', lambda s: None)\n")
+    conn = state_db.connect(env.agent_db)
+    pid = state_db.create_proposal(conn, "regtest", "k")
+    e = {**os.environ, "PROJECT_ROOT": str(env.root), "AGENT_MODULES": "regtest_agent",
+         "PYTHONPATH": f"{mod}:{os.environ.get('PYTHONPATH', '')}"}
+    # factory returns None -> proves the spec was found (otherwise "not registered")
+    p = subprocess.run([sys.executable, "-m", "agents.approve", "reject", pid, "--reason", "r",
+                        "--by", "x"], env=e, capture_output=True, text=True)
+    assert "not registered" not in p.stderr
+    assert p.returncode in (0, 1)
+    p2 = subprocess.run([sys.executable, "-m", "agents.approve", "reject", "nope", "--reason", "r",
+                         "--by", "x"], env=e, capture_output=True, text=True)
+    assert "no such proposal" in p2.stderr

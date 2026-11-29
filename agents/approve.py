@@ -4,20 +4,20 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from typing import Callable
 
 from agents import state_db
-from agents.graph import AgentSpec, resume
+from agents.graph import resume
+from agents.registry import AGENT_SPECS, register  # noqa: F401  (re-exported)
 from pipeline.settings import Settings, get_settings
 
-# Filled by the schema (T16), DQ (T17) and gold (T19) agent modules.
-AGENT_SPECS: dict[str, Callable[[Settings], AgentSpec]] = {}
+# Agent modules (T16 schema, T17 DQ, T19 gold) call registry.register() on import.
 
 
 def _load_registrations() -> None:
     """Import agent modules so they register themselves (missing ones are skipped)."""
     import importlib
-    for mod in ("agents.schema_agent", "agents.dq_agent", "agents.gold_agent"):
+    extra = [m for m in os.environ.get("AGENT_MODULES", "").split(",") if m]
+    for mod in ("agents.schema_agent", "agents.dq_agent", "agents.gold_agent", *extra):
         try:
             importlib.import_module(mod)
         except ModuleNotFoundError as e:
@@ -38,6 +38,8 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
     rj.add_argument("--reason", required=True)
     rj.add_argument("--by", default=os.environ.get("APPROVER"))
     args = p.parse_args(argv)
+    if args.cmd == "reject" and not args.reason.strip():
+        p.error("--reason must not be empty")
 
     settings = settings or get_settings()
     conn = state_db.connect(settings.agent_db)

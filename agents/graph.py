@@ -183,19 +183,34 @@ def _config(proposal_id: str) -> dict:
     return {"configurable": {"thread_id": proposal_id}}
 
 
-def _summary_md(proposal_id: str, spec: AgentSpec, state: dict, status: str) -> str:
+def _inline(text, limit: int = 500) -> str:
+    """LLM free text as one inert line: whitespace collapsed, truncated, in a code span."""
+    t = " ".join(str(text).split()).replace("`", "'")
+    if len(t) > limit:
+        t = t[:limit] + "..."
+    return f"`{t}`"
+
+
+def _summary_md(proposal_id: str, spec: AgentSpec, state: dict, status: str,
+                error: str | None = None) -> str:
+    """Fixed layout; structured fields come from validated models, free text goes via _inline."""
     lines = [f"# Proposal {proposal_id}", "", f"- agent: {spec.name}", f"- status: {status}",
              f"- regenerations: {state['attempt']}", ""]
+    if error:
+        lines += ["## Error", "", f"- {_inline(error, 300)}", ""]
+    if state.get("proposal") is not None:
+        lines += ["## Proposal summary", "", f"- {_inline(json.dumps(state['proposal']))}", ""]
     lines += ["## Validator results", ""]
-    lines += [f"- {e}" for e in state["errors"]] if state["errors"] else ["- all checks passed"]
+    lines += [f"- {_inline(e)}" for e in state["errors"]] if state["errors"] else ["- all checks passed"]
     rev = state.get("review")
     lines += ["", "## Review", ""]
     if rev:
-        lines += [f"- verdict: {rev['verdict']}", f"- notes: {rev['notes']}", "", "### Risk flags", ""]
-        lines += [f"- [{f['severity']}] {f['item']}: {f['reason']}" for f in rev["risk_flags"]] \
-            or ["- none"]
+        res = ReviewResult.model_validate(rev)
+        lines += [f"- verdict: {res.verdict}", f"- notes: {_inline(res.notes)}", "", "### Risk flags", ""]
+        lines += [f"- [{f.severity}] item: {_inline(f.item)} reason: {_inline(f.reason)}"
+                  for f in res.risk_flags] or ["- none"]
     else:
-        lines.append("- skipped (validation failed after the maximum regenerations; needs a human)")
+        lines.append("- not available")
     return "\n".join(lines) + "\n"
 
 
@@ -206,16 +221,26 @@ def run_agent(spec: AgentSpec, settings: Settings, *, llm_mid: LLM | None = None
     llm_review = llm_review or LLM("judge", conn, _cap())
     pid = state_db.create_proposal(conn, spec.name, kind)
     graph = build_graph(spec, llm_mid, llm_review, make_checkpointer(settings))
-    graph.invoke({"proposal_id": pid, "context": spec.build_context(), "proposal": None,
-                  "errors": [], "attempt": 0, "review": None, "decision": None}, _config(pid))
+    out_dir = settings.root / "proposals" / spec.name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary = out_dir / f"{pid}.md"
+    try:
+        graph.invoke({"proposal_id": pid, "context": spec.build_context(), "proposal": None,
+                      "errors": [], "attempt": 0, "review": None, "decision": None}, _config(pid))
+    except Exception as e:
+        vals = graph.get_state(_config(pid)).values or {}
+        state = {"attempt": vals.get("attempt", 0), "errors": vals.get("errors", []),
+                 "proposal": vals.get("proposal"), "review": vals.get("review")}
+        summary.write_text(_summary_md(pid, spec, state, "needs_human",
+                                       error=f"{type(e).__name__}: {e}"))
+        state_db.set_proposal(conn, pid, status="needs_human",
+                              summary_path=str(summary.relative_to(settings.root)))
+        raise
     state = graph.get_state(_config(pid)).values
     status = "needs_human" if state["errors"] else "proposed"
     model = spec.output_model.model_validate(state["proposal"])
     suffix, content = spec.render_artifact(model)
-    out_dir = settings.root / "proposals" / spec.name
-    out_dir.mkdir(parents=True, exist_ok=True)
     artifact = out_dir / f"{pid}.{suffix.lstrip('.')}"
-    summary = out_dir / f"{pid}.md"
     artifact.write_text(content)
     summary.write_text(_summary_md(pid, spec, state, status))
     flags = (state.get("review") or {}).get("risk_flags", [])
@@ -231,6 +256,14 @@ def resume(spec: AgentSpec, proposal_id: str, decision: dict, settings: Settings
     if decision.get("action") not in ("approve", "reject"):
         raise ValueError(f"unknown action {decision.get('action')!r}")
     conn = state_db.connect(settings.agent_db)
+    current = next((r for r in state_db.list_proposals(conn) if r["id"] == proposal_id), None)
+    if current is None:
+        raise ValueError(f"no such proposal {proposal_id}")
+    if decision["action"] == "reject" and current["status"] == "needs_human":
+        state_db.set_proposal(conn, proposal_id, status="rejected", approved_by=decision.get("by"),
+                              reason=decision.get("reason"),
+                              decided_at=datetime.now(timezone.utc).isoformat())
+        return
     graph = build_graph(spec, None, None, make_checkpointer(settings))
     if "human_review" not in graph.get_state(_config(proposal_id)).next:
         raise ValueError(f"proposal {proposal_id} is not awaiting a human decision")
