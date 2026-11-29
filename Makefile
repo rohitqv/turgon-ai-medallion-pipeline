@@ -27,7 +27,7 @@ eval:
 	@echo "not yet implemented"
 
 trace:
-	@echo "not yet implemented"
+	$(RUN) python -m pipeline.trace $(ticket)
 
 docs:
 	docker compose run --rm -p 8080:8080 app python -m pipeline.gold docs
