@@ -60,7 +60,7 @@ class Responder:
                 text = messages[-1].content
                 with outer.lock:
                     outer.prompts.append(text)
-                keys = re.findall(r'<item key="([^"]*)">', text)
+                keys = re.findall(r'<item key="([^"]*)">', text.split("## Items")[-1])
                 fields = set(schema.model_fields["items"].annotation.__args__[0].model_fields)
                 items = [outer.fn(fields, k) for k in keys]
                 return {"raw": AIMessage(content="{}"), "parsed": schema.model_validate({"items": items}),
@@ -164,7 +164,7 @@ def test_changing_existing_mapping_always_queued(spark, env):
 
 def test_description_keys_match_silver_and_pii_not_sent(spark, env):
     st, conn = env
-    desc = "Lisa Chen says sink leaks, call lisa.chen@example.com or +1 415 555 0199"
+    desc = "Lisa Chen says sink leaks in the lobby on floor 2, call lisa.chen@example.com or +1 415 555 0199"
     make_bronze(spark, [("Plumbing", desc, "n", "Lisa Chen")])
     rep, chat = run("description", spark, st, conn, cat_answer())
     sent = "\n".join(chat.prompts)
@@ -275,3 +275,110 @@ def test_propose_taxonomy_writes_artifact_and_approval(spark, env):
     C.approve_taxonomy(conn, pid, st, by="rohit")
     assert yaml.safe_load((st.config_dir / "labels.yml").read_text())["categories"][0]["name"] == "Plumbing"
     assert state_db.list_proposals(conn, "approved")
+
+
+def test_braces_in_ticket_text_do_not_crash(spark, env):
+    st, conn = env
+    make_bronze(spark, [("Plumbing", "leak {{name}} in lobby floor 2", "n", "x")])
+    rep, chat = run("description", spark, st, conn, cat_answer())
+    assert "{{" not in chat.prompts[0].split("## Items")[1] and rep.n_distinct == 1
+
+
+@pytest.mark.parametrize("bad", ["=HYPERLINK(\"http://x\")", "somewhere else", "x" * 50])
+def test_free_text_field_validated_and_queued(spark, env, bad):
+    st, conn = env
+    make_bronze(spark, [("Plumbing", "leak in the lobby on floor 2", "n", "x")])
+
+    def fn(fields, key):
+        d = cat_answer()(fields, key)
+        d["location_area"] = bad
+        return d
+    rep, _ = run("description", spark, st, conn, fn)
+    assert (rep.n_auto, rep.n_queued) == (0, 1)
+    q = list(csv.DictReader((st.root / "proposals/classify/queue_description.csv").open()))
+    assert '"location_area": null' in q[0]["proposed"] and '"location_floor": "2"' in q[0]["proposed"]
+
+
+def test_queue_csv_formula_guard_round_trip(spark, env):
+    st, conn = env
+    make_bronze(spark, [("-1 plumbing", "d", "n", "x")])
+    run("category", spark, st, conn, cat_answer(conf=0.5))
+    path = st.root / "proposals/classify/queue_category.csv"
+    raw = list(csv.DictReader(path.open()))
+    assert raw[0]["key"] == "'-1 plumbing" and raw[0]["text"] == "'-1 plumbing"
+    raw[0]["decision"] = "approve"
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(raw[0]))
+        w.writeheader()
+        w.writerows(raw)
+    assert C.apply_queue(path, conn, "me", labels=C.load_labels(st)) == 1
+    assert conn.execute("select raw_value from category_map").fetchone()[0] == "-1 plumbing"
+    raw[0]["decision"] = "'=Electrical"
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(raw[0]))
+        w.writeheader()
+        w.writerows(raw)
+    with pytest.raises(ValueError):  # unfenced to "=Electrical": not a label
+        C.apply_queue(path, conn, "me", labels=C.load_labels(st))
+
+
+def test_agent_view_has_no_lineage_after_classify(spark, env):
+    st, conn = env
+    make_bronze(spark, [("Plumbing", "d", "n", "x")])
+    run("category", spark, st, conn, cat_answer())
+    assert not [c for c in spark.table("bronze_agent").columns if c.startswith("_")]
+
+
+def test_batch_failure_not_auto_approved(spark, env):
+    st, conn = env
+    make_bronze(spark, [("Plumbing", "d", "n", "x")])
+
+    def boom(fields, key):
+        raise RuntimeError("boom")
+    with pytest.raises(Exception):
+        run("category", spark, st, conn, boom)
+    p = state_db.list_proposals(conn)[-1]
+    assert p["status"] == "needs_human" and p["approved_by"] is None and p["reason"]
+
+
+def test_omitted_and_duplicate_items(spark, env):
+    st, conn = env
+    make_bronze(spark, [("Plumbing", "d", "n", "x"), ("HVAC", "d", "n", "x")])
+    seen = []
+
+    def fn(fields, key):
+        return cat_answer()(fields, key)
+
+    chat = Responder(fn)
+    orig = chat.with_structured_output
+
+    def wso(schema, **kw):
+        inner = orig(schema, **kw)
+
+        class _S:
+            def invoke(self, m):
+                out = inner.invoke(m)
+                items = out["parsed"].items
+                out["parsed"] = schema.model_validate({"items": [i.model_dump() for i in (items[0], items[0])]})
+                return out
+        return _S()
+    chat.with_structured_output = wso
+    llm = LLM("cheap", conn, 5.0, chat_factory=lambda m: chat)
+    rep = C.classify("category", spark, llm, conn, st)
+    assert (rep.n_auto, rep.n_omitted) == (1, 1)
+
+
+def test_seeds_actually_join_in_silver(spark, env):
+    from pipeline.silver.engine import resolve_aliases
+    from pipeline.silver.enrich import entity_values, join_enrichments, load_seeds
+    st, conn = env
+    make_bronze(spark, [("Plumbing", "water leak in the lobby on floor 2", "Called vendor 3 times", "Lisa Chen"),
+                        ("HVAC", "AC out in lobby floor 2", "called vendor 9 times", "Bob Ray")])
+    run("description", spark, st, conn, cat_answer())
+    run("notes", spark, st, conn, cat_answer("pending_vendor"))
+    C.export_seeds(conn, st.seeds_dir)
+    df = resolve_aliases(spark.table(SRC), CONTRACT)
+    out = join_enrichments(df, CONTRACT, load_seeds(spark, st.seeds_dir), entity_values(df, CONTRACT))
+    rows = out.collect()
+    assert len(rows) == 2 and all(r["enrichment_status"] == "complete" for r in rows)
+    assert all(r["inferred_category"] and r["notes_implied_status"] == "pending_vendor" for r in rows)

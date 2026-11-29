@@ -20,7 +20,10 @@ import csv
 import html
 import json
 import logging
+import os
+import re
 import sys
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +35,8 @@ from pydantic import BaseModel
 from pyspark.sql import functions as F
 
 from agents import state_db
-from agents.profiler import masked_bronze, resolve_pii
+from agents.graph import _cap
+from agents.profiler import VIEW, masked_bronze, resolve_pii
 from agents.render import load_prompt, render
 from pipeline.silver.contracts import SchemaContract, load_contract
 from pipeline.silver.engine import resolve_aliases
@@ -145,6 +149,7 @@ class ClassifyReport:
     n_auto: int = 0
     n_queued: int = 0
     n_rejected_label: int = 0
+    n_omitted: int = 0
     cost_usd: float = 0.0
 
 
@@ -158,10 +163,20 @@ def load_labels(settings) -> Labels:
 
 
 # -- prompts --------------------------------------------------------------------------------
+def _braces(s: str) -> str:
+    """Neutralise `{`/`}` so ticket text can never form a `{{token}}` that render() would reject."""
+    return s.replace("{", "&#123;").replace("}", "&#125;")
+
+
+def esc_key(key: str) -> str:
+    return _braces(html.escape(key, quote=True))
+
+
 def render_items(items: list[Item]) -> str:
-    """Items as data: `<`, `>`, `&` (and quotes in the key) are escaped, so no item can close its tag."""
+    """Items as data: `<`, `>`, `&`, braces (and quotes in the key) are escaped, so no item can
+    close its tag or inject a template placeholder."""
     return "\n".join(
-        f'<item key="{html.escape(i.key, quote=True)}">{html.escape(i.text[:MAX_TEXT_CHARS], quote=False)}</item>'
+        f'<item key="{esc_key(i.key)}">{_braces(html.escape(i.text[:MAX_TEXT_CHARS], quote=False))}</item>'
         for i in items)
 
 
@@ -200,7 +215,8 @@ def distinct_items(spark, settings, task: Task) -> list[Item]:
     pii, free = resolve_pii(cfg / CONTRACT_FILE, None)
     raw = resolve_aliases(spark.table(BRONZE_TABLE), contract)
     ev = entity_values(raw, contract)
-    masked = resolve_aliases(masked_bronze(spark, pii, BRONZE_TABLE, text_columns=free, keep_lineage=LINEAGE), contract)
+    masked_bronze_df = masked_bronze(spark, pii, BRONZE_TABLE, text_columns=free, keep_lineage=LINEAGE)
+    masked = resolve_aliases(masked_bronze_df, contract)
     src, msk = F.col(column), F.col(column)
     if kind == "normalized":
         key, text, tmpl = normalize_text_col(src), normalize_text_col(msk), F.lit(None).cast("string")
@@ -211,8 +227,11 @@ def distinct_items(spark, settings, task: Task) -> list[Item]:
     lin = list(LINEAGE)
     left = raw.where(normalize_text_col(src) != "").select(*lin, key.alias("_k"))
     right = masked.select(*lin, text.alias("_t"), tmpl.alias("_tm"))
-    rows = (left.join(right, lin).where(F.col("_k").isNotNull())
-            .groupBy("_k").agg(F.min("_t").alias("_t"), F.min("_tm").alias("_tm")).collect())
+    try:
+        rows = (left.join(right, lin).where(F.col("_k").isNotNull())
+                .groupBy("_k").agg(F.min("_t").alias("_t"), F.min("_tm").alias("_tm")).collect())
+    finally:  # the shared agent view must not keep lineage columns
+        masked_bronze_df.drop(*LINEAGE).createOrReplaceTempView(VIEW)
     items = []
     for r in sorted(rows, key=lambda r: r["_k"]):
         if kind == "normalized" and r["_t"] != r["_k"]:
@@ -251,6 +270,27 @@ def _payload(task: Task, out: BaseModel, item: Item) -> dict:
     return p
 
 
+FREE_TEXT_MAX = 40
+_FREE_TEXT_OK = re.compile(r"[A-Za-z0-9 .,'/&-]+")
+FREE_TEXT_FIELDS = {"description": ("location_floor", "location_area")}
+
+
+def _sanitize_free_text(task: Task, payload: dict, source: str) -> bool:
+    """Null every free-text field that is too long, has odd characters or is not in the source
+    text. Returns True if any was nulled (the item must then be queued)."""
+    nulled = False
+    low = source.lower()
+    for f in FREE_TEXT_FIELDS.get(task, ()):
+        v = payload.get(f)
+        if v is None:
+            continue
+        v = str(v)
+        if len(v) > FREE_TEXT_MAX or not _FREE_TEXT_OK.fullmatch(v) or v.lower() not in low:
+            payload[f] = None
+            nulled = True
+    return nulled
+
+
 def _in_set(task: Task, labels: Labels, payload: dict) -> bool:
     return all(payload.get(f) in allowed for f, allowed in labels.allowed(task).items())
 
@@ -260,12 +300,26 @@ def queue_path(settings, task: Task) -> Path:
     return Path(settings.root) / "proposals" / "classify" / f"queue_{task}.csv"
 
 
+_FORMULA = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _fence(v) -> str:
+    """CSV formula-injection guard: prefix a risky leading char with `'`."""
+    v = "" if v is None else str(v)
+    return "'" + v if v.startswith(_FORMULA) else v
+
+
+def _unfence(v: str) -> str:
+    return v[1:] if v.startswith("'") and v[1:2] and v[1] in "=+-@\t\r" else v
+
+
 def _write_queue(path: Path, new: list[dict], settled: set[str]) -> None:
     """Merge new rows over still-undecided older rows (decided or already-stored keys drop out)."""
     old = []
     if path.exists():
         with path.open(newline="", encoding="utf-8") as f:
-            old = [r for r in csv.DictReader(f) if not r["decision"] and r["key"] not in settled]
+            old = [{k: _unfence(v or "") for k, v in r.items()} for r in csv.DictReader(f)]
+        old = [r for r in old if not r["decision"] and r["key"] not in settled]
     merged = {r["key"]: r for r in old}
     merged.update({r["key"]: r for r in new})
     if not merged:
@@ -274,14 +328,14 @@ def _write_queue(path: Path, new: list[dict], settled: set[str]) -> None:
     with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=QUEUE_FIELDS, lineterminator="\n")
         w.writeheader()
-        w.writerows(merged[k] for k in sorted(merged))
+        w.writerows({f: _fence(merged[k][f]) for f in QUEUE_FIELDS} for k in sorted(merged))
 
 
 def apply_queue(path: Path, conn, by: str, labels: Labels | None = None) -> int:
     """Ingest a filled queue CSV: `approve` stores the proposal, a label stores that label
     instead (validated against `labels`), `reject`/empty store nothing. Returns rows stored."""
     with Path(path).open(newline="", encoding="utf-8") as f:
-        rows = list(csv.DictReader(f))
+        rows = [{k: _unfence(v or "") for k, v in r.items()} for r in csv.DictReader(f)]
     plan = []
     for r in rows:
         d = (r["decision"] or "").strip()
@@ -333,9 +387,14 @@ def classify(task: Task, spark, llm, conn, settings, batch_size: int = 50, max_w
                 error = error or e
                 continue
             rep.n_called += 1
-            by_key = {html.escape(i.key, quote=True): i for i in batch}
+            by_key = {esc_key(i.key): i for i in batch}
+            seen: set[str] = set()
             for out in res.items:
                 item = by_key.get(out.key)
+                if item is not None and item.key in seen:
+                    continue  # duplicate key in one response: first answer wins
+                if item is not None:
+                    seen.add(item.key)
                 if item is None:
                     log.warning("model returned an unknown item key; ignored")
                     continue
@@ -345,20 +404,28 @@ def classify(task: Task, spark, llm, conn, settings, batch_size: int = 50, max_w
                     log.warning("task=%s: label outside the label set or bad confidence; rejected (key=%s)",
                                 task, item.key[:16])
                     continue
+                sanitized = _sanitize_free_text(task, payload, item.text)
                 current = existing.get(item.key)
                 if current is not None and current == payload:
                     rep.n_cached += 1
                     continue
-                if current is None and out.confidence >= AUTO_APPROVE_MIN:
+                if current is None and out.confidence >= AUTO_APPROVE_MIN and not sanitized:
                     _store(conn, task, item.key, payload, out.confidence, "auto")
                     rep.n_auto += 1
                     continue
-                reason = "changes existing mapping" if current is not None else f"confidence below {AUTO_APPROVE_MIN}"
+                reason = ("changes existing mapping" if current is not None
+                          else "free-text field failed validation (nulled)" if sanitized
+                          else f"confidence below {AUTO_APPROVE_MIN}")
                 queued.append({"task": task, "key": item.key, "text": item.text,
                                "proposed": json.dumps(payload, sort_keys=True), "confidence": out.confidence,
                                "current": json.dumps(current, sort_keys=True) if current is not None else "",
                                "reason": reason, "decision": ""})
                 rep.n_queued += 1
+            omitted = len(batch) - len(seen)
+            if omitted:
+                rep.n_omitted += omitted
+                log.warning("task=%s: model omitted %d item(s); they stay unclassified until the next run",
+                            task, omitted)
     if task == "category":  # the queue's `current` for categories is just the label
         for q in queued:
             if q["current"]:
@@ -366,11 +433,12 @@ def classify(task: Task, spark, llm, conn, settings, batch_size: int = 50, max_w
     stored = set(_existing(conn, task)) if not refresh else set()
     _write_queue(queue_path(settings, task), queued, stored)
     rep.cost_usd = state_db.run_cost(conn, pid)
+    if error:
+        state_db.set_proposal(conn, pid, status="needs_human", reason=f"batch failed: {type(error).__name__}")
+        raise error
     state_db.set_proposal(conn, pid, status="needs_human" if rep.n_queued else "approved",
                           approved_by=None if rep.n_queued else "auto",
                           summary_path=str(queue_path(settings, task)) if rep.n_queued else None)
-    if error:
-        raise error
     return rep
 
 
@@ -401,7 +469,6 @@ def approve_taxonomy(conn, proposal_id: str, settings, by: str) -> Path:
         raise ValueError(f"{proposal_id} is not a pending taxonomy proposal")
     out = Path(settings.config_dir) / LABELS_FILE
     out.write_text(Path(prop["artifact_path"]).read_text(encoding="utf-8"), encoding="utf-8")
-    from datetime import datetime, timezone
     state_db.set_proposal(conn, proposal_id, status="approved", approved_by=by,
                           decided_at=datetime.now(timezone.utc).isoformat())
     return out
@@ -459,14 +526,14 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     conn = state_db.connect(settings.agent_db)
     if args.cmd in ("taxonomy", "run"):
-        llm = LLM("cheap", conn, cost_cap_usd=float(__import__("os").environ.get("LLM_COST_CAP_USD", "1.0")))
+        llm = LLM("cheap", conn, cost_cap_usd=_cap())
         spark = LazySpark(settings, "classify_agent")
         if args.cmd == "taxonomy":
             print(propose_taxonomy(spark, llm, conn, settings))
         else:
             print(classify(args.task, spark, llm, conn, settings, refresh=args.refresh))
     elif args.cmd == "approve-taxonomy":
-        print(approve_taxonomy(conn, args.id, settings, by=__import__("os").environ.get("USER", "human")))
+        print(approve_taxonomy(conn, args.id, settings, by=os.environ.get("USER", "human")))
     else:
         n = apply_queue(Path(args.file), conn, args.by, labels=load_labels(settings))
         export_seeds(conn, settings.seeds_dir)
