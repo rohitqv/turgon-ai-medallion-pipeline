@@ -90,6 +90,7 @@ def test_guard_rejects_other_tables(sql):
         "SELECT * FROM bronze_agent;",
         "SELECT status, count(*) c, substr(note, 1, 5), regexp_replace(note, 'a', 'b'), cast(cost AS int) FROM bronze_agent GROUP BY status, note, cost HAVING count(*) > 0 ORDER BY c DESC",
         "SELECT a.ticket_id FROM bronze_agent a JOIN bronze_agent b ON a.ticket_id = b.ticket_id",
+        "SELECT a.ticket_id FROM bronze_agent a JOIN bronze_agent b ON A.ticket_id = b.ticket_id",
         "SELECT a.ticket_id FROM bronze_agent a LEFT JOIN bronze_agent b ON (a.ticket_id = b.ticket_id AND a.status <> b.status)",
         "SELECT year(created_at), month(created_at), to_timestamp(created_at, 'yyyy-MM-dd'), to_date(created_at), "
         "date_format(created_at, 'yyyy'), datediff(created_at, created_at), approx_count_distinct(status), "
@@ -124,6 +125,11 @@ BYPASSES = [
     "SELECT count(*) FROM bronze_agent a LEFT JOIN bronze_agent b ON TRUE OR a.ticket_id = b.ticket_id",
     "SELECT count(*) FROM bronze_agent a JOIN bronze_agent b ON a.status IS NOT NULL",
     "SELECT count(*) FROM bronze_agent a JOIN bronze_agent b ON a.ticket_id = b.ticket_id JOIN bronze_agent c ON c.status = c.status",
+    # alias comparison is case-insensitive in Spark
+    "SELECT count(*) FROM bronze_agent a JOIN bronze_agent b ON B.ticket_id = b.ticket_id JOIN bronze_agent c ON C.ticket_id = c.ticket_id",
+    "SELECT count(*) FROM bronze_agent a JOIN bronze_agent b ON `B`.ticket_id = b.ticket_id",
+    "SELECT count(*) FROM bronze_agent a JOIN bronze_agent B ON b.ticket_id = B.ticket_id",
+    "SELECT count(*) FROM bronze_agent a JOIN bronze_agent b ON z.ticket_id = b.ticket_id",
     # Spark variable substitution exfiltrates env / system properties
     "SELECT '${env:PATH}' AS x FROM bronze_agent",
     "SELECT * FROM bronze_agent WHERE note = '${system:user.name}'",

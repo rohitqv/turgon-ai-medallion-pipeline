@@ -34,6 +34,7 @@ from pipeline.silver.rule_types import RULE_TYPES, RuleContext, is_null_token, r
 
 T = TypeVar("T")
 SUBST_CONF = "spark.sql.variable.substitute"
+_TOOL_LOCK = threading.Lock()
 ALLOWED_TABLES = frozenset({"bronze_agent"})
 MAX_ROWS = 50
 MAX_CHARS = 4000
@@ -94,7 +95,7 @@ def _conjuncts(e: exp.Expression) -> list[exp.Expression]:
     return [e]
 
 
-def _check_join(join: exp.Join) -> None:
+def _check_join(join: exp.Join, scope: set[str]) -> None:
     """Every join needs an equality between a column of the joined side and a column of another
     side (qualified by table alias); a top-level OR or any non-equi-only ON is a cartesian risk."""
     msg = "joins need an ON a.x = b.y equality between two different table aliases (no cartesian/CROSS/OR joins)"
@@ -110,11 +111,12 @@ def _check_join(join: exp.Join) -> None:
         top = top.this
     if isinstance(top, exp.Or):
         raise ToolGuardError(msg)
-    right = join.this.alias_or_name
+    right = join.this.alias_or_name.lower()  # Spark resolves qualifiers case-insensitively
     for c in _conjuncts(on):
         if isinstance(c, exp.EQ) and isinstance(c.this, exp.Column) and isinstance(c.expression, exp.Column):
-            l, r = c.this.table, c.expression.table
-            if l and r and l != r and right in (l, r):
+            l, r = c.this.table.lower(), c.expression.table.lower()
+            other = r if l == right else l if r == right else None
+            if other and other != right and other in scope:  # other side must already be in scope
                 return
     raise ToolGuardError(msg)
 
@@ -137,9 +139,13 @@ def _check_tree(root: exp.Expression) -> None:
         if isinstance(node, exp.Table):
             if not isinstance(node.this, exp.Identifier) or node.db or node.catalog or node.name.lower() not in ALLOWED_TABLES:
                 raise ToolGuardError(f"table {node.sql(dialect='spark')!r} is not allowed: query only {sorted(ALLOWED_TABLES)}")
-        if isinstance(node, exp.Join):
-            joins += 1
-            _check_join(node)
+        if isinstance(node, exp.Select) and node.args.get("joins"):
+            frm = node.args.get("from")
+            scope = {frm.this.alias_or_name.lower()} if frm is not None and frm.this is not None else set()
+            for j in node.args["joins"]:
+                joins += 1
+                _check_join(j, scope)
+                scope.add(j.this.alias_or_name.lower())
     if joins > MAX_JOINS:
         raise ToolGuardError(f"at most {MAX_JOINS} joins are allowed")
 
@@ -207,22 +213,23 @@ def _with_timeout(spark: SparkSession, fn: Callable[[], T], seconds: float, what
     timer.daemon = True
     # Spark expands ${env:X}/${system:X} inside SQL text before parsing: off while agent tools run
     # (guard_select also rejects '${'); restored in `finally`.
-    prev_subst = spark.conf.get(SUBST_CONF, "true")
-    spark.conf.set(SUBST_CONF, "false")
-    sc.setJobGroup(group, "agent read-only tool", interruptOnCancel=True)
-    timer.start()
-    try:
-        return fn()
-    except Exception as e:
-        if fired.is_set():
-            raise ToolGuardError(f"{what} timed out after {seconds:g}s") from e
-        raise
-    finally:
-        timer.cancel()
-        spark.conf.set(SUBST_CONF, prev_subst)
-        sc.setLocalProperty("spark.jobGroup.id", None)
-        sc.setLocalProperty("spark.job.description", None)
-        sc.setLocalProperty("spark.job.interruptOnCancel", None)
+    with _TOOL_LOCK:  # conf + job group are session-global: serialize tool executions
+        prev_subst = spark.conf.get(SUBST_CONF, "true")
+        try:
+            spark.conf.set(SUBST_CONF, "false")
+            sc.setJobGroup(group, "agent read-only tool", interruptOnCancel=True)
+            timer.start()
+            return fn()
+        except Exception as e:
+            if fired.is_set():
+                raise ToolGuardError(f"{what} timed out after {seconds:g}s") from e
+            raise
+        finally:
+            timer.cancel()
+            spark.conf.set(SUBST_CONF, prev_subst)
+            sc.setLocalProperty("spark.jobGroup.id", None)
+            sc.setLocalProperty("spark.job.description", None)
+            sc.setLocalProperty("spark.job.interruptOnCancel", None)
 
 
 def _collect_sql(spark: SparkSession, sql: str) -> tuple[list[str], list]:
