@@ -262,3 +262,13 @@ def test_unknown_timestamp_validated_on_unmasked_candidate(spark, cfg_settings, 
     bad = [*contract().columns, col("opened", "timestamp", "timestamp", formats=["yyyy-MM-dd"], required=False)]
     assert any("opened" in e for e in spec.validate(proposal(contract(version=2, cols=bad))))
     spark.catalog.dropTempView("bronze_agent")
+
+
+def test_drift_context_drops_raw_candidate_view_but_keeps_masked_view(spark, cfg_settings):
+    save_contract(contract(), cfg_settings.config_dir / "silver_schema.yml")
+    cand = cfg_settings.root / "drop.csv"
+    cand.write_text("ticket_id,created_at,cost,status,submitted_by\nT1,01/20/2024,$1,Open,Ann Lee\n")
+    S.schema_spec(cfg_settings, "drift", DriftReport(), cand).build_context()
+    assert not spark.catalog.tableExists("bronze_candidate")  # raw, unmasked view must not linger
+    assert spark.table("bronze_agent").count() == 1  # the masked view still works
+    spark.catalog.dropTempView("bronze_agent")

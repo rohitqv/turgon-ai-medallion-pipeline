@@ -45,9 +45,16 @@ _QUERY_TRANSFORM = getattr(exp, "QueryTransform", None)
 _ROOTS = (exp.Select, exp.Union, exp.Intersect, exp.Except)
 
 
-def _jinja_errors(sql: str) -> tuple[list[str], str]:
-    """Check every opener against the allowlist; return (errors, sql with calls replaced)."""
+def _jinja_errors(sql: str) -> tuple[list[str], str, set[str]]:
+    """Check every opener against the allowlist; return (errors, sql with calls replaced, the exact
+    placeholder table names produced). Placeholders are substituted without padding: the adjacency
+    check guarantees the neighbouring characters cannot change tokenization."""
     errs: list[str] = []
+    placeholders: set[str] = set()
+    if "${" in sql:
+        errs.append("'${' (Spark variable substitution) is not allowed")
+    if re.search(r"__(ref|src)__", sql, re.I):
+        errs.append("placeholder-like names (__ref__/__src__) are reserved")
     if re.search(r"\[\[|\[%", sql):
         errs.append("found [[ or [% delimiters: write dbt calls with real double curly braces")
     out: list[str] = []
@@ -65,21 +72,58 @@ def _jinja_errors(sql: str) -> tuple[list[str], str]:
             continue
         if kind == "src" and hit.group(3) not in SOURCE_TABLES:
             errs.append(f"source table {hit.group(3)!r} is not allowed; use one of {sorted(SOURCE_TABLES)}")
+        before = sql[m.start() - 1] if m.start() else " "
+        after = sql[hit.end()] if hit.end() < len(sql) else " "
+        if re.match(r"[\w$`.\"']", before) or re.match(r"[\w$`.\"']", after):
+            errs.append("a dbt call must be separated from neighbouring text by whitespace or punctuation "
+                        "(no suffix/prefix concatenation, no quoting around it)")
+            continue
         if kind == "ref":
-            rep = f" __ref__{hit.group(2)} "
+            rep = f"__ref__{hit.group(2)}"
+            placeholders.add(rep)
         elif kind == "src":
-            rep = f" __src__{hit.group(3)} "
+            rep = f"__src__{hit.group(3)}"
+            placeholders.add(rep)
         else:
             col = hit.group(2)
-            rep = f" sha2(cast(coalesce({col}, 'u') as string), 256) "
+            rep = f"sha2(cast(coalesce({col}, 'u') as string), 256)"
         out.append(sql[i:m.start()])
         out.append(rep)
         i = hit.end()
     out.append(sql[i:])
-    return sorted(set(errs)), "".join(out)
+    return sorted(set(errs)), "".join(out), placeholders
 
 
-def _ast_errors(sql: str, pii: set[str]) -> list[str]:
+_NILADIC = frozenset({"user", "current_user", "session_user", "current_database", "current_catalog",
+                      "current_schema", "input_file_name"})
+
+
+def _scope_errors(node: exp.Expression, visible: frozenset[str], placeholders: set[str], errs: set[str]) -> None:
+    """Scope-aware table check: a CTE is visible to later CTEs and to its own statement body only,
+    never to itself or earlier CTEs (those would resolve to the catalog / session views)."""
+    with_ = node.args.get("with") if isinstance(node, exp.Expression) else None
+    vis = visible
+    if with_ is not None:
+        if with_.args.get("recursive"):
+            errs.add("recursive CTEs are not allowed")
+        for cte in with_.expressions:
+            _scope_errors(cte.this, vis, placeholders, errs)
+            vis = vis | {cte.alias.lower()}
+    if isinstance(node, exp.Table):
+        name = node.name
+        ok = isinstance(node.this, exp.Identifier) and not node.db and not node.catalog and (
+            name in placeholders or name.lower() in vis)
+        if not ok:
+            errs.add("tables must come from ref()/source() (or an earlier CTE visible in scope)")
+    for key, val in node.args.items():
+        if key == "with":
+            continue
+        for child in (val if isinstance(val, list) else [val]):
+            if isinstance(child, exp.Expression):
+                _scope_errors(child, vis, placeholders, errs)
+
+
+def _ast_errors(sql: str, pii: set[str], placeholders: set[str]) -> list[str]:
     try:
         if any(t.token_type == TokenType.SEMICOLON for t in sqlglot.tokenize(sql, read="spark")):
             return ["must be a single statement (no semicolons)"]
@@ -93,19 +137,17 @@ def _ast_errors(sql: str, pii: set[str]) -> list[str]:
     root = stmts[0]
     if not isinstance(root, _ROOTS):
         return [f"must be a SELECT/UNION/WITH..SELECT, got {type(root).__name__}"]
-    ctes = {c.alias.lower() for c in root.find_all(exp.CTE)}
     errs: set[str] = set()
+    _scope_errors(root, frozenset(), placeholders, errs)
     for node in root.walk():
         if isinstance(node, _BAD_NODES) or (_QUERY_TRANSFORM and isinstance(node, _QUERY_TRANSFORM)):
             errs.add(f"{type(node).__name__} is not allowed")
         if isinstance(node, exp.Star) and not isinstance(node.parent, exp.Count):
             errs.add("wildcard * is only allowed inside count(*); list columns explicitly")
-        if isinstance(node, exp.Table):
-            name = node.name.lower()
-            ok = isinstance(node.this, exp.Identifier) and not node.db and not node.catalog and (
-                name.startswith(("__ref__", "__src__")) or name in ctes)
-            if not ok:
-                errs.add("tables must come from ref()/source() (or a CTE of this statement)")
+        if isinstance(node, exp.TableAlias) and node.args.get("columns"):
+            errs.add("column lists on table/CTE aliases are not allowed (positional renames hide columns)")
+        if isinstance(node, exp.Column) and not node.table and node.name.lower() in _NILADIC:
+            errs.add(f"{node.name.lower()} is not allowed")
         if isinstance(node, exp.Dot) and any(isinstance(n, exp.Func) for n in (node.this, node.expression)):
             errs.add("qualified function calls are not allowed")
         if isinstance(node, exp.Func) and not isinstance(node, _OPERATOR_FUNC_CLASSES):
@@ -122,12 +164,12 @@ def sql_errors(name: str, sql: str, pii: list[str]) -> list[str]:
     if not sql.strip():
         return [f"{p} sql is empty"]
     lowered = {n.lower() for n in pii}
-    errs = [f"{p} {e}" for e in _jinja_errors(sql)[0]]
-    if errs:
-        return errs  # do not even parse text that still holds unallowed Jinja
-    _, text = _jinja_errors(sql)
+    jerrs, text, placeholders = _jinja_errors(sql)
+    if jerrs:
+        return [f"{p} {e}" for e in jerrs]  # do not even parse text that still holds unallowed Jinja
+    errs: list[str] = []
     flat = text.replace("`", "")
     if RAW_PREFIX.search(flat) or re.search(r"`[^`]*/[^`]*`", text):
         errs.append(f"{p} references a raw table schema or file path; use ref()/source() only")
-    errs += [f"{p} {e}" for e in _ast_errors(text, lowered)]
+    errs += [f"{p} {e}" for e in _ast_errors(text, lowered, placeholders)]
     return errs

@@ -9,6 +9,9 @@ from pyspark.sql import SparkSession
 from pipeline.settings import Settings
 
 
+SUBST_CONF = "spark.sql.variable.substitute"
+
+
 @dataclass
 class DbtRunResult:
     success: bool
@@ -17,7 +20,7 @@ class DbtRunResult:
 
 def run_dbt(spark: SparkSession, settings: Settings, args: list[str]) -> DbtRunResult:
     """Invoke dbt with `args`; the `session` method reuses `spark` via getOrCreate."""
-    del spark  # the active session is picked up by dbt-spark's session method
+    # dbt-spark's `session` method picks up the active session; `spark` is used only for its conf.
     dbt_dir = str(settings.dbt_dir)
     full = [
         *args,
@@ -26,7 +29,13 @@ def run_dbt(spark: SparkSession, settings: Settings, args: list[str]) -> DbtRunR
         "--target-path", str(settings.state_dir / "dbt_target"),
         "--log-path", str(settings.state_dir / "dbt_logs"),
     ]
-    res = dbtRunner().invoke(full)
+    # Spark expands `${env:NAME}` in SQL text by default; model SQL is LLM-written, so never allow it.
+    prev = spark.conf.get(SUBST_CONF, "true")
+    spark.conf.set(SUBST_CONF, "false")
+    try:
+        res = dbtRunner().invoke(full)
+    finally:
+        spark.conf.set(SUBST_CONF, prev)
     failures: list[str] = []
     if res.exception is not None:
         failures.append(str(res.exception))

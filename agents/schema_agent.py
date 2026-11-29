@@ -150,6 +150,9 @@ def _context(settings: Settings, mode: str, drift: DriftReport | None, candidate
         raise ValueError(
             f"candidate lacks a PII column ({e}): if it was renamed, add the new header as an alias of that "
             f"column in config/silver_schema.yml first; if it was removed, mark it required: false") from e
+    finally:
+        if mode == "drift":  # the raw, unmasked candidate view must not outlive the masked view built from it
+            spark.catalog.dropTempView(CANDIDATE_VIEW)
     ctx = {
         "profile": profile(spark).model_dump_json(indent=2),
         "semantic_types": ", ".join(get_args(SemanticType)),

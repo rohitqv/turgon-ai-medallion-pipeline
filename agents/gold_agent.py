@@ -139,6 +139,30 @@ def _both_test_keys(d: dict) -> list:
     return out
 
 
+def _strings(obj):
+    """Every string key and value of a loaded YAML document, recursively (YAML escapes are decoded)."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _strings(k)
+            yield from _strings(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _strings(v)
+
+
+def _string_errors(text: str, pii: list[str]) -> list[str]:
+    errs = []
+    if _JINJA.search(text) or "[[" in text or "[%" in text:
+        errs.append("schema_yml: Jinja or [[ / [% delimiters are not allowed in any string")
+    if "${" in text:
+        errs.append("schema_yml: '${' (Spark variable substitution) is not allowed in any string")
+    if _mentions_pii(text, pii):
+        errs.append("schema_yml: a string references a PII column")
+    return errs
+
+
 def _yaml_errors(p: GoldProposal, pii: list[str], refs: set[str]) -> list[str]:
     text = p.schema_yml
     if not text.strip():
@@ -153,6 +177,9 @@ def _yaml_errors(p: GoldProposal, pii: list[str], refs: set[str]) -> list[str]:
         data = yaml.safe_load(text)
     except yaml.YAMLError:
         return errs + ["schema_yml: not valid YAML"]
+    for t in set(_strings(data)):  # after decoding: \x7b\x7b and escaped line breaks become real Jinja
+        errs += _string_errors(t, pii)
+    errs = sorted(set(errs))
     if data is None:
         return errs
     if not isinstance(data, dict) or not set(data) <= {"version", "models"}:
@@ -193,7 +220,7 @@ def static_errors(p: GoldProposal, contract, known_models: set[str] | None = Non
         errs += sql_errors(m.name, m.sql, pii)
         if _mentions_pii(m.sql, pii):  # text-level belt for the AST identifier check
             errs.append(f"model {m.name}: references PII column(s) {_mentions_pii(m.sql, pii)}; PII must never reach gold")
-        if _JINJA.search(m.description) or "[[" in m.description:
+        if _JINJA.search(m.description) or "[[" in m.description or "[%" in m.description or "${" in m.description:
             errs.append(f"model {m.name}: description must not contain Jinja ({{{{ {{% {{#)")
         if _mentions_pii(m.description, pii):
             errs.append(f"model {m.name}: description references a PII column")

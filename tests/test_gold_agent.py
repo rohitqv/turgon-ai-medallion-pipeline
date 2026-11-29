@@ -159,6 +159,26 @@ ATTACKS = {
     "pii_quoted_identifier": "select `Requester Name` from " + S,
     "pii_alias_of_expr": "select status as submitted_by from " + S,
     "pii_upper": "select SUBMITTED_BY from " + S,
+    # round 2
+    "suffix_source": "select ticket_id from {{ source('silver','tickets') }}_quarantine",
+    "suffix_ref": "select ticket_id from {{ ref('dim_customer') }}_old",
+    "prefix_ref": "select ticket_id from old_{{ ref('dim_customer') }}",
+    "dotted_ref": "select ticket_id from x.{{ ref('dim_customer') }}",
+    "quoted_ref": "select ticket_id from `{{ ref('dim_customer') }}`",
+    "literal_placeholder": "select a from __src__tickets",
+    "self_cte": "with bronze_candidate as (select raw_col from bronze_candidate) select raw_col from bronze_candidate",
+    "nested_cte_leak": "select x from (with q as (select 1 x from {{ ref('a') }}) select x from q) s join q on 1=1",
+    "forward_cte": "with a as (select x from b), b as (select 1 x from {{ ref('a') }}) select x from a",
+    "recursive_cte": "with recursive r as (select 1 x union all select x from r) select x from r",
+    "table_alias_columns": "select t.b as contact from " + S + " as t(a, b, c)",
+    "cte_alias_columns": "with q(a, b) as (select ticket_id, status from " + S + ") select b from q",
+    "niladic_session_user": "select session_user as u from " + S,
+    "niladic_user": "select user as u from " + S,
+    "niladic_current_user": "select current_user as u from " + S,
+    "func_current_user": "select current_user() as u from " + S,
+    "func_input_file_name": "select input_file_name() as f from " + S,
+    "subst_sql": "select '${env:OPENAI_API_KEY}' as k from " + S,
+    "subst_comment": "-- ${env:OPENAI_API_KEY}\nselect status from " + S,
 }
 
 
@@ -228,6 +248,64 @@ def test_yaml_good_tests_pass():
            "        tests:\n          - not_null\n          - accepted_values:\n              values: ['Open', 'Closed']\n"
            "          - relationships:\n              to: ref('dim_vendor')\n              field: vendor\n")
     assert G.static_errors(prop(schema_yml=yml), CONTRACT, known_models={"dim_vendor"}) == []
+
+
+YAML_ESCAPES = {
+    "hex_braces": 'description: "\\x7b\\x7b env_var(\'OPENAI_API_KEY\') \\x7d\\x7d"',
+    "escaped_linebreak": 'description: "{\\\n  { env_var(\'X\') }}"',
+    "unicode_braces": 'description: "\\u007b\\u007b env_var(\'X\') \\u007d\\u007d"',
+    "percent_block": 'description: "\\x7b\\x25 do run_query(\'x\') \\x25\\x7d"',
+    "subst": "description: ${env:OPENAI_API_KEY}",
+    "subst_quoted": 'description: "${env:OPENAI_API_KEY}"',
+    "decoded_pii": 'description: "\\x73ubmitted_by"',
+    "square": 'description: "[[ x ]]"',
+}
+
+
+@pytest.mark.parametrize("key", sorted(YAML_ESCAPES))
+def test_yaml_decoded_strings_are_checked(key):
+    yml = f"version: 2\nmodels:\n  - name: mart_status_counts\n    {YAML_ESCAPES[key]}\n"
+    assert any(e.startswith("schema_yml") for e in G.static_errors(prop(schema_yml=yml), CONTRACT)), key
+    yml2 = (f"version: 2\nmodels:\n  - name: mart_status_counts\n    columns:\n      - name: status\n"
+            f"        {YAML_ESCAPES[key]}\n")
+    assert any(e.startswith("schema_yml") for e in G.static_errors(prop(schema_yml=yml2), CONTRACT)), key
+
+
+def test_description_substitution_rejected():
+    assert any("description" in e for e in G.static_errors(prop(model(description="${env:K}")), CONTRACT))
+
+
+def test_run_dbt_disables_spark_variable_substitution_and_restores(spark, cfg_settings, monkeypatch):
+    import pipeline.gold as PG
+    seen = {}
+
+    class FakeRunner:
+        def invoke(self, args):
+            seen["during"] = spark.conf.get("spark.sql.variable.substitute")
+            raise RuntimeError("stop")
+
+    monkeypatch.setattr(PG, "dbtRunner", FakeRunner)
+    spark.conf.set("spark.sql.variable.substitute", "true")
+    with pytest.raises(RuntimeError):
+        PG.run_dbt(spark, cfg_settings, ["build"])
+    assert seen["during"] == "false"
+    assert spark.conf.get("spark.sql.variable.substitute") == "true"
+
+
+def test_agent_validation_runs_dbt_with_substitution_off(spark, silver, cfg_settings, monkeypatch):
+    import pipeline.gold as PG
+    seen = {}
+    real = PG.dbtRunner
+
+    class Spy:
+        def invoke(self, args):
+            seen["during"] = spark.conf.get("spark.sql.variable.substitute")
+            return real().invoke(args)
+
+    monkeypatch.setattr(PG, "dbtRunner", Spy)
+    G.gold_spec(cfg_settings).validate(prop())
+    assert seen["during"] == "false"
+    assert spark.conf.get("spark.sql.variable.substitute") == "true"
 
 
 def test_description_with_jinja_rejected():
