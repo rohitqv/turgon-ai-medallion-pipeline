@@ -16,11 +16,11 @@ from pipeline.silver.enrich import check_seeds, entity_values, join_enrichments,
 from pipeline.silver.incidents import resolve_incidents
 from pipeline.silver.rule_types import RULE_TYPES, RuleContext, _is_null_token, marker_name, reason_name
 
-__all__ = ["build_silver", "SilverResult", "CircuitBreakerTripped", "DEFAULT_RULES_BY_SEMANTIC_TYPE", "effective_rules"]
+__all__ = ["build_silver", "SilverResult", "CircuitBreakerTripped", "RowConservationError", "DEFAULT_RULES_BY_SEMANTIC_TYPE", "effective_rules"]
 
 _SPARK_TYPES = {"string": "string", "timestamp": "timestamp", "double": "double", "int": "int"}
 _HIDDEN_PREFIXES = ("_affected_", "_reason_")
-_RAW = "_raw_"
+_STAT = "_stat_"
 
 
 @dataclass
@@ -37,6 +37,10 @@ class CircuitBreakerTripped(Exception):
     def __init__(self, message: str, result: SilverResult | None = None):
         super().__init__(message)
         self.result = result
+
+
+class RowConservationError(Exception):
+    """rows_out + rows_quarantined != rows_in: a rule lost or duplicated rows."""
 
 
 def effective_rules(contract: SchemaContract, ruleset: RuleSet) -> list[Rule]:
@@ -72,7 +76,7 @@ def _resolve_aliases(df: DataFrame, contract: SchemaContract) -> DataFrame:
 def _quarantine_part(df: DataFrame, rule: Rule, aff) -> DataFrame:
     reason = F.coalesce(F.col(reason_name(rule.id)), F.lit(rule.flag or "quarantined"))
     q = df.where(aff).withColumns({"_rule_id": F.lit(rule.id), "_reason": reason})
-    return q.drop(*[c for c in q.columns if c.startswith(_HIDDEN_PREFIXES) and c != "_reason"])
+    return q.drop(*[c for c in q.columns if (c.startswith(_HIDDEN_PREFIXES) and c != "_reason") or c == "_rule_aff"])
 
 
 def _stringify(df: DataFrame, run_id: str) -> DataFrame:
@@ -80,7 +84,7 @@ def _stringify(df: DataFrame, run_id: str) -> DataFrame:
     cols = [
         (F.col(c) if c == "_rules_applied" else F.col(c).cast("string")).alias(c)
         for c in df.columns
-        if not c.startswith(_RAW) and c not in ("_run_id", "_corrupt_record")
+        if not c.startswith(_STAT) and c not in ("_run_id", "_corrupt_record")
     ]
     return df.select(*cols).withColumn("_run_id", F.lit(run_id))
 
@@ -90,24 +94,37 @@ def _lineage(df: DataFrame, run_id: str, keep: list[str]) -> DataFrame:
     return df.select(*keep, "_rules_applied", "_bronze_row_hash", "_run_id")
 
 
-def _rates(main: DataFrame, contract: SchemaContract, rules: list[Rule]) -> tuple[dict, dict]:
-    aggs, parse_cols, unmapped = [], [], {}
-    for spec in contract.columns:
-        if spec.semantic_type in ("timestamp", "money"):
-            raw = F.col(_RAW + spec.name)
-            present = raw.isNotNull() & ~_is_null_token(raw)
-            aggs += [F.count(F.when(present, 1)).alias(f"b_{spec.name}"), F.count(F.when(present & F.col(spec.name).isNotNull(), 1)).alias(f"a_{spec.name}")]
-            parse_cols.append(spec.name)
-    for r in rules:
-        if r.type == "enum_map":
-            col = r.columns[0]
-            label = r.flag or "unmapped"
-            hit = F.array_contains(F.split(F.coalesce(F.col(f"{col}_flag"), F.lit("")), ","), label)
-            unmapped[col] = label
-            aggs += [F.count(F.when(F.col(col).isNotNull(), 1)).alias(f"n_{col}"), F.count(F.when(hit, 1)).alias(f"u_{col}")]
+def _stat_columns(df: DataFrame, rule: Rule, ctx: RuleContext) -> dict:
+    """Per-column inputs for parse rates, taken from the parse rule itself (pre-rule values)."""
+    rt = RULE_TYPES[rule.type]
+    if rule.type not in ("parse_timestamp", "parse_money") or not hasattr(rt, "column"):
+        return {}
+    p = rt.params_model.model_validate(rule.params)
+    out = {}
+    for name in rule.columns:
+        c = F.col(name)
+        res = rt.column(c, p, ctx, rule.action)
+        bad = F.lit(False)
+        for cond, label in res.flags:
+            if label == "unparseable":
+                bad = bad | F.coalesce(cond, F.lit(False))
+        out[f"{_STAT}prs_{name}"] = c.isNotNull() & ~_is_null_token(c)
+        out[f"{_STAT}unp_{name}"] = bad
+    return out
+
+
+def _rates(main: DataFrame) -> tuple[dict, dict]:
+    cols = main.columns
+    parse_cols = [c[len(_STAT + "prs_"):] for c in cols if c.startswith(_STAT + "prs_")]
+    unm_cols = [c[len(_STAT + "unm_"):] for c in cols if c.startswith(_STAT + "unm_")]
+    aggs = []
+    for c in parse_cols:
+        aggs += [F.count(F.when(F.col(f"{_STAT}prs_{c}"), 1)).alias(f"p_{c}"), F.count(F.when(F.col(f"{_STAT}unp_{c}"), 1)).alias(f"b_{c}")]
+    for c in unm_cols:
+        aggs += [F.count(F.when(F.col(f"{_STAT}nn_{c}"), 1)).alias(f"n_{c}"), F.count(F.when(F.col(f"{_STAT}unm_{c}"), 1)).alias(f"u_{c}")]
     row = main.agg(*aggs).first().asDict() if aggs else {}
-    parse = {c: (row[f"a_{c}"] / row[f"b_{c}"] if row[f"b_{c}"] else 1.0) for c in parse_cols}
-    unm = {c: (row[f"u_{c}"] / row[f"n_{c}"] if row[f"n_{c}"] else 0.0) for c in unmapped}
+    parse = {c: (1 - row[f"b_{c}"] / row[f"p_{c}"] if row[f"p_{c}"] else 1.0) for c in parse_cols}
+    unm = {c: (row[f"u_{c}"] / row[f"n_{c}"] if row[f"n_{c}"] else 0.0) for c in unm_cols}
     return parse, unm
 
 
@@ -133,28 +150,36 @@ def build_silver(
     ctx = RuleContext(run_date=run_date, entity_values=ev, seeds=seeds)
     df = join_enrichments(df, contract, seeds, ev)
     df = df.withColumn("_rules_applied", F.array().cast("array<string>"))
-    for spec in contract.columns:
-        if spec.semantic_type in ("timestamp", "money"):
-            df = df.withColumn(_RAW + spec.name, F.col(spec.name))
 
     parts: list[DataFrame] = []
     for rule in all_rules:
+        pre = _stat_columns(df, rule, ctx)
+        if rule.type == "enum_map":
+            pre[f"{_STAT}nn_{rule.columns[0]}"] = F.col(rule.columns[0]).isNotNull()
+        df = df.withColumns(pre) if pre else df
         out = RULE_TYPES[rule.type].apply(df, rule, ctx)
         aff = F.coalesce(out.affected, F.lit(False))
-        df = out.df.withColumn(
-            "_rules_applied", F.when(aff, F.concat(F.col("_rules_applied"), F.array(F.lit(rule.id)))).otherwise(F.col("_rules_applied"))
-        )
+        empty = F.array().cast("array<string>")
+        cols = {
+            "_rules_applied": F.concat(F.col("_rules_applied"), F.when(aff, F.array(F.lit(rule.id))).otherwise(empty)),
+            "_rule_aff": aff,
+        }
+        if rule.type == "enum_map":
+            cols[f"{_STAT}unm_{rule.columns[0]}"] = F.col(reason_name(rule.id)).isNotNull()
+        # single materialization per rule (also truncates the plan: long rule chains are very heavy to plan);
+        # the quarantine split reads from this one checkpoint so every row lands on exactly one side
+        df = out.df.withColumns(cols).localCheckpoint()
         if rule.action == "quarantine":
-            parts.append(_stringify(_quarantine_part(df, rule, aff), run_id).localCheckpoint())
-            df = df.where(~aff)
-        # truncate lineage per rule: keeps the logical plan small (a long chain of rule expressions is very heavy to plan)
-        df = df.drop(marker_name(rule.id), reason_name(rule.id)).localCheckpoint()
+            parts.append(_stringify(_quarantine_part(df, rule, F.col("_rule_aff")), run_id).localCheckpoint())
+            df = df.where(~F.col("_rule_aff"))
+        df = df.drop(marker_name(rule.id), reason_name(rule.id), "_rule_aff")
     main = df.drop(*[c for c in df.columns if c.startswith(_HIDDEN_PREFIXES)])
 
-    parse_rates, unmapped_rates = _rates(main, contract, all_rules)
+    parse_rates, unmapped_rates = _rates(main)
 
     if contract.incidents:
         main = resolve_incidents(main, contract.key, contract.incidents)
+    main = main.drop(*[c for c in main.columns if c.startswith(_STAT)])
     typed = main.withColumns({c.name: F.col(c.name).cast(_SPARK_TYPES[c.type]) for c in contract.columns})
     contract_cols = [c.name for c in contract.columns]
     extra = [c for c in typed.columns if not c.startswith("_") and c not in contract_cols]
@@ -175,6 +200,10 @@ def build_silver(
         counts[r["id"]] = r["count"]
     result = SilverResult(rows_in, rows_out, rows_q, counts, parse_rates, unmapped_rates)
 
+    if rows_out + rows_q != rows_in:
+        raise RowConservationError(
+            f"row conservation violated: {rows_in} in, {rows_out} out + {rows_q} quarantined (a rule lost or duplicated rows)"
+        )
     if rows_in and rows_q / rows_in > quarantine_fail_rate:
         raise CircuitBreakerTripped(
             f"quarantine rate {rows_q / rows_in:.3f} exceeds {quarantine_fail_rate:.3f} ({rows_q}/{rows_in})", result

@@ -64,6 +64,10 @@ def join_enrichments(df: DataFrame, contract: SchemaContract, seeds: dict[str, D
             raise ValueError(f"enrichment {spec.seed!r}: source column {spec.source_column!r} is not available before rules run")
         k, m = f"_en_key{i}", f"_en_hit{i}"
         seed = seeds[spec.seed].select(F.col(spec.seed_key).alias(k), *[F.col(c) for c in spec.columns])
+        dups = seed.groupBy(k).agg(F.countDistinct(F.struct(*spec.columns)).alias("_n")).where("_n > 1")
+        if dups.limit(1).count():
+            keys = sorted(str(r[k]) for r in dups.limit(10).collect())
+            raise ValueError(f"enrichment seed {spec.seed!r} has conflicting rows for key(s) {keys} in column {spec.seed_key!r}")
         seed = seed.dropDuplicates([k]).withColumn(m, F.lit(True))
         df = df.withColumn(k + "_row", _key_expr(spec, ev))
         df = df.join(F.broadcast(seed), F.col(k + "_row") == F.col(k), "left").drop(k, k + "_row")

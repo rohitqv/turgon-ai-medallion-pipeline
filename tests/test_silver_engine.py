@@ -7,7 +7,7 @@ import pytest
 
 from pipeline.meta import table_version
 from pipeline.silver.contracts import RuleSet, load_contract, load_rules
-from pipeline.silver.engine import CircuitBreakerTripped, build_silver, effective_rules
+from pipeline.silver.engine import CircuitBreakerTripped, RowConservationError, build_silver, effective_rules
 from pipeline.silver.enrich import SeedMissingError, entity_values
 
 FIX = Path(__file__).parent / "fixtures"
@@ -120,7 +120,8 @@ def test_other_rules_and_rates(spark, contract, ruleset):
     assert rows["T-11"].category == "Unknown" and "unmapped" in rows["T-11"].category_flag
     assert rows["T-1"].category == "Plumbing" and rows["T-2"].category == "HVAC"
     assert rows["T-12"].created_at is None
-    assert 0 < res.parse_rates["created_at"] < 1 and res.parse_rates["cost"] < 1
+    assert 0 < res.parse_rates["created_at"] < 1
+    assert res.parse_rates["cost"] == 1.0  # -1 is nullified as negative, not a parse failure
     assert 0 < res.unmapped_rates["category"] < 0.2
     assert res.rule_counts["test_rows"] == 1 and res.rule_counts["money_cost"] >= 1
 
@@ -141,6 +142,45 @@ def test_missing_seed_error(spark, contract, ruleset, tmp_path):
     (d / "category_map.csv").unlink()
     with pytest.raises(SeedMissingError, match="category_map"):
         _build(spark, contract, ruleset, seeds=d)
+
+
+def test_conflicting_enrichment_seed_raises(spark, contract, ruleset, tmp_path):
+    d = tmp_path / "seeds"
+    shutil.copytree(FIX / "seeds", d)
+    f = d / "description_enrichment.csv"
+    lines = f.read_text().splitlines()
+    key = lines[1].split(",")[0]
+    f.write_text("\n".join(lines + [f"{key},other,low", lines[1]]) + "\n")  # conflicting + identical duplicate
+    with pytest.raises(ValueError, match=r"description_enrichment.*conflicting"):
+        _build(spark, contract, ruleset, seeds=d)
+
+
+def test_identical_duplicate_seed_rows_ok(spark, contract, ruleset, tmp_path):
+    d = tmp_path / "seeds"
+    shutil.copytree(FIX / "seeds", d)
+    f = d / "description_enrichment.csv"
+    lines = f.read_text().splitlines()
+    f.write_text("\n".join(lines + [lines[1]]) + "\n")
+    assert _build(spark, contract, ruleset, seeds=d).rows_out == 10
+
+
+def test_row_conservation_guard(spark, contract, ruleset, monkeypatch):
+    from pipeline.silver.contracts import Rule
+    from pipeline.silver import engine
+    from pipeline.silver.rule_types import RULE_TYPES, RuleOutput
+    from pyspark.sql import functions as F
+
+    class FanOut:
+        def apply(self, df, rule, ctx):
+            return RuleOutput(df.unionByName(df), F.lit(False))
+
+    _build(spark, contract, ruleset)
+    before = (table_version(spark, SILVER), table_version(spark, QUAR))
+    monkeypatch.setitem(RULE_TYPES, "fan_out", FanOut())
+    bad = RuleSet(rules=[*ruleset.rules, Rule(id="dup", type="fan_out", action="flag", why="x", proposed_by="test")])
+    with pytest.raises(RowConservationError):
+        _build(spark, contract, bad, run_id="r2")
+    assert (table_version(spark, SILVER), table_version(spark, QUAR)) == before
 
 
 def test_entity_values(spark, contract):
