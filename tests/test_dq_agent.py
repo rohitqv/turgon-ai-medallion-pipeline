@@ -22,9 +22,9 @@ CONTRACT = SchemaContract(version=1, source="tickets", key="ticket_id", columns=
 ])
 
 
-def rule(id_, type_="null_tokens", columns=("status",), action="flag", params=None, why="because", **kw):
+def rule(id_, type_="null_tokens", columns=("status",), action="flag", params=None, why="because", observed=1, **kw):
     return Rule(id=id_, type=type_, columns=list(columns), params=params or {}, action=action,
-                why=why, proposed_by="dq_agent", **kw)
+                why=why, observed=observed, proposed_by="dq_agent", **kw)
 
 
 def prop(*rules, findings=()):
@@ -97,7 +97,7 @@ def test_validator_requires_why(spark, view, spec):
 
 def test_zero_affected_rule_must_say_defensive(spark, view, spec):
     r = rule("never", "range", ("cost",), "flag", {"min": -100})
-    assert any("never" in e and "defensive" in e for e in spec.validate(prop(r)))
+    assert any("never" in e and "affects 0 rows" in e for e in spec.validate(prop(r)))
     r2 = rule("never", "range", ("cost",), "flag", {"min": -100}, why="Defensive: future bad values")
     assert spec.validate(prop(r2)) == []
 
@@ -107,8 +107,10 @@ def test_enrichment_output_rule_not_rejected(spark, view, cfg_settings):
     c = CONTRACT.model_copy(update={"enrichments": [EnrichmentSpec(
         seed="s", source_column="description", key_kind="normalized_hash", seed_key="k", columns=["vendor"])]})
     save_contract(c, cfg_settings.config_dir / "silver_schema.yml")
-    r = rule("vendor_null", columns=("vendor",), action="quarantine")
-    assert D.dq_spec(cfg_settings).validate(prop(r)) == []
+    spec = D.dq_spec(cfg_settings)
+    assert spec.validate(prop(rule("vendor_null", columns=("vendor",), action="flag"))) == []
+    errs = spec.validate(prop(rule("vendor_q", columns=("vendor",), action="quarantine")))
+    assert any("vendor_q" in e and "cannot be dry-run" in e for e in errs)
 
 
 def test_validator_reads_view_fail_closed(spark, spec):
@@ -175,7 +177,7 @@ def test_registered_and_context_matches_prompt(spark, cfg_settings, monkeypatch)
 
 
 def test_prompt_snapshot():
-    ctx = {"profile": '{"row_count": 100}', "contract": yaml_dump(CONTRACT),
+    ctx = {"quarantine_rate_fail": "0.05", "profile": '{"row_count": 100}', "contract": yaml_dump(CONTRACT),
            "existing_rules": "rules: []\n", "rule_catalog": D.rule_catalog(),
            "output_schema": json.dumps(D.DQProposal.model_json_schema(), indent=2)}
     assert sorted(ctx) == sorted(prompt_tokens("dq", "generate"))
@@ -184,3 +186,51 @@ def test_prompt_snapshot():
 
 def yaml_dump(c):
     return yaml.safe_dump(c.model_dump(mode="json", exclude_none=True), sort_keys=False)
+
+
+def test_observed_zero_requires_defensive_even_when_rule_affects_rows(spark, view, spec):
+    r = rule("nulls_status", observed=0)  # affects 10 rows, declares 0, why lacks "defensive"
+    assert any("nulls_status" in e and "observed is 0" in e for e in spec.validate(prop(r)))
+    assert spec.validate(prop(rule("nulls_status", observed=0, why="defensive guard"))) == []
+
+
+def test_observed_zero_checked_for_non_dry_runnable_rules(spark, view, cfg_settings):
+    from pipeline.silver.contracts import EnrichmentSpec
+    c = CONTRACT.model_copy(update={"enrichments": [EnrichmentSpec(
+        seed="s", source_column="description", key_kind="normalized_hash", seed_key="k", columns=["vendor"])]})
+    save_contract(c, cfg_settings.config_dir / "silver_schema.yml")
+    errs = D.dq_spec(cfg_settings).validate(prop(rule("v", columns=("vendor",), observed=0)))
+    assert any("v" in e and "defensive" in e for e in errs)
+
+
+def test_java_invalid_regex_is_a_validation_error_not_a_crash(spark, view, spec):
+    r = rule("bad_re", "pattern", ("status",), "flag", {"regex": "(?P<n>x)"})
+    errs = spec.validate(prop(r))
+    assert any("bad_re" in e and "dry-run failed" in e for e in errs)
+
+
+def test_breaker_counts_existing_quarantine_rules(spark, view, cfg_settings):
+    # existing approved quarantine rule affects 10 rows (10%): any proposal now breaches the breaker
+    save_rules(RuleSet(rules=[rule("old_q", columns=("status",), action="quarantine")]),
+               cfg_settings.config_dir / "silver_rules.yml")
+    spec = D.dq_spec(cfg_settings)
+    errs = spec.validate(prop(rule("harmless", columns=("ticket_id",), action="flag", observed=0, why="defensive")))
+    assert any("quarantine rate" in e and "old_q" in e for e in errs)
+    # replacing the existing rule with a flag rule removes it from the sum
+    assert spec.validate(prop(rule("old_q", columns=("status",), action="flag"))) == []
+
+
+def test_spec_builds_without_contract(cfg_settings):
+    (cfg_settings.config_dir / "silver_schema.yml").unlink()
+    spec = D.dq_spec(cfg_settings)
+    assert len(spec.tools) == 4
+
+
+def test_artifact_lists_replaced_rules(cfg_settings):
+    save_rules(RuleSet(rules=[rule("cost_sentinel", "range", ("cost",), "flag", {"min": 0})]),
+               cfg_settings.config_dir / "silver_rules.yml")
+    p = prop(rule("cost_sentinel", "range", ("cost",), "quarantine", {"min": 1}), rule("fresh"))
+    data = yaml.safe_load(D.dq_spec(cfg_settings).render_artifact(p)[1])
+    (rep,) = data["replaces_existing_rules"]
+    assert rep["id"] == "cost_sentinel" and rep["old"]["action"] == "flag" and rep["new"]["action"] == "quarantine"
+    assert rep["old"]["proposed_by"] == "dq_agent" and rep["new"]["params"] == {"min": 1}
