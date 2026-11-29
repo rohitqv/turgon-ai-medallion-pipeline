@@ -14,6 +14,7 @@ import json
 import re
 import threading
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, TypeVar
@@ -294,6 +295,44 @@ def _guarded(fn: Callable[[], str]) -> str:
         return f"ERROR: {type(e).__name__}: {msg[:500]}"
 
 
+@dataclass
+class CastStats:
+    rule_type: str
+    total: int
+    considered: int
+    ok: int
+    failed: int
+    rate: float
+    examples: list[dict]
+
+
+def cast_stats(df: DataFrame, column: str, target_type: str, formats: list[str]) -> CastStats:
+    """Success of casting `column` of `df` to `target_type` via the silver rule types. Shared by the
+    `test_cast` tool and by code validators (no text parsing). Raises ToolGuardError on bad input."""
+    if target_type not in CAST_TYPES:
+        raise ToolGuardError(f"target_type must be one of {list(CAST_TYPES)}, got {target_type!r}")
+    if column not in df.columns:
+        raise ToolGuardError(f"unknown column {column!r}; columns: {df.columns}")
+    if target_type == "timestamp":
+        if not formats:
+            raise ToolGuardError("timestamp cast needs at least one format")
+        rtype, params = "parse_timestamp", {"formats": list(formats)}
+    elif target_type == "int":
+        rtype, params = "parse_number", {"integer": True}
+    elif list(formats) == ["money"]:
+        rtype, params = "parse_money", {"allow_negative": True}
+    else:
+        rtype, params = "parse_number", {}
+    rule = Rule(id="cast_test", type=rtype, columns=[column], params=params, action="flag",
+                why="cast test", proposed_by="agent:test_cast")
+    ctx = RuleContext(run_date=datetime.now(timezone.utc).date())
+    considered = df.where(F.col(f"`{column}`").isNotNull() & ~is_null_token(F.col(f"`{column}`"))).count()
+    failed, total, ex = _apply_rule(rule, ctx, df, [column])
+    ok = considered - failed
+    rate = round(ok / considered, 4) if considered else 0.0
+    return CastStats(rtype, total, considered, ok, failed, rate, ex)
+
+
 # --------------------------------------------------------------------------- tools
 
 TOOL_NAMES = ("profile_column", "run_sql", "test_cast", "test_rule")
@@ -343,32 +382,11 @@ def make_tools(
         """Test casting a bronze_agent column to target_type in {"timestamp","double","int"}. `formats` are Spark datetime patterns for timestamp (ignored for numbers; for double, ["money"] also strips currency symbols). Reports success rate over non-null, non-null-token values and up to 10 failing raw examples."""
 
         def run() -> str:
-            if target_type not in CAST_TYPES:
-                raise ToolGuardError(f"target_type must be one of {list(CAST_TYPES)}, got {target_type!r}")
-            df = _view(spark)
-            if column not in df.columns:
-                raise ToolGuardError(f"unknown column {column!r}; columns: {df.columns}")
-            if target_type == "timestamp":
-                if not formats:
-                    raise ToolGuardError("timestamp cast needs at least one format")
-                rtype, params = "parse_timestamp", {"formats": list(formats)}
-            elif target_type == "int":
-                rtype, params = "parse_number", {"integer": True}
-            elif list(formats) == ["money"]:
-                rtype, params = "parse_money", {"allow_negative": True}
-            else:
-                rtype, params = "parse_number", {}
-            rule = Rule(id="cast_test", type=rtype, columns=[column], params=params, action="flag",
-                        why="cast test", proposed_by="agent:test_cast")
-            ctx = RuleContext(run_date=datetime.now(timezone.utc).date())
-            considered = df.where(F.col(f"`{column}`").isNotNull() & ~is_null_token(F.col(f"`{column}`"))).count()
-            failed, total, ex = _apply_rule(rule, ctx, df, [column])
-            ok = considered - failed
-            rate = round(ok / considered, 4) if considered else 0.0
+            st = cast_stats(_view(spark), column, target_type, formats)
             return _report(
-                f"tested {column} as {target_type} ({rtype}): total={total} considered={considered} "
-                f"ok={ok} failed={failed} success_rate={rate}",
-                ex,
+                f"tested {column} as {target_type} ({st.rule_type}): total={st.total} considered={st.considered} "
+                f"ok={st.ok} failed={st.failed} success_rate={st.rate}",
+                st.examples,
             )
 
         return bounded(run, "test_cast")

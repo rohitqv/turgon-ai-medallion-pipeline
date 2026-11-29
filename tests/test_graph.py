@@ -228,3 +228,13 @@ def test_registry_shared_under_dash_m(env, tmp_path):
     p2 = subprocess.run([sys.executable, "-m", "agents.approve", "reject", "nope", "--reason", "r",
                          "--by", "x"], env=e, capture_output=True, text=True)
     assert "no such proposal" in p2.stderr
+
+
+def test_spec_prompt_name_selects_generate_prompt(env):
+    (render.PROMPTS_DIR / "fake" / "alt.md").write_text("---\ntokens: [topic, profile]\n---\nALT for {{topic}}. {{profile}}\n")
+    mid = FakeChat(json=[Out(value="good")])
+    spec = make_spec([], [])
+    spec.prompt = "alt"
+    a, b, _ = llms(env, mid, FakeChat(json=[OK_REVIEW]))
+    run_agent(spec, env, llm_mid=a, llm_review=b)
+    assert "ALT for tickets" in mid.json_seen[0][0].content

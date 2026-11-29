@@ -47,6 +47,7 @@ class AgentSpec:
     validate: Callable[[BaseModel], list[str]]
     render_artifact: Callable[[BaseModel], tuple[str, str]]
     promote: Callable[[BaseModel], list[Path]]
+    prompt: str = "generate"  # prompt file under agents/prompts/<name>/ used by the generate node
 
 
 class AgentState(TypedDict):
@@ -105,7 +106,7 @@ def build_graph(spec: AgentSpec, llm_mid: LLM | None, llm_review: LLM | None, ch
     review_tools = [t for t in spec.tools if t.name == "test_rule"]
 
     def generate(state: AgentState) -> dict:
-        prompt = render(load_prompt(agent, "generate"), **state["context"])
+        prompt = render(load_prompt(agent, spec.prompt), **state["context"])
         messages: list[BaseMessage] = [HumanMessage(content=prompt)]
         attempt = state["attempt"]
         if state["errors"]:  # regeneration: original context + last proposal + errors only
