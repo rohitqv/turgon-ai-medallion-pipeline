@@ -156,7 +156,8 @@ def test_agent_failure_no_traceback(keyed, monkeypatch, capsys):
         raise RuntimeError("kaput")
     monkeypatch.setattr(cli, "run_agent", boom)
     assert cli.main(["run", "--name", "dq"], settings=keyed) == 1
-    assert "kaput" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "RuntimeError" in err and "kaput" not in err
 
 
 def seed_calls(conn):
@@ -198,3 +199,57 @@ def test_report_missing_and_empty_db(tmp_path, capsys):
     empty = tmp_path / "empty.db"
     sqlite3.connect(empty).close()  # a db with no tables
     assert report.collect(empty)["agents"]["gold"]["calls"] == 0
+
+
+SECRET = "SECRET-ROW-CONTENT-123"
+
+
+@pytest.mark.parametrize("make_exc", [
+    lambda: __import__("agents.llm", fromlist=["x"]).CostCapExceeded(f"cost 9 >= cap 1 {SECRET}"),
+    lambda: __import__("agents.llm", fromlist=["x"]).LLMCallFailed(f"bad {SECRET}", last_error=SECRET),
+    lambda: __import__("pipeline.silver.contracts", fromlist=["x"]).ContractError(f"bad row {SECRET}"),
+    lambda: __import__("agents.llm", fromlist=["x"]).MissingApiKey(f"nokey {SECRET}"),
+    lambda: ValueError(f"validation echoes {SECRET}"),
+])
+def test_errors_never_echo_exception_text(keyed, monkeypatch, capsys, make_exc):
+    def boom(spec, settings, **kw):
+        raise make_exc()
+    monkeypatch.setattr(cli, "run_agent", boom)
+    assert cli.main(["run", "--name", "dq"], settings=keyed) == 1
+    out, err = capsys.readouterr()
+    assert SECRET not in out + err and "Traceback" not in err
+    assert "error:" in err or "OPENAI" in err
+
+
+def test_gold_hint_printed_not_enforced(keyed, monkeypatch, capsys):
+    labels(keyed)
+    calls = fake_agents(monkeypatch, keyed, {})
+    monkeypatch.setattr(C, "classify", lambda task, *a, **k: C.ClassifyReport())
+    cli.main(["run"], settings=keyed)
+    assert "make run" in capsys.readouterr().out and calls[-1] == "gold"
+
+
+def test_taxonomy_task_skips_when_pending(keyed, monkeypatch, capsys):
+    conn = state_db.connect(keyed.agent_db)
+    pid = state_db.create_proposal(conn, "classify", "classify-taxonomy")
+    state_db.set_proposal(conn, pid, status="needs_human")
+    monkeypatch.setattr(C, "propose_taxonomy", lambda *a: pytest.fail("second taxonomy"))
+    assert cli.main(["run", "--name", "classify", "--task", "taxonomy"], settings=keyed) == 0
+    assert f"Proposal {pid} awaiting review" in capsys.readouterr().out
+
+
+def test_rejected_queue_item_requeued_on_resume(keyed, monkeypatch, capsys):
+    """Intended: a latest classify proposal left needs_human re-runs the task and may re-queue the item."""
+    labels(keyed)
+    fake_agents(monkeypatch, keyed, {})
+    conn = state_db.connect(keyed.agent_db)
+    pid = state_db.create_proposal(conn, "classify", "classify-category")
+    state_db.set_proposal(conn, pid, status="needs_human")
+    runs = []
+
+    def classify(task, *a, **k):
+        runs.append(task)
+        return C.ClassifyReport(n_queued=1)
+    monkeypatch.setattr(C, "classify", classify)
+    cli.main(["run"], settings=keyed)
+    assert runs == ["category"] and "make approve-classify" in capsys.readouterr().out

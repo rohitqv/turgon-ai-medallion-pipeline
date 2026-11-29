@@ -7,6 +7,8 @@ a human, so a re-run resumes where it left off.
 "Already approved" (resume rule): the LATEST proposal of that agent (proposals table, ordered by
 created_at) has status `approved`. Such agents are skipped. A later proposed/needs_human/rejected
 proposal makes the agent run again. Classification is resumed per task (kind `classify-<task>`).
+Intended: an item a human rejected in a queue stores nothing, so on resume it is asked again and may be
+re-queued (the reviewer sees it again rather than it being silently dropped).
 """
 from __future__ import annotations
 
@@ -79,6 +81,10 @@ def _run_graph_agent(name, settings, conn, args) -> None:
 def _run_classify_task(task, settings, conn, args) -> None:
     spark, llm = LazySpark(settings, "agents_cli"), _llm(conn)
     if task == "taxonomy":
+        last = _latest(conn, "classify", "classify-taxonomy")
+        if last and last["status"] in AWAITING:  # do not pay for a second taxonomy while one waits
+            print(_await_msg(last["id"]))
+            raise Stop
         pid = classify_agent.propose_taxonomy(spark, llm, conn, settings)
         print(_await_msg(pid))
         print(f"  approve it with: python -m agents.classify_agent approve-taxonomy {pid}"
@@ -120,8 +126,26 @@ def _sequence(settings, conn, args) -> None:
         if last and last["status"] == "approved":
             print(f"skip {name}: latest proposal {last['id']} already approved")
             continue
+        if name == "gold":
+            print("dq rules approved — run `make run` to rebuild silver before reviewing gold.")
         _run_graph_agent(name, settings, conn, args)
     print("all agents have approved proposals")
+
+
+def _safe_error(e: Exception) -> str:
+    """Fixed, data-free text: exception messages can embed prompts, rows or LLM output."""
+    from agents.llm import CostCapExceeded, LLMCallFailed, MissingApiKey
+    from pipeline.silver.contracts import ContractError
+    hint = "see `make agent-report` / llm_calls for details"
+    if isinstance(e, MissingApiKey):
+        return MISSING_KEY
+    if isinstance(e, CostCapExceeded):
+        return f"error: CostCapExceeded: run cost reached the cap of {_cap():.2f} USD (AGENT_COST_CAP_USD)"
+    if isinstance(e, LLMCallFailed):
+        return f"error: LLMCallFailed: {hint}"
+    if isinstance(e, ContractError):
+        return "error: ContractError: check config/silver_schema.yml"
+    return f"error: {type(e).__name__}: {hint}"
 
 
 def main(argv: list[str] | None = None, settings: Settings | None = None) -> int:
@@ -164,7 +188,7 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
     except Stop:
         return 0
     except Exception as e:  # the proposal is already recorded as needs_human by the graph
-        print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
+        print(_safe_error(e), file=sys.stderr)
         return 1
     return 0
 
