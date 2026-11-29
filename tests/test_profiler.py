@@ -129,16 +129,64 @@ def test_pii_cannot_be_check_column(spark, pii_table):
         profile(spark, presence_vs_enum=[("SUBMITTER", "status")])
 
 
+E2E_CFG = Path(__file__).parent / "fixtures" / "e2e" / "config" / "silver_schema.yml"
+
+
 def test_resolve_pii(tmp_path):
+    from pipeline.silver.contracts import ContractError
+
     missing = tmp_path / "none.yml"
-    assert resolve_pii(missing, None) == ["submitted_by"]
-    assert resolve_pii(missing, ["x"]) == ["x"]
-    cfg = tmp_path / "silver_schema.yml"
-    cfg.write_text("columns:\n  - name: submitted_by\n    sensitivity: pii\n    aliases: [Submitter]\n  - name: status\n    sensitivity: none\n")
-    assert resolve_pii(cfg, ["extra"]) == ["extra", ["submitted_by", "Submitter"]]
-    cfg.write_text("columns:\n  - name: status\n    sensitivity: none\n")
+    assert resolve_pii(missing, None) == (["submitted_by"], None)
+    assert resolve_pii(missing, ["x"]) == (["x"], None)
+    items, free = resolve_pii(E2E_CFG, ["extra"])
+    assert items == ["extra", ["submitted_by"]]
+    assert ["resolution_notes"] in free and ["submitted_by"] not in free and ["assigned_to"] not in free
+    bad = tmp_path / "silver_schema.yml"
+    bad.write_text("columns:\n  - name: status\n")
+    with pytest.raises(ContractError):
+        resolve_pii(bad, None)
+
+
+def test_pii_guard_case_insensitive(spark, pii_table):
+    masked_bronze(spark, ["submitter"], source_table=pii_table)
     with pytest.raises(ValueError):
-        resolve_pii(cfg, None)
+        profile(spark, presence_vs_enum=[("submitter", "status")])
+    with pytest.raises(ValueError):
+        profile(spark, timestamp_order_pairs=[("SUBMITTER", "status")])
+
+
+@pytest.fixture
+def mixed_table(spark):
+    t = "bronze.prof_mixed_fixture"
+    rows = [
+        Row(
+            submitted_by="Lisa Chen",
+            assigned_to="Lisa Chen",
+            created_at="1712345678",
+            cost="12345678.50",
+            notes="Lisa  Chen\x01 said call back, the pipe in the lobby is leaking again " + str(i),
+        )
+        for i in range(10)
+    ]
+    spark.createDataFrame(rows).write.mode("overwrite").saveAsTable(t)
+    yield t
+    spark.catalog.dropTempView("bronze_agent")
+    spark.sql(f"DROP TABLE IF EXISTS {t}")
+
+
+def test_redaction_only_in_free_text(spark, mixed_table):
+    masked_bronze(spark, ["submitted_by"], source_table=mixed_table)
+    r = spark.table("bronze_agent").first()
+    assert r.created_at == "1712345678" and r.cost == "12345678.50"
+    assert r.assigned_to == "Lisa Chen"  # short categorical: not rewritten
+    assert r.notes.startswith("<person> said call back")  # normalized, then redacted
+    shapes = {c.name: dict(c.shapes) for c in profile(spark).columns}
+    assert shapes["created_at"] == {"9999999999": 10}
+    assert shapes["cost"] == {"99999999.99": 10}
+    # explicit override: treat assigned_to as free text too
+    masked_bronze(spark, ["submitted_by"], source_table=mixed_table, text_columns=[["ASSIGNED_TO"]])
+    r = spark.table("bronze_agent").first()
+    assert r.assigned_to == "<person>" and "Lisa" in r.notes
 
 
 NEAR_SRC = "bronze.prof_near_fixture"
