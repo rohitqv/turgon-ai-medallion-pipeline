@@ -83,6 +83,11 @@ class LLM:
             chat_factory = lambda model: ChatOpenAI(model=model, timeout=60)  # noqa: E731
         self.chat = chat_factory(self.model)
 
+    @property
+    def spent(self) -> float:
+        """Running USD total of this instance's calls (what the cap checks when no proposal_id is given)."""
+        return self._spent
+
     # -- helpers -------------------------------------------------------
     def _cost(self, in_tok: int, out_tok: int) -> float:
         p = self.prices.get(self.model)
