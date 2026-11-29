@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
-from typing import Protocol
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 from pyspark.sql import Column, DataFrame
@@ -276,3 +276,210 @@ class ParseNumber(ColumnRule):
             _changed(c.cast("string"), value),
             [(unparseable, "unparseable"), (negative, "negative"), (fractional, "not_integer")],
         )
+
+
+# --------------------------------------------------------------------------- validation types
+
+
+def emit(
+    df: DataFrame,
+    rule: Rule,
+    *,
+    touched: Column,
+    flags: list[tuple[str, Column, Column | str]] | None = None,
+    values: dict[str, Column] | None = None,
+) -> RuleOutput:
+    """Write the hidden marker, comma-joined flags (flag_col, condition, label) and new/rewritten columns.
+
+    All expressions resolve against the incoming df (single withColumns), flags to the same
+    column chain in order.
+    """
+    marker = marker_name(rule.id)
+    cols: dict[str, Column] = {marker: F.coalesce(touched, F.lit(False))}
+    for flag_col, cond, label in flags or []:
+        cur = cols.get(flag_col)
+        if cur is None:
+            cur = F.col(flag_col) if flag_col in df.columns else F.lit(None).cast("string")
+        lab = F.lit(label) if isinstance(label, str) else label
+        cols[flag_col] = F.when(F.coalesce(cond, F.lit(False)), F.concat_ws(",", cur, lab)).otherwise(cur)
+    cols.update(values or {})
+    return RuleOutput(df.withColumns(cols), F.col(marker))
+
+
+def _present(c: Column) -> Column:
+    return c.isNotNull() & (F.trim(c.cast("string")) != "")
+
+
+class EnumMapParams(StrictParams):
+    mapping: dict[str, str] | None = None
+    seed: str | None = None
+    seed_key: str = "key"
+    seed_value: str = "value"
+    unknown: str = "Unknown"
+    output_column: str | None = None
+
+    def model_post_init(self, __context) -> None:
+        if self.mapping is None and self.seed is None:
+            raise ValueError("enum_map needs `mapping` and/or `seed`")
+
+
+@register("enum_map")
+class EnumMap:
+    """Normalized lookup; unseen non-null -> `unknown` + flag `unmapped`; NULL stays NULL.
+
+    Without output_column the mapped value replaces the column only for fix/nullify.
+    """
+
+    params_model = EnumMapParams
+
+    def apply(self, df: DataFrame, rule: Rule, ctx: RuleContext) -> RuleOutput:
+        p = self.params_model.model_validate(rule.params)
+        write_back = rule.action in ("fix", "nullify")
+        name = rule.columns[0]
+        c = F.col(name)
+        n = normalize_text_col(c)
+        mapped = F.lit(None).cast("string")
+        if p.mapping:
+            pairs = [x for k, v in p.mapping.items() for x in (F.lit(normalize_python(k)), F.lit(v))]
+            mapped = F.create_map(*pairs)[n]
+        k_, v_, m_ = "_enum_k", "_enum_v", "_enum_m"
+        if p.seed is not None:
+            seed = ctx.seeds[p.seed].select(
+                normalize_text_col(F.col(p.seed_key)).alias(k_), F.col(p.seed_value).cast("string").alias(v_)
+            ).dropDuplicates([k_])
+            df = df.join(F.broadcast(seed), n == F.col(k_), "left")
+            mapped = F.coalesce(mapped, F.col(v_))
+        df = df.withColumn(m_, mapped).drop(*[x for x in (k_, v_) if x in df.columns])
+        m = F.col(m_)
+        unmapped = c.isNotNull() & m.isNull()
+        value = F.when(c.isNotNull(), F.coalesce(m, F.lit(p.unknown)))
+        target = p.output_column or name
+        values = {target: value} if (p.output_column or write_back) else {}
+        changed = c.isNotNull() & ~value.eqNullSafe(c.cast("string"))
+        touched = unmapped if (rule.action in ("flag", "quarantine") or p.output_column) else changed | unmapped
+        out = emit(df, rule, touched=touched, flags=[(f"{name}_flag", unmapped, rule.flag or "unmapped")], values=values)
+        return RuleOutput(out.df.drop(m_), out.affected)
+
+
+class RangeParams(StrictParams):
+    min: float | None = None
+    max: float | None = None
+    sentinels: list[float] = []
+
+
+@register("range")
+class RangeRule(ColumnRule):
+    params_model = RangeParams
+
+    def column(self, c, p, ctx, action):
+        num = c.cast("double")
+        sentinel = num.isin(*p.sentinels) if p.sentinels else F.lit(False)
+        out = F.lit(False)
+        if p.min is not None:
+            out = out | (num < p.min)
+        if p.max is not None:
+            out = out | (num > p.max)
+        sentinel = F.coalesce(sentinel & num.isNotNull(), F.lit(False))
+        out = F.coalesce(out & ~sentinel, F.lit(False))
+        bad = sentinel | out
+        return ColumnResult(F.when(~bad, c), bad, [(sentinel, "sentinel"), (out, "out_of_range")])
+
+
+class PatternParams(StrictParams):
+    regex: str
+
+
+@register("pattern")
+class PatternRule(ColumnRule):
+    params_model = PatternParams
+
+    def column(self, c, p, ctx, action):
+        bad = c.isNotNull() & ~c.cast("string").rlike(p.regex)
+        return ColumnResult(F.when(~bad, c), bad, [(bad, "pattern_mismatch")])
+
+
+class FieldOrderParams(StrictParams):
+    before: str
+    after: str
+    flag_column: str
+    flag_value: str
+
+
+@register("field_order")
+class FieldOrder:
+    """Flag rows where `after` is earlier than `before`; values are never changed."""
+
+    params_model = FieldOrderParams
+
+    def apply(self, df: DataFrame, rule: Rule, ctx: RuleContext) -> RuleOutput:
+        p = self.params_model.model_validate(rule.params)
+        bad = F.col(p.after) < F.col(p.before)
+        return emit(df, rule, touched=bad, flags=[(p.flag_column, bad, rule.flag or p.flag_value)])
+
+
+class ConditionalPresenceParams(StrictParams):
+    if_column: str
+    in_values: list[str]
+    then_column: str
+    expect: Literal["present", "absent"]
+    flag_column: str
+    flag_value: str
+
+
+@register("conditional_presence")
+class ConditionalPresence:
+    params_model = ConditionalPresenceParams
+
+    def apply(self, df: DataFrame, rule: Rule, ctx: RuleContext) -> RuleOutput:
+        p = self.params_model.model_validate(rule.params)
+        cond = normalize_text_col(F.col(p.if_column)).isin([normalize_python(v) for v in p.in_values])
+        here = _present(F.col(p.then_column))
+        bad = cond & (~here if p.expect == "present" else here)
+        return emit(df, rule, touched=bad, flags=[(p.flag_column, bad, rule.flag or p.flag_value)])
+
+
+class TestRecordParams(StrictParams):
+    columns: list[str]
+    patterns: list[str] = [r"^test\b", r"\btest (building|ticket|user)\b"]
+
+
+@register("test_record")
+class TestRecord:
+    """Flag rows whose normalized text in any listed column matches any pattern (flag -> `<first col>_flag`)."""
+
+    __test__ = False
+    params_model = TestRecordParams
+
+    def apply(self, df: DataFrame, rule: Rule, ctx: RuleContext) -> RuleOutput:
+        p = self.params_model.model_validate(rule.params)
+        hit = F.lit(False)
+        for col in p.columns:
+            n = normalize_text_col(F.col(col))
+            for pat in p.patterns:
+                hit = hit | F.coalesce(n.rlike(pat), F.lit(False))
+        base = rule.columns[0] if rule.columns else p.columns[0]
+        return emit(df, rule, touched=hit, flags=[(f"{base}_flag", hit, rule.flag or "test_data")])
+
+
+class KeyParams(StrictParams):
+    column: str
+    pattern: str | None = None
+
+
+@register("key")
+class KeyRule:
+    """Null / null-token / blank / pattern-failing key -> affected (flag `missing_key`)."""
+
+    params_model = KeyParams
+
+    def apply(self, df: DataFrame, rule: Rule, ctx: RuleContext) -> RuleOutput:
+        p = self.params_model.model_validate(rule.params)
+        c = F.col(p.column)
+        bad = c.isNull() | _is_null_token(c)
+        if p.pattern:
+            bad = bad | ~F.trim(c.cast("string")).rlike(p.pattern)
+        values = {p.column: F.when(~bad, c)} if rule.action in ("fix", "nullify") else {}
+        return emit(df, rule, touched=bad, flags=[(f"{p.column}_flag", bad, rule.flag or "missing_key")], values=values)
+
+
+from pipeline.silver import rule_types_xrow  # noqa: E402,F401  (registers cross-row types)
