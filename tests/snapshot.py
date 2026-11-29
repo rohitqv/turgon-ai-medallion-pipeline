@@ -1,9 +1,10 @@
 """Tiny snapshot helper: `assert_snapshot(name, text)` against tests/snapshots/<name>.txt.
 
-Set UPDATE_SNAPSHOTS=1 to (re)write the snapshot instead of comparing.
+Set UPDATE_SNAPSHOTS=1 to (re)write the snapshot instead of comparing. A mismatch fails with a unified diff.
 """
 from __future__ import annotations
 
+import difflib
 import os
 from pathlib import Path
 
@@ -19,4 +20,7 @@ def assert_snapshot(name: str, text: str) -> None:
     if not path.exists():
         raise AssertionError(f"snapshot {path} is missing; run with UPDATE_SNAPSHOTS=1 to create it")
     expected = path.read_text(encoding="utf-8")
-    assert text == expected, f"snapshot {name} differs from {path}; run with UPDATE_SNAPSHOTS=1 to update if intended"
+    if text != expected:
+        diff = "".join(difflib.unified_diff(expected.splitlines(keepends=True), text.splitlines(keepends=True),
+                                            fromfile=f"{name}.txt (expected)", tofile=f"{name} (actual)"))
+        raise AssertionError(f"snapshot {name} differs from {path}; run with UPDATE_SNAPSHOTS=1 to update if intended\n{diff}")

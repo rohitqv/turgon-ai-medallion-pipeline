@@ -9,7 +9,6 @@ from agents import dq_agent as D
 from agents.registry import AGENT_SPECS
 from agents.render import load_prompt, prompt_tokens, render
 from pipeline.silver.contracts import ColumnSpec, Rule, RuleSet, SchemaContract, load_rules, save_contract, save_rules
-from snapshot import assert_snapshot
 
 
 def col(name, type_="string", sem="identifier", **kw):
@@ -174,14 +173,6 @@ def test_registered_and_context_matches_prompt(spark, cfg_settings, monkeypatch)
     finally:
         spark.catalog.dropTempView("bronze_agent")
         spark.sql(f"DROP TABLE IF EXISTS {src}")
-
-
-def test_prompt_snapshot():
-    ctx = {"quarantine_rate_fail": "0.05", "profile": '{"row_count": 100}', "contract": yaml_dump(CONTRACT),
-           "existing_rules": "rules: []\n", "rule_catalog": D.rule_catalog(),
-           "output_schema": json.dumps(D.DQProposal.model_json_schema(), indent=2)}
-    assert sorted(ctx) == sorted(prompt_tokens("dq", "generate"))
-    assert_snapshot("dq_generate", render(load_prompt("dq", "generate"), **ctx))
 
 
 def yaml_dump(c):

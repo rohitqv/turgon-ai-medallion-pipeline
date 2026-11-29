@@ -138,7 +138,185 @@ rules: []
 
 
 ## Bronze profile
-{"row_count": 100}
+{
+  "row_count": 120,
+  "entity_columns": [
+    "status"
+  ],
+  "text_columns": [
+    "description"
+  ],
+  "columns": [
+    {
+      "name": "ticket_id",
+      "null_rate": 0.0,
+      "null_token_rate": 0.0,
+      "distinct": 118,
+      "top_values": [
+        [
+          "T-1001",
+          2
+        ],
+        [
+          "T-1002",
+          1
+        ]
+      ],
+      "min_len": 6,
+      "max_len": 6,
+      "shapes": [
+        [
+          "A-####",
+          120
+        ]
+      ]
+    },
+    {
+      "name": "status",
+      "null_rate": 0.0,
+      "null_token_rate": 0.0,
+      "distinct": 4,
+      "top_values": [
+        [
+          "open",
+          60
+        ],
+        [
+          "closed",
+          40
+        ],
+        [
+          "CLOSED",
+          12
+        ],
+        [
+          "pending",
+          8
+        ]
+      ],
+      "min_len": 4,
+      "max_len": 7,
+      "shapes": [
+        [
+          "aaaa",
+          68
+        ],
+        [
+          "aaaaaa",
+          52
+        ]
+      ]
+    },
+    {
+      "name": "cost",
+      "null_rate": 0.05,
+      "null_token_rate": 0.03,
+      "distinct": 90,
+      "top_values": [
+        [
+          "0",
+          6
+        ],
+        [
+          "-1",
+          3
+        ],
+        [
+          "$120.50",
+          2
+        ]
+      ],
+      "min_len": 1,
+      "max_len": 9,
+      "shapes": [
+        [
+          "#",
+          9
+        ],
+        [
+          "$#.#",
+          100
+        ]
+      ]
+    },
+    {
+      "name": "description",
+      "null_rate": 0.02,
+      "null_token_rate": 0.0,
+      "distinct": 110,
+      "top_values": [
+        [
+          "Leaking pipe under the kitchen sink",
+          3
+        ],
+        [
+          "Heater not working",
+          2
+        ]
+      ],
+      "min_len": 5,
+      "max_len": 180,
+      "shapes": [
+        [
+          "Aa a a a",
+          40
+        ]
+      ]
+    },
+    {
+      "name": "submitted_by",
+      "null_rate": 0.01,
+      "null_token_rate": 0.0,
+      "distinct": 75,
+      "top_values": [],
+      "min_len": 64,
+      "max_len": 64,
+      "shapes": []
+    }
+  ],
+  "cross_column": [
+    {
+      "name": "closed_before_created",
+      "numerator": 3,
+      "denominator": 118,
+      "examples": [
+        "T-1010",
+        "T-1044"
+      ]
+    },
+    {
+      "name": "cost_present_vs_status=open",
+      "numerator": 5,
+      "denominator": 60,
+      "examples": [
+        "T-1002"
+      ]
+    }
+  ],
+  "cross_row": {
+    "key_duplicates_after_null_tokens": 2,
+    "templates": {
+      "description": [
+        [
+          "Leaking pipe under the <status>",
+          4
+        ],
+        [
+          "Heater not working in unit #",
+          3
+        ]
+      ]
+    },
+    "reference_candidates": [
+      [
+        "description",
+        "T-####",
+        6
+      ]
+    ],
+    "near_duplicate_groups": 2
+  }
+}
 
 ## Output
 Return ONLY a JSON object (no prose, no code fences) matching this JSON schema:
