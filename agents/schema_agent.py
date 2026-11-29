@@ -15,17 +15,16 @@ from typing import Literal, get_args
 
 import yaml
 from pydantic import BaseModel
+from pyspark.sql.types import StringType, StructField, StructType
 
 from agents.graph import AgentSpec
 from agents.profiler import masked_bronze, profile, resolve_pii
 from agents.registry import register
 from agents.tools import ToolGuardError, _view, cast_stats, make_tools
+from pipeline import bronze
 from pipeline.settings import Settings
 from pipeline.silver.contracts import ColumnSpec, SchemaContract, SemanticType, load_contract, save_contract
-from pipeline.silver.drift import DriftReport
-from pyspark.sql.types import StringType, StructField, StructType
-from pipeline import bronze
-from pipeline.silver.drift import check_drift
+from pipeline.silver.drift import DriftReport, check_drift
 from pipeline.spark import LazySpark
 
 BRONZE_TABLE = "bronze.tickets"
@@ -48,6 +47,12 @@ class ColumnEvidence(BaseModel):
 class SchemaProposal(BaseModel):
     contract: SchemaContract
     evidence: list[ColumnEvidence]
+
+
+def unknown_headers(candidate: Path, contract: SchemaContract) -> set[str]:
+    """Candidate headers matching no contract name/alias (case-insensitive): masked until a human classifies them."""
+    known = {n.lower() for c in contract.columns for n in [c.name, *c.aliases]}
+    return {h for h in bronze.header(candidate) if h.lower() not in known}
 
 
 def swap_day_month(fmt: str) -> str | None:
@@ -107,13 +112,23 @@ def validate_proposal(spark, proposal: SchemaProposal, mode: str, current: Schem
     bronze_cols = {n for n in df.columns if not n.startswith("_")}
     errs += [f"bronze column {b!r} is not covered by any contract column or alias"
              for b in sorted(bronze_cols - set(names))]
+    # Columns unknown to the current contract are tokenized in the view the LLM sees; the code
+    # validator checks their parse rate on the unmasked candidate instead (never shown to an LLM).
+    unknown = unknown_headers(candidate, current) if mode == "drift" and current is not None else set()
+    raw_df = None
     for col in c.columns:
         src = _source_column(col, bronze_cols)
         if src is None:
+            if mode == "drift" and not col.required:  # optional columns may be absent; check_drift enforces required
+                continue
             errs.append(f"contract column {col.name!r} (or its aliases) not found in the profiled data")
             continue
         if col.semantic_type in ("timestamp", "money"):
-            errs += _check_parse(df, col, src)
+            check_df = df
+            if src in unknown:
+                raw_df = raw_df if raw_df is not None else bronze.read_strings(spark, candidate)
+                check_df = raw_df
+            errs += _check_parse(check_df, col, src)
     return errs
 
 
@@ -125,7 +140,16 @@ def _context(settings: Settings, mode: str, drift: DriftReport | None, candidate
     if mode == "drift":  # profile the drifted candidate file, read like bronze but never ingested
         bronze.read_strings(spark, candidate).createOrReplaceTempView(CANDIDATE_VIEW)
         source = CANDIDATE_VIEW
-    masked_bronze(spark, pii, source, text_columns=free)
+        # fail closed: columns the contract does not know yet are tokenized (counts only) until classified
+        pii = [*pii, *sorted(unknown_headers(candidate, load_contract(cfg)))]
+    try:
+        masked_bronze(spark, pii, source, text_columns=free)
+    except ValueError as e:
+        if mode != "drift":
+            raise
+        raise ValueError(
+            f"candidate lacks a PII column ({e}): if it was renamed, add the new header as an alias of that "
+            f"column in config/silver_schema.yml first; if it was removed, mark it required: false") from e
     ctx = {
         "profile": profile(spark).model_dump_json(indent=2),
         "semantic_types": ", ".join(get_args(SemanticType)),

@@ -220,3 +220,45 @@ def test_registered_and_prompts_match_context(spark, cfg_settings, monkeypatch):
     finally:
         spark.catalog.dropTempView("bronze_agent")
         spark.sql(f"DROP TABLE IF EXISTS {src}")
+
+
+def test_drift_optional_missing_passes_required_missing_fails(spark, view, cfg_settings, candidate):
+    spec = drift_spec(cfg_settings, candidate)
+    with_ghost = lambda req: migrated().model_copy(update={"columns": [
+        *migrated().columns, col("legacy", sem="enum", required=req)]})
+    assert spec.validate(proposal(with_ghost(False))) == []
+    errs = spec.validate(proposal(with_ghost(True)))
+    assert any("legacy" in e for e in errs)
+
+
+def test_drift_context_explains_missing_pii_column(spark, cfg_settings):
+    save_contract(contract(), cfg_settings.config_dir / "silver_schema.yml")
+    cand = cfg_settings.root / "nopii.csv"
+    cand.write_text("ticket_id,created_at,cost,status\nT1,01/20/2024,$1,Open\n")
+    spec = S.schema_spec(cfg_settings, "drift", DriftReport(missing=["submitted_by"]), cand)
+    with pytest.raises(ValueError, match="submitted_by.*alias of that column.*required: false"):
+        spec.build_context()
+
+
+def test_drift_context_masks_unknown_extra_column(spark, cfg_settings):
+    save_contract(contract(), cfg_settings.config_dir / "silver_schema.yml")
+    cand = cfg_settings.root / "extra.csv"
+    cand.write_text("ticket_id,created_at,cost,status,submitted_by,secret_note\nT1,01/20/2024,$1,Open,Ann Lee,SENSITIVE-XYZ\n")
+    ctx = S.schema_spec(cfg_settings, "drift", DriftReport(extra=["secret_note"]), cand).build_context()
+    assert "secret_note" in ctx["profile"] and "SENSITIVE-XYZ" not in ctx["profile"]
+
+
+def test_unknown_timestamp_validated_on_unmasked_candidate(spark, cfg_settings, tmp_path):
+    save_contract(contract(), cfg_settings.config_dir / "silver_schema.yml")
+    cand = tmp_path / "opened.csv"
+    rows = "".join(f'T{i},"01/20/2024 10:00",$1,Open,Ann,"01/{13 + i}/2024 10:00"\n' for i in range(5))
+    cand.write_text(HEADER.strip() + ",opened\n" + rows)
+    # the agent-facing view holds tokens for the unknown column: they never parse as dates
+    spark.createDataFrame([Row(ticket_id=f"T{i}", created_at="01/20/2024 10:00", cost="$1", status="Open",
+                               submitted_by="tok", opened="tok") for i in range(5)]).createOrReplaceTempView("bronze_agent")
+    spec = S.schema_spec(cfg_settings, "drift", DriftReport(extra=["opened"]), cand)
+    cols = [*contract().columns, col("opened", "timestamp", "timestamp", formats=["MM/dd/yyyy HH:mm"], required=False)]
+    assert spec.validate(proposal(contract(version=2, cols=cols))) == []
+    bad = [*contract().columns, col("opened", "timestamp", "timestamp", formats=["yyyy-MM-dd"], required=False)]
+    assert any("opened" in e for e in spec.validate(proposal(contract(version=2, cols=bad))))
+    spark.catalog.dropTempView("bronze_agent")
