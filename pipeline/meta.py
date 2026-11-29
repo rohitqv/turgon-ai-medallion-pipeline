@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import secrets
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -80,8 +81,14 @@ class RunLog:
         try:
             yield rec
         except Exception as exc:
-            rec.message = f"{type(exc).__name__}: {exc}"
-            self._write(name, "failed", rec, started)
+            text = " ".join(str(exc).split())[:300]
+            rec.message = f"{type(exc).__name__}: {text}"
+            try:
+                self._write(name, "failed", rec, started)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "failed to write pipeline_runs row for stage %s", name
+                )
             raise
         self._write(name, "success", rec, started)
 

@@ -51,3 +51,26 @@ def test_table_version_increments(spark):
     df.write.format("delta").mode("append").saveAsTable(name)
     df.write.format("delta").mode("append").saveAsTable(name)
     assert table_version(spark, name) == 1
+
+
+def test_failure_message_truncated(spark):
+    ensure_meta_tables(spark)
+    run_id = new_run_id()
+    with pytest.raises(RuntimeError):
+        with RunLog(spark, run_id).stage("t2_trunc"):
+            raise RuntimeError("x\n" * 1000)
+    msg = spark.table("meta.pipeline_runs").where(f"run_id = '{run_id}'").first().message
+    assert len(msg) <= 300 + len("RuntimeError") + 2
+    assert "\n" not in msg
+
+
+def test_failure_write_error_keeps_original_exception(spark, monkeypatch):
+    log = RunLog(spark, new_run_id())
+
+    def bad_write(*a, **k):
+        raise OSError("write failed")
+
+    monkeypatch.setattr(log, "_write", bad_write)
+    with pytest.raises(ValueError, match="orig"):
+        with log.stage("t2_keep"):
+            raise ValueError("orig")
