@@ -24,6 +24,7 @@ _DDL = {
         "run_id STRING, `check` STRING, severity STRING, value DOUBLE, "
         "threshold DOUBLE, message STRING"
     ),
+    "meta.run_stats": "run_id STRING, stats_json STRING, created_at TIMESTAMP",
     "meta.column_tags": (
         "table_name STRING, column_name STRING, semantic_type STRING, "
         "sensitivity STRING, contract_version INT"

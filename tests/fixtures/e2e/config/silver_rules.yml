@@ -1,0 +1,91 @@
+rules:
+- id: test_building
+  type: test_record
+  columns: [building]
+  params: {columns: [building]}
+  action: quarantine
+  why: test data must not reach reporting
+  proposed_by: fixture
+- id: cost_range
+  type: range
+  columns: [cost]
+  params: {min: 0, sentinels: [9999, 99999]}
+  action: nullify
+  why: sentinel and negative costs are not real
+  proposed_by: fixture
+- id: category_canonical
+  type: enum_map
+  columns: [category]
+  params: {seed: category_map, output_column: category_canonical}
+  action: fix
+  why: canonical categories
+  proposed_by: fixture
+- id: priority_canonical
+  type: enum_map
+  columns: [priority]
+  params:
+    mapping: {low: Low, l: Low, medium: Medium, med: Medium, high: High, hi: High, critical: Critical, urgent: Critical}
+  action: fix
+  why: canonical priorities
+  proposed_by: fixture
+- id: status_canonical
+  type: enum_map
+  columns: [status]
+  params:
+    mapping: {open: Open, in progress: In Progress, resolved: Resolved, closed: Closed, escalated: Escalated, pending vendor: Pending Vendor}
+  action: fix
+  why: canonical statuses
+  proposed_by: fixture
+- id: resolved_order
+  type: field_order
+  params: {before: created_at, after: resolved_at, flag_column: date_order_flag, flag_value: resolved_before_created}
+  action: flag
+  why: resolution cannot precede creation
+  proposed_by: fixture
+- id: status_date_conflict
+  type: conditional_presence
+  params:
+    if_column: status
+    in_values: [Open, In Progress, Pending Vendor, Escalated]
+    then_column: resolved_at
+    expect: absent
+    flag_column: status_date_conflict
+    flag_value: open_but_resolved
+  action: flag
+  why: unresolved tickets should have no resolution date
+  proposed_by: fixture
+- id: notes_status_conflict
+  type: conditional_presence
+  params:
+    if_column: status
+    in_values: [Open, In Progress, Pending Vendor, Escalated]
+    then_column: notes_implied_status
+    expect: absent
+    flag_column: notes_status_conflict
+    flag_value: notes_imply_resolved
+  action: flag
+  why: notes imply resolution while status says unresolved
+  proposed_by: fixture
+- id: duplicate_ref
+  type: reference_extract
+  params:
+    source_column: resolution_notes
+    regex: '[Dd]uplicate of ticket #?(\d+)'
+    prefix: 'TKT-'
+    output_column: claimed_duplicate_of
+    key_column: ticket_id
+  action: flag
+  why: extract duplicate claims
+  proposed_by: fixture
+- id: duplicate_corroboration
+  type: corroborate
+  params:
+    reference_column: claimed_duplicate_of
+    key_column: ticket_id
+    signals: [{kind: equal, column: building}, {kind: equal, column: category}]
+    confirmed_min: 2
+    plausible_min: 1
+    output_column: duplicate_claim_tier
+  action: flag
+  why: tier duplicate claims by corroboration
+  proposed_by: fixture
