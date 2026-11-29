@@ -18,6 +18,11 @@ models:
     +materialized: table
     +file_format: delta
     +schema: gold
+    # Validation workspace of the gold agent (agents/gold_agent.py): written and removed per
+    # validation, never committed. With the generate_schema_name override this lands in exactly
+    # `gold_proposal` (no target-schema prefix), so trial tables never touch `gold`.
+    proposals:
+      +schema: gold_proposal
 
 seeds:
   medallion_gold:
