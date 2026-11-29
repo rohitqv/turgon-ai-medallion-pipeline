@@ -56,3 +56,13 @@ def test_cli_missing_contract_fails_cleanly(tmp_path):
     )
     assert r.returncode == 1
     assert "no approved contract" in r.stderr and "Traceback" not in r.stderr
+
+
+def test_cli_missing_file_fails_cleanly(tmp_path):
+    contract = tmp_path / "c.yml"
+    contract.write_text("version: 1\n")
+    r = subprocess.run(
+        [sys.executable, "-m", "pipeline.silver.drift", "--file", str(tmp_path / "nope.csv"), "--contract", str(contract)],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert r.returncode == 1 and "no such file" in r.stderr and "Traceback" not in r.stderr

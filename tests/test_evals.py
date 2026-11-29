@@ -158,6 +158,7 @@ def test_canary_expect_and_placeholder_resolution():
 
 # -- promotion --------------------------------------------------------------------------------
 def score(**kw):
+    kw.setdefault("format_compliance", 1.0)
     return E.AgentScore(**kw)
 
 
@@ -298,10 +299,32 @@ def factory_for(cand):
 
 
 def test_consistency_is_per_fixture_not_pooled(tmp_path, spark, settings):
-    cand = FakeChat(json=[GOOD_DQ] * 6)
+    other = dq(rule("b", "null_tokens", ["status"], "flag", observed=1))
+    cand = FakeChat(json=[GOOD_DQ] * 3 + [other] * 3)  # differs between fixtures, stable within each
     rep = E.run(["dq"], runs=3, chat_factory=factory_for(cand), results_dir=tmp_path, spark=spark,
                 settings=settings, dq_fixtures=["fx01", "fx02"])
-    assert rep.per_agent["dq"].consistency == 1.0
+    assert rep.per_agent["dq"].consistency == 1.0  # pooled over fixtures it would be 0.5
+
+
+def test_judge_errors_do_not_touch_format_compliance():
+    ctx = SimpleNamespace(llm=lambda tier: _Boom(RuntimeError("down")))
+    m = E._Run(ctx)
+    m.calls = m.ok = 2
+    m.judge("why", "evidence")
+    s = m.score(accuracy=False)
+    assert s.format_compliance == 1.0 and s.errors == 1
+    m2 = E._Run(ctx)  # only judge errors, no candidate calls: compliance is undefined, never > 1
+    m2.judge("why", "evidence")
+    assert m2.score(accuracy=False).format_compliance is None
+
+
+def test_promote_requires_format_compliance_floor():
+    assert E.MIN_FORMAT_COMPLIANCE == 0.8
+    assert E.promote_ok(report(dq=score(recall=0.5, format_compliance=0.8)), None)
+    assert not E.promote_ok(report(dq=score(recall=0.5, format_compliance=0.79)), None)
+    assert not E.promote_ok(report(dq=score(recall=0.0, format_compliance=0.0)), None)
+    assert not E.promote_ok(report(dq=E.AgentScore(recall=0.9)), None)  # evaluated but compliance unknown
+    assert E.promote_ok(report(gold=E.AgentScore(notes=["not evaluated"])), None)  # not evaluated: no floor
 
 
 def test_validator_errors_count_against_format_compliance(tmp_path, spark, settings):

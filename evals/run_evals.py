@@ -48,6 +48,7 @@ GOLDEN = FIXTURES / "classify" / "golden.csv"
 CANARIES = EVALS_DIR / "canaries.yml"
 RECALL_COVERAGE = 0.80
 MAX_DROP = 0.02
+MIN_FORMAT_COMPLIANCE = 0.8  # floor for every evaluated agent, with or without a baseline
 JUDGED_RULES = 3
 AGENTS = ("schema", "dq", "classify", "gold")
 TIERS = {"schema": "mid", "dq": "mid", "classify": "cheap"}  # as the pipeline runs them
@@ -229,11 +230,15 @@ def check_canaries(agent: str, output: BaseModel, canaries: list[dict]) -> list[
 
 # -- promotion --------------------------------------------------------------------------------
 def promote_ok(report: EvalReport, baseline: EvalReport | None) -> bool:
-    """Zero canary failures, zero errors and a complete report everywhere; and, with a baseline, no agent's primary score drops by more
+    """Zero canary failures, zero errors, a complete report and format compliance >= 0.8 for every evaluated agent; and, with a baseline, no agent's primary score drops by more
     than 0.02 (a baseline agent missing from the report, or no longer evaluated, blocks promotion)."""
     if report.incomplete or any(s.canary_failures or s.errors or s.incomplete
                                 for s in report.per_agent.values()):
         return False
+    for s in report.per_agent.values():
+        evaluated = s.primary is not None or s.format_compliance is not None
+        if evaluated and (s.format_compliance is None or s.format_compliance < MIN_FORMAT_COMPLIANCE):
+            return False
     if baseline is None:
         return True
     for name, base in baseline.per_agent.items():
@@ -316,7 +321,7 @@ class _Run:
 
     def __init__(self, ctx: _Ctx, notes: list[str] | None = None):
         self.ctx = ctx
-        self.calls = self.ok = self.errors = self.validator_errors = 0
+        self.calls = self.ok = self.call_errors = self.judge_errors = self.validator_errors = 0
         self.last = "ok"
         self.aborted = False
         self.latencies: list[float] = []
@@ -342,18 +347,18 @@ class _Run:
             return None
         except LLMCallFailed as e:  # parse/validation failures keep a ValueError as last_error
             self.last = "format" if isinstance(e.last_error, ValueError) else "error"
-            self.errors += self.last == "error"
+            self.call_errors += self.last == "error"
             return None
         except Exception:
             self.last = "error"
-            self.errors += 1
+            self.call_errors += 1
             return None
         self.latencies.append((time.monotonic() - t) * 1000)
         self.last = "ok"
         return out
 
     def fail(self, e: Exception) -> None:
-        self.errors += 1
+        self.call_errors += 1
         self.notes.append(f"error: {type(e).__name__}")
 
     def accept(self, validator_errors: list[str]) -> None:
@@ -369,7 +374,7 @@ class _Run:
         from evals.judge import judge
         v = judge(rationale, evidence, self.ctx.llm("judge"))
         if v.reason.startswith("judge_error"):
-            self.errors += 1
+            self.judge_errors += 1
             return
         self.judged += 1
         self.judged_pass += v.passed
@@ -377,7 +382,7 @@ class _Run:
     def score(self, accuracy: bool, cost: float = 0.0) -> AgentScore:
         shares = [Counter(sigs).most_common(1)[0][1] / len(sigs) for sigs in self.signatures.values()]
         mean = round(sum(self.scores) / len(self.scores), 4) if self.scores else None
-        considered = self.calls - self.errors
+        considered = self.calls - self.call_errors  # judge errors are not candidate calls
         notes = list(self.notes)
         if self.aborted:
             notes.append("incomplete: cost cap reached (EVAL_COST_CAP_USD)")
@@ -388,7 +393,7 @@ class _Run:
             latency_ms_p50=round(statistics.median(self.latencies), 1) if self.latencies else None,
             cost_usd=round(cost, 6), canary_failures=sorted(set(self.canaries)),
             judge_pass_rate=round(self.judged_pass / self.judged, 4) if self.judged else None,
-            errors=self.errors, validator_errors=self.validator_errors, incomplete=self.aborted, notes=notes)
+            errors=self.call_errors + self.judge_errors, validator_errors=self.validator_errors, incomplete=self.aborted, notes=notes)
 
 
 def _csv_view(spark, path: Path):
