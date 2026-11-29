@@ -15,13 +15,13 @@ agent:
 	@echo "not yet implemented"
 
 review:
-	@echo "not yet implemented"
+	$(RUN) python -m agents.approve list --status proposed
 
 approve:
-	@echo "not yet implemented"
+	$(RUN) python -m agents.approve approve $(id)
 
 reject:
-	@echo "not yet implemented"
+	$(RUN) python -m agents.approve reject $(id) --reason "$(reason)"
 
 eval:
 	@echo "not yet implemented"
