@@ -1,0 +1,264 @@
+"""Generic, data-agnostic rule types executed by the silver engine from YAML config."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime, time
+from typing import Protocol
+
+from pydantic import BaseModel
+from pyspark.sql import Column, DataFrame
+from pyspark.sql import functions as F
+
+from pipeline.silver.contracts import Rule
+from pipeline.text import normalize_python, normalize_text_col
+
+GLOBAL_NULL_TOKENS = ["null", "n/a", "na", "none", "-", "?", "???", "tbd", "#n/a", "nan", ""]
+
+_EXCEL_EPOCH_SECONDS = -2209161600  # 1899-12-30T00:00:00Z
+_NUMERIC_RE = r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$"
+_OFFSET_RE = r"^(.*?)(?:[zZ]|([+-])(\d{2}):(\d{2}))$"
+
+
+@dataclass
+class RuleContext:
+    run_date: date
+    entity_values: dict[str, list[str]] = field(default_factory=dict)
+    seeds: dict[str, DataFrame] = field(default_factory=dict)
+
+
+@dataclass
+class RuleOutput:
+    df: DataFrame
+    affected: Column  # boolean expr over the returned df: rows the rule touched
+
+
+class RuleType(Protocol):
+    params_model: type[BaseModel]
+
+    def apply(self, df: DataFrame, rule: Rule, ctx: RuleContext) -> RuleOutput: ...
+
+
+RULE_TYPES: dict[str, RuleType] = {}
+
+
+def register(name: str):
+    def deco(cls):
+        RULE_TYPES[name] = cls()
+        return cls
+
+    return deco
+
+
+@dataclass
+class ColumnResult:
+    value: Column  # parsed/cleaned value for the column
+    touched: Column  # boolean: rows this rule changed or flagged
+    flags: list[tuple[Column, str]] = field(default_factory=list)
+
+
+def marker_name(rule_id: str) -> str:
+    """Hidden boolean column carrying `affected`; underscore-prefixed so the engine can drop it."""
+    return "_affected_" + re.sub(r"\W", "_", rule_id)
+
+
+class ColumnRule:
+    """Applies `column()` to every column in rule.columns.
+
+    The parsed value is written back only for actions fix/nullify; flags are always
+    written to `<col>_flag` (comma-joined with any existing flag).
+    """
+
+    params_model: type[BaseModel]
+
+    def column(self, c: Column, p, ctx: RuleContext) -> ColumnResult:
+        raise NotImplementedError
+
+    def apply(self, df: DataFrame, rule: Rule, ctx: RuleContext) -> RuleOutput:
+        p = self.params_model.model_validate(rule.params)
+        write_back = rule.action in ("fix", "nullify")
+        marker = marker_name(rule.id)
+        df = df.withColumn(marker, F.lit(False))
+        for name in rule.columns:
+            res = self.column(F.col(name), p, ctx)
+            flag_name = f"{name}_flag"
+            flag = F.col(flag_name) if flag_name in df.columns else F.lit(None).cast("string")
+            for cond, label in res.flags:
+                flag = F.when(cond, F.concat_ws(",", flag, F.lit(label))).otherwise(flag)
+            cols = {marker: F.col(marker) | F.coalesce(res.touched, F.lit(False))}
+            if res.flags:
+                cols[flag_name] = flag
+            if write_back:
+                cols[name] = res.value
+            df = df.withColumns(cols)  # all exprs resolve against the pre-overwrite df
+        return RuleOutput(df, F.col(marker))
+
+
+def _is_null_token(c: Column, extra: list[str] | None = None) -> Column:
+    tokens = GLOBAL_NULL_TOKENS + [normalize_python(t) for t in (extra or [])]
+    return normalize_text_col(c).isin(tokens)
+
+
+def _changed(original: Column, parsed: Column) -> Column:
+    return original.isNotNull() & ~parsed.cast("string").eqNullSafe(original.cast("string"))
+
+
+class NullTokensParams(BaseModel):
+    extra_tokens: list[str] = []
+
+
+@register("null_tokens")
+class NullTokens(ColumnRule):
+    params_model = NullTokensParams
+
+    def column(self, c, p, ctx):
+        hit = c.isNotNull() & _is_null_token(c, p.extra_tokens)
+        return ColumnResult(F.when(~hit, c), hit)
+
+
+class TextSanitizeParams(BaseModel):
+    escape_formula: bool = False
+
+
+@register("text_sanitize")
+class TextSanitize(ColumnRule):
+    params_model = TextSanitizeParams
+
+    def column(self, c, p, ctx):
+        s = c.cast("string")
+        t = F.regexp_replace(s, "[   ]", " ")
+        t = F.regexp_replace(t, "[​‌‍⁠﻿­]", "")
+        t = F.translate(t, "‘’“”", "''\"\"")
+        flags = []
+        if p.escape_formula:
+            flags.append((t.rlike(r"^[=+\-@]"), "formula_injection"))
+        touched = _changed(s, t)
+        for cond, _ in flags:
+            touched = touched | (s.isNotNull() & cond)
+        return ColumnResult(t, touched, flags)
+
+
+class ParseTimestampParams(BaseModel):
+    formats: list[str]
+    epoch: bool = True
+    excel_serial: bool = True
+    min_date: str = "2000-01-01"
+    future_tolerance_days: int = 1
+
+
+@register("parse_timestamp")
+class ParseTimestamp(ColumnRule):
+    params_model = ParseTimestampParams
+
+    def column(self, c, p, ctx):
+        s = F.trim(c.cast("string"))
+        null_tok = _is_null_token(c)
+
+        def by_formats(x: Column) -> Column:
+            return F.coalesce(*[F.to_timestamp(x, f) for f in p.formats], F.lit(None).cast("timestamp"))
+
+        parsed = by_formats(s)
+        if p.epoch:
+            parsed = F.coalesce(
+                parsed,
+                F.when(s.rlike(r"^\d{10}$"), F.timestamp_seconds(s.cast("long"))),
+                F.when(s.rlike(r"^\d{13}$"), F.timestamp_millis(s.cast("long"))),
+            )
+        if p.excel_serial:
+            parsed = F.coalesce(
+                parsed,
+                F.when(
+                    s.rlike(r"^\d{5}(\.\d+)?$"),
+                    F.timestamp_seconds(F.lit(_EXCEL_EPOCH_SECONDS) + s.cast("double") * 86400),
+                ),
+            )
+        # trailing Z / +hh:mm offset: parse the remainder and shift to UTC
+        has_offset = s.rlike(_OFFSET_RE) & s.rlike(r"(?i)(z|[+-]\d{2}:\d{2})$")
+        base = F.regexp_extract(s, _OFFSET_RE, 1)
+        sign = F.when(F.regexp_extract(s, _OFFSET_RE, 2) == "-", -1).otherwise(1)
+        offset_s = sign * (
+            F.coalesce(F.regexp_extract(s, _OFFSET_RE, 3).cast("int"), F.lit(0)) * 3600
+            + F.coalesce(F.regexp_extract(s, _OFFSET_RE, 4).cast("int"), F.lit(0)) * 60
+        )
+        local = by_formats(base)
+        shifted = F.timestamp_micros(F.unix_micros(local) - offset_s.cast("long") * 1_000_000)
+        parsed = F.coalesce(parsed, F.when(has_offset, shifted))
+
+        lo = F.lit(datetime.fromisoformat(p.min_date)).cast("timestamp")
+        hi = F.lit(datetime.combine(ctx.run_date, time.min)).cast("timestamp") + F.expr(
+            f"INTERVAL {int(p.future_tolerance_days)} DAYS"
+        )
+        out_of_range = parsed.isNotNull() & ((parsed < lo) | (parsed > hi))
+        unparseable = s.isNotNull() & ~null_tok & parsed.isNull()
+        value = F.when(~out_of_range, parsed)
+        return ColumnResult(
+            value,
+            _changed(c.cast("string"), value),
+            [(out_of_range, "out_of_range"), (unparseable, "unparseable")],
+        )
+
+
+def _numeric(c: Column, decimal: str, strip: list[str]):
+    """Return (trimmed string, finite double or NULL)."""
+    s = F.trim(c.cast("string"))
+    t = s
+    for sym in strip:
+        t = F.regexp_replace(t, re.escape(sym), "")
+    t = F.regexp_replace(t, r"\s+", "")
+    if decimal == ",":
+        t = F.regexp_replace(F.regexp_replace(t, r"\.", ""), ",", ".")
+    else:
+        t = F.regexp_replace(t, ",", "")
+    num = F.when(t.rlike(_NUMERIC_RE), t.cast("double"))
+    inf = F.lit(float("inf"))
+    num = F.when(~F.isnan(num) & (F.abs(num) < inf), num)
+    return s, num
+
+
+class ParseMoneyParams(BaseModel):
+    allow_negative: bool = False
+    decimal: str = "."
+    currency_symbols: list[str] = ["$", "€", "£"]
+
+
+@register("parse_money")
+class ParseMoney(ColumnRule):
+    params_model = ParseMoneyParams
+
+    def column(self, c, p, ctx):
+        s, num = _numeric(c, p.decimal, p.currency_symbols)
+        null_tok = _is_null_token(c)
+        negative = num.isNotNull() & (num < 0) & F.lit(not p.allow_negative)
+        unparseable = s.isNotNull() & ~null_tok & num.isNull()
+        value = F.when(~negative, num)
+        return ColumnResult(
+            value,
+            _changed(c.cast("string"), value),
+            [(unparseable, "unparseable"), (negative, "negative")],
+        )
+
+
+class ParseNumberParams(BaseModel):
+    allow_negative: bool = True
+    integer: bool = False
+
+
+@register("parse_number")
+class ParseNumber(ColumnRule):
+    params_model = ParseNumberParams
+
+    def column(self, c, p, ctx):
+        s, num = _numeric(c, ".", [])
+        null_tok = _is_null_token(c)
+        negative = num.isNotNull() & (num < 0) & F.lit(not p.allow_negative)
+        fractional = num.isNotNull() & (num != F.floor(num)) & F.lit(p.integer)
+        unparseable = s.isNotNull() & ~null_tok & num.isNull()
+        value = F.when(~negative & ~fractional, num)
+        if p.integer:
+            value = value.cast("long")
+        return ColumnResult(
+            value,
+            _changed(c.cast("string"), value),
+            [(unparseable, "unparseable"), (negative, "negative"), (fractional, "not_integer")],
+        )
