@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from typing import Protocol
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
 
@@ -54,8 +54,19 @@ def register(name: str):
 @dataclass
 class ColumnResult:
     value: Column  # parsed/cleaned value for the column
-    touched: Column  # boolean: rows this rule changed or flagged
-    flags: list[tuple[Column, str]] = field(default_factory=list)
+    changed: Column  # boolean: rows whose value this rule rewrote (incl. harmless normalization)
+    flags: list[tuple[Column, str]] = field(default_factory=list)  # (violation cond, default label)
+
+    @property
+    def violation(self) -> Column:
+        v = F.lit(False)
+        for cond, _ in self.flags:
+            v = v | F.coalesce(cond, F.lit(False))
+        return v
+
+
+class StrictParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
 
 def marker_name(rule_id: str) -> str:
@@ -66,13 +77,15 @@ def marker_name(rule_id: str) -> str:
 class ColumnRule:
     """Applies `column()` to every column in rule.columns.
 
-    The parsed value is written back only for actions fix/nullify; flags are always
-    written to `<col>_flag` (comma-joined with any existing flag).
+    The parsed value is written back only for actions fix/nullify; flags (label =
+    rule.flag or the type default) are always written to `<col>_flag` (comma-joined
+    with any existing flag). `affected` is value-changed OR violation for fix/nullify,
+    violation only for flag/quarantine.
     """
 
     params_model: type[BaseModel]
 
-    def column(self, c: Column, p, ctx: RuleContext) -> ColumnResult:
+    def column(self, c: Column, p, ctx: RuleContext, action: str) -> ColumnResult:
         raise NotImplementedError
 
     def apply(self, df: DataFrame, rule: Rule, ctx: RuleContext) -> RuleOutput:
@@ -81,12 +94,13 @@ class ColumnRule:
         marker = marker_name(rule.id)
         df = df.withColumn(marker, F.lit(False))
         for name in rule.columns:
-            res = self.column(F.col(name), p, ctx)
+            res = self.column(F.col(name), p, ctx, rule.action)
             flag_name = f"{name}_flag"
             flag = F.col(flag_name) if flag_name in df.columns else F.lit(None).cast("string")
             for cond, label in res.flags:
-                flag = F.when(cond, F.concat_ws(",", flag, F.lit(label))).otherwise(flag)
-            cols = {marker: F.col(marker) | F.coalesce(res.touched, F.lit(False))}
+                flag = F.when(cond, F.concat_ws(",", flag, F.lit(rule.flag or label))).otherwise(flag)
+            touched = res.violation if not write_back else (F.coalesce(res.changed, F.lit(False)) | res.violation)
+            cols = {marker: F.col(marker) | touched}
             if res.flags:
                 cols[flag_name] = flag
             if write_back:
@@ -104,7 +118,7 @@ def _changed(original: Column, parsed: Column) -> Column:
     return original.isNotNull() & ~parsed.cast("string").eqNullSafe(original.cast("string"))
 
 
-class NullTokensParams(BaseModel):
+class NullTokensParams(StrictParams):
     extra_tokens: list[str] = []
 
 
@@ -112,12 +126,12 @@ class NullTokensParams(BaseModel):
 class NullTokens(ColumnRule):
     params_model = NullTokensParams
 
-    def column(self, c, p, ctx):
+    def column(self, c, p, ctx, action):
         hit = c.isNotNull() & _is_null_token(c, p.extra_tokens)
-        return ColumnResult(F.when(~hit, c), hit)
+        return ColumnResult(F.when(~hit, c), hit, [(hit, "null_token")])
 
 
-class TextSanitizeParams(BaseModel):
+class TextSanitizeParams(StrictParams):
     escape_formula: bool = False
 
 
@@ -125,21 +139,21 @@ class TextSanitizeParams(BaseModel):
 class TextSanitize(ColumnRule):
     params_model = TextSanitizeParams
 
-    def column(self, c, p, ctx):
+    def column(self, c, p, ctx, action):
         s = c.cast("string")
         t = F.regexp_replace(s, "[   ]", " ")
         t = F.regexp_replace(t, "[​‌‍⁠﻿­]", "")
         t = F.translate(t, "‘’“”", "''\"\"")
         flags = []
         if p.escape_formula:
-            flags.append((t.rlike(r"^[=+\-@]"), "formula_injection"))
-        touched = _changed(s, t)
-        for cond, _ in flags:
-            touched = touched | (s.isNotNull() & cond)
-        return ColumnResult(t, touched, flags)
+            formula = t.rlike(r"^[\s\x00-\x1f]*[=+\-@\t\r]")
+            flags.append((formula, "formula_injection"))
+            if action == "fix":
+                t = F.when(formula, F.concat(F.lit("'"), t)).otherwise(t)
+        return ColumnResult(t, _changed(s, t), flags)
 
 
-class ParseTimestampParams(BaseModel):
+class ParseTimestampParams(StrictParams):
     formats: list[str]
     epoch: bool = True
     excel_serial: bool = True
@@ -151,7 +165,7 @@ class ParseTimestampParams(BaseModel):
 class ParseTimestamp(ColumnRule):
     params_model = ParseTimestampParams
 
-    def column(self, c, p, ctx):
+    def column(self, c, p, ctx, action):
         s = F.trim(c.cast("string"))
         null_tok = _is_null_token(c)
 
@@ -216,7 +230,7 @@ def _numeric(c: Column, decimal: str, strip: list[str]):
     return s, num
 
 
-class ParseMoneyParams(BaseModel):
+class ParseMoneyParams(StrictParams):
     allow_negative: bool = False
     decimal: str = "."
     currency_symbols: list[str] = ["$", "€", "£"]
@@ -226,7 +240,7 @@ class ParseMoneyParams(BaseModel):
 class ParseMoney(ColumnRule):
     params_model = ParseMoneyParams
 
-    def column(self, c, p, ctx):
+    def column(self, c, p, ctx, action):
         s, num = _numeric(c, p.decimal, p.currency_symbols)
         null_tok = _is_null_token(c)
         negative = num.isNotNull() & (num < 0) & F.lit(not p.allow_negative)
@@ -239,7 +253,7 @@ class ParseMoney(ColumnRule):
         )
 
 
-class ParseNumberParams(BaseModel):
+class ParseNumberParams(StrictParams):
     allow_negative: bool = True
     integer: bool = False
 
@@ -248,7 +262,7 @@ class ParseNumberParams(BaseModel):
 class ParseNumber(ColumnRule):
     params_model = ParseNumberParams
 
-    def column(self, c, p, ctx):
+    def column(self, c, p, ctx, action):
         s, num = _numeric(c, ".", [])
         null_tok = _is_null_token(c)
         negative = num.isNotNull() & (num < 0) & F.lit(not p.allow_negative)
