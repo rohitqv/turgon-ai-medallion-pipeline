@@ -1,6 +1,6 @@
 RUN = docker compose run --rm app
 
-.PHONY: run test agents agent review approve reject eval trace docs drift-demo agent-report
+.PHONY: run test agents agent approve-classify review approve reject eval trace docs drift-demo agent-report
 
 run:
 	$(RUN) python -m pipeline.run_pipeline
@@ -12,7 +12,10 @@ agents:
 	@echo "not yet implemented"
 
 agent:
-	@echo "not yet implemented"
+	@if [ "$(name)" = "classify" ]; then $(RUN) python -m agents.classify_agent run $(task); else echo "not yet implemented"; fi
+
+approve-classify:
+	$(RUN) python -m agents.classify_agent apply $(file)
 
 review:
 	$(RUN) python -m agents.approve list --status proposed

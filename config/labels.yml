@@ -1,0 +1,4 @@
+# PLACEHOLDER. Do not hand-write labels here.
+# This file is produced by `propose_taxonomy` (agents/classify_agent.py) followed by human
+# approval (`approve-taxonomy`). Until then the classify agent refuses to run.
+# Expected shape: {categories: [{name, definition}], urgency: [...], notes_status: [...]}

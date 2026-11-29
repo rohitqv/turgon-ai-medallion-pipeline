@@ -138,10 +138,12 @@ def masked_bronze(
     pii_columns: list,
     source_table: str = "bronze.tickets",
     text_columns: list | None = None,
+    keep_lineage: tuple[str, ...] = (),
 ) -> DataFrame:
     """Register temp view `bronze_agent` safe to show an LLM.
 
-    * Lineage (`_*`) columns are dropped.
+    * Lineage (`_*`) columns are dropped, except those named in `keep_lineage` (passed through
+      verbatim; callers use them to join masked text back to raw rows).
     * `pii_columns` (names or [name, *aliases] groups, case-insensitive; unknown names raise
       ValueError, an empty list raises) become per-process HMAC tokens
       sha2(salt || value); NULL stays NULL and null tokens (n/a, ...) are kept as-is.
@@ -180,10 +182,12 @@ def masked_bronze(
         free_text.update(n for n in hit if n not in pii)
     cols: list[Column] = []
     for name in src.columns:
-        if name.startswith("_"):
+        if name.startswith("_") and name not in keep_lineage:
             continue
         c = _q(name)
-        if name in pii:
+        if name.startswith("_"):
+            cols.append(c)
+        elif name in pii:
             raw = c.cast("string")
             token = F.sha2(F.concat(F.lit(_SALT), raw), 256)
             cols.append(F.when(is_null_token(raw), raw).otherwise(token).alias(name))
