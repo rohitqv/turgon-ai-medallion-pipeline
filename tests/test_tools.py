@@ -92,6 +92,8 @@ def test_guard_rejects_other_tables(sql):
         "SELECT a.ticket_id FROM bronze_agent a JOIN bronze_agent b ON a.ticket_id = b.ticket_id",
         "SELECT a.ticket_id FROM bronze_agent a JOIN bronze_agent b ON A.ticket_id = b.ticket_id",
         "SELECT a.ticket_id FROM bronze_agent a LEFT JOIN bronze_agent b ON (a.ticket_id = b.ticket_id AND a.status <> b.status)",
+        "SELECT b.ticket_id FROM bronze_agent JOIN bronze_agent b ON bronze_agent.ticket_id = b.ticket_id",
+        "SELECT a.ticket_id FROM bronze_agent a JOIN (SELECT ticket_id FROM bronze_agent) s ON a.ticket_id = s.ticket_id",
         "SELECT year(created_at), month(created_at), to_timestamp(created_at, 'yyyy-MM-dd'), to_date(created_at), "
         "date_format(created_at, 'yyyy'), datediff(created_at, created_at), approx_count_distinct(status), "
         "unix_timestamp(created_at), from_unixtime(1), dayofweek(created_at), instr(note, 'x'), size(split(note, ' ')), "
@@ -130,6 +132,11 @@ BYPASSES = [
     "SELECT count(*) FROM bronze_agent a JOIN bronze_agent b ON `B`.ticket_id = b.ticket_id",
     "SELECT count(*) FROM bronze_agent a JOIN bronze_agent B ON b.ticket_id = B.ticket_id",
     "SELECT count(*) FROM bronze_agent a JOIN bronze_agent b ON z.ticket_id = b.ticket_id",
+    # unaliased joined side / unqualified ON columns resolve to the outer side (tautology)
+    "SELECT count(*) FROM bronze_agent a JOIN (SELECT ticket_id AS t FROM bronze_agent) ON a.status = status",
+    "SELECT count(*) FROM bronze_agent a JOIN (SELECT ticket_id FROM bronze_agent) ON a.ticket_id = ticket_id",
+    "SELECT count(*) FROM bronze_agent a JOIN (SELECT ticket_id AS t FROM bronze_agent) ON a.ticket_id = a.ticket_id",
+    "SELECT count(*) FROM bronze_agent a JOIN bronze_agent b ON a.ticket_id = ticket_id",
     # Spark variable substitution exfiltrates env / system properties
     "SELECT '${env:PATH}' AS x FROM bronze_agent",
     "SELECT * FROM bronze_agent WHERE note = '${system:user.name}'",

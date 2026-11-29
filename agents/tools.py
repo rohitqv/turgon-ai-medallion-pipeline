@@ -112,9 +112,13 @@ def _check_join(join: exp.Join, scope: set[str]) -> None:
     if isinstance(top, exp.Or):
         raise ToolGuardError(msg)
     right = join.this.alias_or_name.lower()  # Spark resolves qualifiers case-insensitively
+    if not right:  # an unaliased side cannot be referenced; unqualified columns would resolve elsewhere
+        raise ToolGuardError("joined tables/subqueries must have a name or alias; " + msg)
     for c in _conjuncts(on):
         if isinstance(c, exp.EQ) and isinstance(c.this, exp.Column) and isinstance(c.expression, exp.Column):
             l, r = c.this.table.lower(), c.expression.table.lower()
+            if not l or not r:  # unqualified columns may resolve to either side (tautology risk)
+                continue
             other = r if l == right else l if r == right else None
             if other and other != right and other in scope:  # other side must already be in scope
                 return
@@ -141,7 +145,8 @@ def _check_tree(root: exp.Expression) -> None:
                 raise ToolGuardError(f"table {node.sql(dialect='spark')!r} is not allowed: query only {sorted(ALLOWED_TABLES)}")
         if isinstance(node, exp.Select) and node.args.get("joins"):
             frm = node.args.get("from")
-            scope = {frm.this.alias_or_name.lower()} if frm is not None and frm.this is not None else set()
+            first = frm.this.alias_or_name.lower() if frm is not None and frm.this is not None else ""
+            scope = {first} if first else set()  # an unaliased FROM subquery is never a valid join partner
             for j in node.args["joins"]:
                 joins += 1
                 _check_join(j, scope)
