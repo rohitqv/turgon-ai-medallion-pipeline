@@ -33,3 +33,15 @@ def get_spark(settings: Settings, app: str = "medallion") -> SparkSession:
     for schema in SCHEMAS:
         spark.sql(f"CREATE SCHEMA IF NOT EXISTS {schema}")
     return spark
+
+
+class LazySpark:
+    """Stands in for a SparkSession; the real one is created on first attribute access."""
+
+    def __init__(self, settings: Settings, app: str = "medallion"):
+        self._settings, self._app, self._session = settings, app, None
+
+    def __getattr__(self, name):
+        if self._session is None:
+            self._session = get_spark(self._settings, self._app)
+        return getattr(self._session, name)

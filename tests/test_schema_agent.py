@@ -111,22 +111,91 @@ def test_promote_writes_contract(cfg_settings, spec):
     assert load_contract(path) == contract()
 
 
-def test_drift_mode_bumps_version_and_adds_alias(spark, view, cfg_settings):
-    save_contract(contract(), cfg_settings.config_dir / "silver_schema.yml")
-    drift = DriftReport(renamed={"state": "status"}, extra=["priority"])
-    spec = S.schema_spec(cfg_settings, "drift", drift)
+HEADER = "ticket_id,created_at,cost,status,submitted_by\n"
+
+
+@pytest.fixture
+def candidate(tmp_path):
+    p = tmp_path / "cand.csv"
+    p.write_text(HEADER + 'T1,"01/20/2024 10:00",$5.00,Open,Ann Lee\n')
+    return p
+
+
+def old_contract():
+    """Pre-drift contract: the file used to call `status` by the name `state`."""
+    cols = [x if x.name != "status" else col("state", sem="enum") for x in contract().columns]
+    return contract(cols=cols)
+
+
+def migrated(version=2):
+    cols = [x if x.name != "state" else col("state", sem="enum", aliases=["status"]) for x in old_contract().columns]
+    return contract(version=version, cols=cols)
+
+
+def drift_spec(cfg_settings, candidate):
+    save_contract(old_contract(), cfg_settings.config_dir / "silver_schema.yml")
+    drift = DriftReport(missing=["state"], extra=["status"])  # a rename, as check_drift reports it
+    return S.schema_spec(cfg_settings, "drift", drift, candidate)
+
+
+def test_drift_mode_requires_drift_and_candidate(cfg_settings, candidate):
+    with pytest.raises(ValueError):
+        S.schema_spec(cfg_settings, "drift", DriftReport())
+    with pytest.raises(ValueError):
+        S.schema_spec(cfg_settings, "drift", None, candidate)
+
+
+def test_drift_mode_bumps_version_and_adds_alias(spark, view, cfg_settings, candidate):
+    spec = drift_spec(cfg_settings, candidate)
     assert spec.prompt == "drift"
-    cols = [x if x.name != "status" else col("status", sem="enum", aliases=["state"]) for x in contract().columns]
-    bumped = proposal(contract(version=2, cols=cols))
-    assert spec.validate(bumped) == []
-    errs = spec.validate(proposal(contract(version=1, cols=cols)))
+    assert spec.validate(proposal(migrated())) == []
+    errs = spec.validate(proposal(migrated(version=1)))
     assert any("version" in e for e in errs)
-    dropped = contract(version=2, cols=[x for x in cols if x.name != "cost"])
+    dropped = migrated().model_copy(update={"columns": [x for x in migrated().columns if x.name != "cost"]})
     assert any("cost" in e for e in spec.validate(proposal(dropped)))
-    spec.promote(bumped)
+    spec.promote(proposal(migrated()))
     saved = load_contract(cfg_settings.config_dir / "silver_schema.yml")
     assert saved.version == 2
-    assert next(c for c in saved.columns if c.name == "status").aliases == ["state"]
+    assert next(c for c in saved.columns if c.name == "state").aliases == ["status"]
+
+
+def test_drift_version_bump_alone_is_rejected(spark, view, cfg_settings, candidate):
+    spec = drift_spec(cfg_settings, candidate)
+    errs = spec.validate(proposal(old_contract().model_copy(update={"version": 2})))
+    assert any("state" in e and "drift" in e for e in errs)
+
+
+def test_drift_rejects_column_absent_from_candidate(spark, view, cfg_settings, candidate):
+    spec = drift_spec(cfg_settings, candidate)
+    bad = migrated().model_copy(update={"columns": [*migrated().columns, col("ghost", sem="enum")]})
+    assert any("ghost" in e for e in spec.validate(proposal(bad)))
+
+
+def test_validator_reads_view_fail_closed(spark, cfg_settings, spec):
+    spark.catalog.dropTempView("bronze_agent")
+    with pytest.raises(Exception, match="not registered"):
+        spec.validate(proposal())
+
+
+def test_lazy_spark_not_started_by_spec_or_promote(cfg_settings, monkeypatch):
+    import pipeline.spark as ps
+
+    def boom(*a, **k):
+        raise AssertionError("Spark started")
+
+    monkeypatch.setattr(ps, "get_spark", boom)
+    spec = S.schema_spec(cfg_settings, "initial")
+    assert [t.name for t in spec.tools] == ["profile_column", "test_cast"]
+    spec.promote(proposal())
+    drift = S.schema_spec(cfg_settings, "drift", DriftReport(), cfg_settings.root / "x.csv")
+    assert drift.prompt == "drift"
+
+
+def test_artifact_records_mode_and_candidate(cfg_settings, candidate):
+    spec = drift_spec(cfg_settings, candidate)
+    text = spec.render_artifact(proposal(migrated()))[1]
+    assert "mode: drift" in text and str(candidate) in text
+    assert "mode: initial" in S.schema_spec(cfg_settings, "initial").render_artifact(proposal())[1]
 
 
 def test_registered_and_prompts_match_context(spark, cfg_settings, monkeypatch):
@@ -141,7 +210,10 @@ def test_registered_and_prompts_match_context(spark, cfg_settings, monkeypatch):
         render(load_prompt("schema", "generate"), **ctx)
         assert "Ann Lee" not in ctx["profile"]
         save_contract(contract(), cfg_settings.config_dir / "silver_schema.yml")
-        dctx = S.schema_spec(cfg_settings, "drift", DriftReport(extra=["p"])).build_context()
+        cand = cfg_settings.root / "c.csv"
+        cand.write_text("ticket_id,created_at,cost,status,submitted_by,priority\nT9,01/20/2024,$1,Open,Zed Roe,High\n")
+        dctx = S.schema_spec(cfg_settings, "drift", DriftReport(extra=["p"]), cand).build_context()
+        assert "priority" in dctx["profile"] and "Zed Roe" not in dctx["profile"]
         assert sorted(dctx) == sorted(prompt_tokens("schema", "drift"))
         render(load_prompt("schema", "drift"), **dctx)
         assert json.loads(dctx["drift_report"])["extra"] == ["p"]

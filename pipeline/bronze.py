@@ -72,6 +72,18 @@ def _read_file(spark: SparkSession, path: Path, cols: list[str]):
     return spark.createDataFrame(rdd, out_schema)
 
 
+def read_strings(spark: SparkSession, path: Path):
+    """All-STRING read of one CSV exactly as ingest reads it; no lineage, manifest or table writes."""
+    cols = _header(path)
+    if not cols:
+        raise ValueError(f"{path}: cannot determine CSV header")
+    return _read_file(spark, path, cols)
+
+
+def header(path: Path) -> list[str]:
+    return _header(path)
+
+
 def _record(spark: SparkSession, fhash: str, name: str, n: int, run_id: str) -> None:
     manifest = spark.createDataFrame(
         [(fhash, name, n, datetime.now(timezone.utc), run_id)],
