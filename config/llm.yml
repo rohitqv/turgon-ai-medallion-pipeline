@@ -1,0 +1,9 @@
+# NOTE: verify current model IDs/prices before running agents (prices are USD per 1M tokens).
+tiers:
+  cheap: gpt-4.1-mini
+  mid: gpt-4.1
+  judge: o3
+prices_per_million:
+  gpt-4.1-mini: {input: 0.40, output: 1.60}
+  gpt-4.1: {input: 2.00, output: 8.00}
+  o3: {input: 2.00, output: 8.00}
