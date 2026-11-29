@@ -94,7 +94,9 @@ def ingest(spark: SparkSession, raw_dir: Path, run_id: str, root: Path | None = 
             result.files_skipped.append(name)
             continue
         cols = _header(path)
-        if not cols:  # zero-byte file: nothing to read; record it so it is skipped next run
+        if path.stat().st_size > 0 and not cols:
+            raise ValueError(f"{path}: first line is blank; cannot determine CSV header")
+        if path.stat().st_size == 0:  # zero-byte file: nothing to read; record it so it is skipped next run
             _record(spark, fhash, name, 0, run_id)
             seen.add(fhash)
             result.files_ingested.append(name)

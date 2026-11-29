@@ -98,3 +98,10 @@ def test_zero_byte_file(spark, tmp_path):
     assert not spark.catalog.tableExists("bronze.tickets")
     res2 = ingest(spark, tmp_path / "raw", "r2")
     assert len(res2.files_skipped) == 1
+
+
+def test_leading_blank_line_not_lost(spark, tmp_path):
+    raw = _raw(tmp_path, "leading_blank.csv")
+    with pytest.raises(ValueError, match="leading_blank.csv"):
+        ingest(spark, raw, "r1")
+    assert spark.table("meta.file_manifest").count() == 0
