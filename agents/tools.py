@@ -31,10 +31,10 @@ from agents.profiler import VIEW, profile_one
 from pipeline.silver.contracts import ContractError, Rule, SchemaContract, _check_output_names, _referenced, validate_rule
 from pipeline.silver.engine import resolve_aliases
 from pipeline.silver.enrich import load_seeds
+from pipeline.spark import SUBST_CONF, no_variable_substitution  # noqa: F401
 from pipeline.silver.rule_types import RULE_TYPES, RuleContext, is_null_token, reason_name
 
 T = TypeVar("T")
-SUBST_CONF = "spark.sql.variable.substitute"
 _TOOL_LOCK = threading.Lock()
 ALLOWED_TABLES = frozenset({"bronze_agent"})
 MAX_ROWS = 50
@@ -219,10 +219,8 @@ def _with_timeout(spark: SparkSession, fn: Callable[[], T], seconds: float, what
     timer.daemon = True
     # Spark expands ${env:X}/${system:X} inside SQL text before parsing: off while agent tools run
     # (guard_select also rejects '${'); restored in `finally`.
-    with _TOOL_LOCK:  # conf + job group are session-global: serialize tool executions
-        prev_subst = spark.conf.get(SUBST_CONF, "true")
+    with _TOOL_LOCK, no_variable_substitution(spark):  # conf + job group are session-global: serialize
         try:
-            spark.conf.set(SUBST_CONF, "false")
             sc.setJobGroup(group, "agent read-only tool", interruptOnCancel=True)
             timer.start()
             return fn()
@@ -232,7 +230,6 @@ def _with_timeout(spark: SparkSession, fn: Callable[[], T], seconds: float, what
             raise
         finally:
             timer.cancel()
-            spark.conf.set(SUBST_CONF, prev_subst)
             sc.setLocalProperty("spark.jobGroup.id", None)
             sc.setLocalProperty("spark.job.description", None)
             sc.setLocalProperty("spark.job.interruptOnCancel", None)

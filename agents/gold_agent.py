@@ -152,6 +152,42 @@ def _strings(obj):
             yield from _strings(v)
 
 
+MAX_YAML_BYTES = 64 * 1024
+MAX_YAML_DEPTH = 20
+
+
+def _yaml_shape_errors(text: str) -> list[str]:
+    """Size, nesting, anchors, aliases and explicit tags, judged on the parse events (nothing expanded)."""
+    if len(text.encode("utf-8")) > MAX_YAML_BYTES:
+        return [f"schema_yml: too large (max {MAX_YAML_BYTES} bytes)"]
+    depth = 0
+    try:
+        for ev in yaml.parse(text, Loader=yaml.SafeLoader):
+            if isinstance(ev, yaml.AliasEvent) or getattr(ev, "anchor", None):
+                return ["schema_yml: YAML anchors and aliases are not allowed"]
+            if getattr(ev, "tag", None):
+                return ["schema_yml: explicit YAML tags are not allowed"]
+            if isinstance(ev, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
+                depth += 1
+                if depth > MAX_YAML_DEPTH:
+                    return [f"schema_yml: too deeply nested (max {MAX_YAML_DEPTH})"]
+            elif isinstance(ev, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
+                depth -= 1
+    except yaml.YAMLError:
+        return ["schema_yml: not valid YAML"]
+    return []
+
+
+def _plain_scalars(obj) -> bool:
+    if obj is None or isinstance(obj, (str, int, float, bool)):
+        return True
+    if isinstance(obj, dict):
+        return all(_plain_scalars(k) and _plain_scalars(v) for k, v in obj.items())
+    if isinstance(obj, list):
+        return all(_plain_scalars(v) for v in obj)
+    return False
+
+
 def _string_errors(text: str, pii: list[str]) -> list[str]:
     errs = []
     if _JINJA.search(text) or "[[" in text or "[%" in text:
@@ -173,10 +209,15 @@ def _yaml_errors(p: GoldProposal, pii: list[str], refs: set[str]) -> list[str]:
         errs.append(f"schema_yml: references PII column(s) {hit}")
     if _JINJA.search(text):
         errs.append("schema_yml: Jinja ({{ {% {#) is not allowed anywhere in schema_yml")
+    shape = _yaml_shape_errors(text)  # before safe_load: anchors/aliases would expand exponentially
+    if shape:
+        return errs + shape
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError:
         return errs + ["schema_yml: not valid YAML"]
+    if not _plain_scalars(data):
+        return errs + ["schema_yml: only plain string/number/boolean/null scalars are allowed (no dates, binary, sets)"]
     for t in set(_strings(data)):  # after decoding: \x7b\x7b and escaped line breaks become real Jinja
         errs += _string_errors(t, pii)
     errs = sorted(set(errs))
@@ -217,14 +258,20 @@ def static_errors(p: GoldProposal, contract, known_models: set[str] | None = Non
         if not NAME_RE.fullmatch(m.name):
             errs.append(f"model name {m.name!r} must match {NAME_RE.pattern}")
             continue
-        errs += sql_errors(m.name, m.sql, pii)
+        try:
+            errs += sql_errors(m.name, m.sql, pii)
+        except Exception as e:
+            errs.append(f"model {m.name}: could not be checked ({type(e).__name__}); rejected")
         if _mentions_pii(m.sql, pii):  # text-level belt for the AST identifier check
             errs.append(f"model {m.name}: references PII column(s) {_mentions_pii(m.sql, pii)}; PII must never reach gold")
         if _JINJA.search(m.description) or "[[" in m.description or "[%" in m.description or "${" in m.description:
             errs.append(f"model {m.name}: description must not contain Jinja ({{{{ {{% {{#)")
         if _mentions_pii(m.description, pii):
             errs.append(f"model {m.name}: description references a PII column")
-    return errs + _yaml_errors(p, pii, set(names) | set(known_models or ()))
+    try:
+        return errs + _yaml_errors(p, pii, set(names) | set(known_models or ()))
+    except Exception as e:
+        return errs + [f"schema_yml: could not be checked ({type(e).__name__}); rejected"]
 
 
 # ---------------------------------------------------------------- name resolution and files

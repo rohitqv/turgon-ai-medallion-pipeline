@@ -7,9 +7,7 @@ from dbt.cli.main import dbtRunner
 from pyspark.sql import SparkSession
 
 from pipeline.settings import Settings
-
-
-SUBST_CONF = "spark.sql.variable.substitute"
+from pipeline.spark import no_variable_substitution
 
 
 @dataclass
@@ -30,12 +28,8 @@ def run_dbt(spark: SparkSession, settings: Settings, args: list[str]) -> DbtRunR
         "--log-path", str(settings.state_dir / "dbt_logs"),
     ]
     # Spark expands `${env:NAME}` in SQL text by default; model SQL is LLM-written, so never allow it.
-    prev = spark.conf.get(SUBST_CONF, "true")
-    spark.conf.set(SUBST_CONF, "false")
-    try:
+    with no_variable_substitution(spark):
         res = dbtRunner().invoke(full)
-    finally:
-        spark.conf.set(SUBST_CONF, prev)
     failures: list[str] = []
     if res.exception is not None:
         failures.append(str(res.exception))

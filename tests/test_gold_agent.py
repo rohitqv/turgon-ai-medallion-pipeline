@@ -159,6 +159,15 @@ ATTACKS = {
     "pii_quoted_identifier": "select `Requester Name` from " + S,
     "pii_alias_of_expr": "select status as submitted_by from " + S,
     "pii_upper": "select SUBMITTED_BY from " + S,
+    # round 3
+    "adj_brace": "select a from {{ ref('x') }}{x}",
+    "adj_at": "select a from {{ ref('x') }}@x",
+    "adj_colon": "select a from {{ ref('x') }}:x",
+    "adj_eq": "select {{ dim_key('status') }}=1 as k from " + S,
+    "time_travel_version": "select status from " + S + " version as of 1",
+    "time_travel_ts": "select status from " + S + " timestamp as of '2024-01-01'",
+    "tablesample": "select status from " + S + " tablesample (10 percent)",
+    "tablesample_rows": "select ticket_id from " + S + " tablesample (10 rows)",
     # round 2
     "suffix_source": "select ticket_id from {{ source('silver','tickets') }}_quarantine",
     "suffix_ref": "select ticket_id from {{ ref('dim_customer') }}_old",
@@ -269,6 +278,63 @@ def test_yaml_decoded_strings_are_checked(key):
     yml2 = (f"version: 2\nmodels:\n  - name: mart_status_counts\n    columns:\n      - name: status\n"
             f"        {YAML_ESCAPES[key]}\n")
     assert any(e.startswith("schema_yml") for e in G.static_errors(prop(schema_yml=yml2), CONTRACT)), key
+
+
+def _laughs(depth=8, fan=9):
+    lines = ['a0: &a0 ["lol","lol","lol","lol","lol","lol","lol","lol","lol"]']
+    for i in range(1, depth):
+        lines.append(f"a{i}: &a{i} [" + ",".join([f"*a{i - 1}"] * fan) + "]")
+    return "version: 2\nmodels:\n  - name: mart_status_counts\n    " + "\n".join(lines).replace("\n", "\n    ") + "\n"
+
+
+def test_yaml_billion_laughs_rejected_quickly():
+    import time
+    t = time.monotonic()
+    errs = G.static_errors(prop(schema_yml=_laughs()), CONTRACT)
+    assert time.monotonic() - t < 2.0
+    assert any("anchors" in e for e in errs)
+
+
+def test_yaml_anchor_without_alias_and_tags_rejected():
+    base = "version: 2\nmodels:\n  - name: mart_status_counts\n    "
+    for frag in ("description: &x hello", "description: !!binary aGk=", "description: !!set {a, b}",
+                 "description: 2024-01-01", "description: !!python/object:os.system x"):
+        assert any(e.startswith("schema_yml") for e in G.static_errors(prop(schema_yml=base + frag + "\n"), CONTRACT)), frag
+    vals = base + "columns:\n      - name: status\n        tests:\n          - accepted_values:\n              values: [2024-01-01]\n"
+    assert any(e.startswith("schema_yml") for e in G.static_errors(prop(schema_yml=vals), CONTRACT))
+
+
+def test_yaml_size_and_depth_caps():
+    big = "version: 2\nmodels:\n  - name: mart_status_counts\n    description: " + "x" * 70000 + "\n"
+    assert any("too large" in e for e in G.static_errors(prop(schema_yml=big), CONTRACT))
+    deep = "version: 2\nmodels:\n  - name: mart_status_counts\n    description: " + "[" * 50 + "]" * 50 + "\n"
+    assert any("too deeply nested" in e for e in G.static_errors(prop(schema_yml=deep), CONTRACT))
+
+
+def test_json_predicate_does_not_crash_the_guard():
+    sql = "select x is json with unique keys as j from {{ ref('a') }}"
+    errs = G.static_errors(prop(model(sql=sql)), CONTRACT)  # must not raise
+    assert isinstance(errs, list)
+
+
+def test_unexpected_guard_exception_becomes_value_free_error(monkeypatch):
+    import agents.gold_sql_guard as GG
+
+    def boom(*a, **k):
+        raise AttributeError("secret-value-123")
+    monkeypatch.setattr(GG, "_ast_errors", boom)
+    errs = G.static_errors(prop(model()), CONTRACT)
+    assert errs and any("AttributeError" in e for e in errs) and not any("secret-value-123" in e for e in errs)
+    monkeypatch.setattr(G, "_yaml_errors", boom)
+    errs = G.static_errors(prop(schema_yml="version: 2\n"), CONTRACT)
+    assert any("AttributeError" in e for e in errs) and not any("secret-value-123" in e for e in errs)
+
+
+def test_substitution_toggle_shares_one_lock():
+    import agents.tools as T
+    import pipeline.gold as PG
+    import pipeline.spark as PS
+    assert T.no_variable_substitution is PS.no_variable_substitution is PG.no_variable_substitution
 
 
 def test_description_substitution_rejected():

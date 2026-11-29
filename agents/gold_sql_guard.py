@@ -40,7 +40,8 @@ _DK = re.compile(rf"\{{\{{\s*dim_key\(\s*{_Q}((?:{IDENT}\.)?{IDENT}|cast\(null a
 _BAD_NODES = tuple(getattr(exp, n) for n in (
     "Command", "Create", "Insert", "Delete", "Update", "Merge", "Drop", "Alter", "Use", "Set", "Lateral",
     "Values", "Pragma", "Copy", "LoadData", "Grant", "TruncateTable", "Transaction", "Commit", "Rollback",
-    "Analyze", "Cache", "Uncache", "Describe", "Show", "Refresh", "AlterTable") if hasattr(exp, n))
+    "Analyze", "Cache", "Uncache", "Describe", "Show", "Refresh", "AlterTable", "Version", "TableSample",
+    "HistoricalData") if hasattr(exp, n))
 _QUERY_TRANSFORM = getattr(exp, "QueryTransform", None)
 _ROOTS = (exp.Select, exp.Union, exp.Intersect, exp.Except)
 
@@ -74,9 +75,9 @@ def _jinja_errors(sql: str) -> tuple[list[str], str, set[str]]:
             errs.append(f"source table {hit.group(3)!r} is not allowed; use one of {sorted(SOURCE_TABLES)}")
         before = sql[m.start() - 1] if m.start() else " "
         after = sql[hit.end()] if hit.end() < len(sql) else " "
-        if re.match(r"[\w$`.\"']", before) or re.match(r"[\w$`.\"']", after):
-            errs.append("a dbt call must be separated from neighbouring text by whitespace or punctuation "
-                        "(no suffix/prefix concatenation, no quoting around it)")
+        if not (re.fullmatch(r"[\s(),;]", before) and re.fullmatch(r"[\s(),;]", after)):
+            errs.append("a dbt call may only be preceded and followed by whitespace, ( ) , or the start/end of "
+                        "the text (no concatenation, quoting or operators glued to it)")
             continue
         if kind == "ref":
             rep = f"__ref__{hit.group(2)}"
@@ -101,7 +102,8 @@ _NILADIC = frozenset({"user", "current_user", "session_user", "current_database"
 def _scope_errors(node: exp.Expression, visible: frozenset[str], placeholders: set[str], errs: set[str]) -> None:
     """Scope-aware table check: a CTE is visible to later CTEs and to its own statement body only,
     never to itself or earlier CTEs (those would resolve to the catalog / session views)."""
-    with_ = node.args.get("with") if isinstance(node, exp.Expression) else None
+    with_ = node.args.get("with")
+    with_ = with_ if isinstance(with_, exp.With) else None
     vis = visible
     if with_ is not None:
         if with_.args.get("recursive"):
@@ -169,7 +171,12 @@ def sql_errors(name: str, sql: str, pii: list[str]) -> list[str]:
         return [f"{p} {e}" for e in jerrs]  # do not even parse text that still holds unallowed Jinja
     errs: list[str] = []
     flat = text.replace("`", "")
+    if re.search(r"\bas\s+of\b|\btablesample\b|@\s*v?\d", flat, re.I):
+        errs.append(f"{p} time travel (VERSION/TIMESTAMP AS OF) and TABLESAMPLE are not allowed")
     if RAW_PREFIX.search(flat) or re.search(r"`[^`]*/[^`]*`", text):
         errs.append(f"{p} references a raw table schema or file path; use ref()/source() only")
-    errs += [f"{p} {e}" for e in _ast_errors(text, lowered, placeholders)]
+    try:
+        errs += [f"{p} {e}" for e in _ast_errors(text, lowered, placeholders)]
+    except Exception as e:  # never abort the run on a guard bug: reject, naming only the type
+        errs.append(f"{p} could not be checked ({type(e).__name__}); rejected")
     return errs

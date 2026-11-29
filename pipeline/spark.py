@@ -1,11 +1,29 @@
 from __future__ import annotations
 
+import threading
+from contextlib import contextmanager
+
 from delta import configure_spark_with_delta_pip
 from pyspark.sql import SparkSession
 
 from pipeline.settings import Settings
 
 SCHEMAS = ("bronze", "silver", "gold", "meta")
+SUBST_CONF = "spark.sql.variable.substitute"
+_SUBST_LOCK = threading.RLock()
+
+
+@contextmanager
+def no_variable_substitution(spark):
+    """Spark expands `${env:X}` inside SQL text; turn that off while LLM-written SQL runs. One
+    shared (re-entrant) lock so restores of the session-global conf can never interleave."""
+    with _SUBST_LOCK:
+        prev = spark.conf.get(SUBST_CONF, "true")
+        spark.conf.set(SUBST_CONF, "false")
+        try:
+            yield
+        finally:
+            spark.conf.set(SUBST_CONF, prev)
 
 
 def get_spark(settings: Settings, app: str = "medallion") -> SparkSession:
