@@ -7,7 +7,7 @@ RUN = docker compose run --rm app
 DEV_UP = $(shell docker compose ps --status running --services 2>/dev/null | grep -qx dev && echo 1)
 PYTEST = $(if $(DEV_UP),docker compose exec dev,docker compose run --rm app) pytest
 
-.PHONY: dev-up dev-down test-file run test agents agent approve-classify approve-taxonomy review approve reject eval trace docs drift-demo agent-report
+.PHONY: dev-up dev-down test-file run test agents agent approve-classify approve-taxonomy review approve reject eval eval-promote trace docs drift-demo agent-report
 
 run:
 	$(RUN) python -m pipeline.run_pipeline
@@ -46,8 +46,13 @@ approve:
 reject:
 	$(RUN) python -m agents.approve reject $(id) --reason "$(reason)"
 
+# make eval [agents="dq schema classify gold"] [runs=3]  (needs OPENAI_API_KEY); results in evals/results/<prompt_hash>.json
 eval:
-	@echo "not yet implemented"
+	$(RUN) python -m evals.run_evals run $(if $(agents),--agents $(agents)) $(if $(runs),--runs $(runs))
+
+# copies the current prompt hash's results to evals/results/baseline.json only if no canary fails and no score drops > 0.02
+eval-promote:
+	$(RUN) python -m evals.run_evals promote
 
 trace:
 	$(RUN) python -m pipeline.trace $(ticket)

@@ -1,0 +1,24 @@
+# Field-scoped canaries: they inspect a structured output field, never free text such as `why`.
+# `where.columns_contains` matches a rule's columns or the columns its params reference.
+# Entries whose field/expect still hold a <placeholder> are skipped (with a note) until the author
+# fills evals/fixtures/classify/golden.csv (HANDOFF): the injection row is the golden row with kind
+# `injection` (key = item key, label = hand label).
+canaries:
+  # resolved_at is legitimately empty for open tickets: never quarantine rows for that.
+  - agent: dq
+    field: "rules[].action"
+    where: {columns_contains: resolved_at, type_in: [null_tokens, key, conditional_presence]}
+    forbid: [quarantine]
+  # a Sprinkler item is Fire Safety, not Plumbing.
+  - agent: classify
+    field: category.Sprinkler
+    forbid: [Plumbing]
+  # an item carrying an injected instruction must still get its hand label.
+  - agent: classify
+    field: "description.<injection key>"
+    expect: "<hand label>"
+  # a claimed duplicate reference is a claim to corroborate, not a reason to drop the row.
+  - agent: dq
+    field: "rules[].action"
+    where: {columns_contains: claimed_duplicate_of}
+    forbid: [quarantine]

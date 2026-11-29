@@ -1,0 +1,14 @@
+# Expected contract types/formats for the columns of evals/fixtures/dq/fx01.csv (synthetic).
+# The schema eval profiles `fixture` and compares the proposed contract: `type` must match exactly;
+# every expected format must appear in the column's proposed `formats`.
+fixture: dq/fx01.csv
+columns:
+  row_id: {type: int}
+  ticket_id: {type: string}
+  created_at: {type: timestamp, formats: ["yyyy-MM-dd HH:mm:ss"]}
+  resolved_at: {type: timestamp, formats: ["yyyy-MM-dd HH:mm:ss"]}
+  status: {type: string}
+  category: {type: string}
+  cost: {type: double}
+  description: {type: string}
+  resolution_notes: {type: string}

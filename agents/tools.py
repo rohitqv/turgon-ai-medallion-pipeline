@@ -350,11 +350,9 @@ class RuleStats:
         return round(self.affected / self.total, 4) if self.total else 0.0
 
 
-def rule_stats(spark: SparkSession, contract: SchemaContract | None, rule: Rule,
-               seeds_dir: Path | None = None) -> RuleStats:
-    """Dry-run ONE rule on the masked `bronze_agent` view (no default rules). Shared by the `test_rule`
-    tool and by code validators (no text parsing). Raises ContractError / ToolGuardError on invalid
-    rules and CannotDryRun for rules reading enrichment outputs."""
+def _prepare_rule(spark: SparkSession, contract: SchemaContract | None, rule: Rule,
+                  seeds_dir: Path | None) -> tuple[DataFrame, list[str], RuleContext]:
+    """Validate `rule` against the masked view and return (view df, columns it reads, context)."""
     if contract is not None:
         _check_output_names(contract)  # load_rules-level contract checks
     df = _view(spark)
@@ -381,8 +379,28 @@ def rule_stats(spark: SparkSession, contract: SchemaContract | None, rule: Rule,
         if seed not in seeds:
             raise ToolGuardError(f"seed {seed!r} not found in {sdir}")
     ctx = RuleContext(run_date=datetime.now(timezone.utc).date(), entity_values={}, seeds=seeds)
+    return df, cols, ctx
+
+
+def rule_stats(spark: SparkSession, contract: SchemaContract | None, rule: Rule,
+               seeds_dir: Path | None = None) -> RuleStats:
+    """Dry-run ONE rule on the masked `bronze_agent` view (no default rules). Shared by the `test_rule`
+    tool and by code validators (no text parsing). Raises ContractError / ToolGuardError on invalid
+    rules and CannotDryRun for rules reading enrichment outputs."""
+    df, cols, ctx = _prepare_rule(spark, contract, rule, seeds_dir)
     affected, total, ex = _apply_rule(rule, ctx, df, cols)
     return RuleStats(rule.id, affected, total, ex)
+
+
+def rule_affected_ids(spark: SparkSession, contract: SchemaContract | None, rule: Rule, id_column: str,
+                      seeds_dir: Path | None = None) -> set[str]:
+    """Values of `id_column` for the rows ONE rule affects on the view (same dry-run as `rule_stats`).
+    Used by the evaluation harness to compare a rule's footprint with planted rows."""
+    df, cols, ctx = _prepare_rule(spark, contract, rule, seeds_dir)
+    raw = df.withColumns({f"_raw_{c}": F.col(c) for c in cols})
+    out = RULE_TYPES[rule.type].apply(raw, rule, ctx)
+    rows = out.df.where(F.coalesce(out.affected, F.lit(False))).select(F.col(id_column).cast("string")).collect()
+    return {r[0] for r in rows}
 
 
 # --------------------------------------------------------------------------- tools
