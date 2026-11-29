@@ -69,7 +69,7 @@ def test_validator_rejects_raw_table_reference(spec):
     for sql in ("select * from silver.tickets", "select a from `silver`.`tickets`", "select a from BRONZE . tickets",
                 "select a from meta.alerts", "select a from {{ source('bronze', 'tickets') }}"):
         errs = errs_for(spec, model(sql=sql))
-        assert any("mart_status_counts" in e and "ref()/source()" in e for e in errs), (sql, errs)
+        assert errs and all("mart_status_counts" in e for e in errs), (sql, errs)
 
 
 def test_validator_rejects_pii_column(spec):
@@ -118,6 +118,147 @@ def test_validator_rejects_non_select_bodies(spec):
     # keywords inside string literals / comments / identifiers are fine
     ok = "-- drop me\nselect 'update' as a, created_at from {{ source('silver','tickets') }} /* delete */"
     assert G.static_errors(prop(model(sql=ok)), CONTRACT) == []
+
+
+S = "{{ source('silver','tickets') }}"
+ATTACKS = {
+    "comment_jinja": "-- {% do run_query('drop table gold.fct_tickets') %}\nselect status from " + S,
+    "comment_config": "/* {{ config(schema='gold', alias='fct_tickets') }} */ select status from " + S,
+    "block_comment_hash": "/* {# x #} */ select status from " + S,
+    "literal_dashdash": "select '--', {{ run_query('drop table gold.fct_tickets') }} as x\nfrom " + S,
+    "literal_jinja_unallowed": "select '{{ env_var(\"OPENAI_API_KEY\") }}' as x from " + S,
+    "dimkey_runquery": "select {{ dim_key(run_query('drop table gold.fct_tickets')) }} as k from " + S,
+    "dimkey_env": "select {{ dim_key(env_var('OPENAI_API_KEY')) }} as k from " + S,
+    "dimkey_expr": "select {{ dim_key('status || cost') }} as k from " + S,
+    "dimkey_second_jinja": "select {{ dim_key('status', '{{ x }}') }} as k from " + S,
+    "dimkey_pii": "select {{ dim_key('submitted_by') }} as k from " + S,
+    "ref_expr": "select 1 from {{ ref('a') if run_query('x') else ref('b') }}",
+    "ref_upper": "select 1 from {{ ref('Dim_Vendor') }}",
+    "source_bronze": "select 1 from {{ source('bronze','tickets') }}",
+    "source_quarantine": "select status from {{ source('silver','tickets_quarantine') }}",
+    "stray_brackets": "select 1 from [[ ref('dim_vendor') ]]",
+    "stray_percent": "[% set x = 1 %] select 1",
+    "reflect": "select reflect('java.lang.System','getenv','OPENAI_API_KEY') as k from " + S,
+    "java_method": "select java_method('java.lang.System','getenv','K') as k from " + S,
+    "udf_anonymous": "select my_udf(status) as k from " + S,
+    "qualified_func": "select java.lang.Math.abs(1) as k from " + S,
+    "text_file": "select value from text.`/proc/self/environ`",
+    "parquet_glob": "select x from parquet.`/app/state/warehouse/bronz?.db/tickets`",
+    "backtick_quote": "select `a'` from silver.tickets `'b`",
+    "gold_direct": "select x from gold.fct_tickets",
+    "unqualified_table": "select x from fct_tickets",
+    "table_function": "select id from range(10)",
+    "struct_star": "select to_json(struct(*)) as row from " + S,
+    "select_all_star": "select all * from " + S,
+    "alias_star": "select t.* from " + S + " t",
+    "star_in_cte": "with a as (select * from " + S + ") select status from a",
+    "transform": "select transform(status) using 'cat' as y from " + S,
+    "insert_overwrite": "insert overwrite directory '/tmp/x' select status from " + S,
+    "union_raw": "select status from " + S + " union all select status from silver.tickets",
+    "semicolon_trailing": "select status from " + S + ";",
+    "pii_quoted_identifier": "select `Requester Name` from " + S,
+    "pii_alias_of_expr": "select status as submitted_by from " + S,
+    "pii_upper": "select SUBMITTED_BY from " + S,
+}
+
+
+@pytest.mark.parametrize("key", sorted(ATTACKS))
+def test_attack_corpus_rejected_statically(key):
+    errs = G.static_errors(prop(model(sql=ATTACKS[key])), CONTRACT)
+    assert errs, key
+    assert all(e.startswith("model mart_status_counts:") or e.startswith("schema_yml") for e in errs), errs
+
+
+def test_valid_shapes_pass_guard():
+    ok = [
+        "select status, count(*) as n, count(distinct ticket_id) as d from " + S + " group by status",
+        "with a as (select status from " + S + ") select status from a",
+        "select {{ dim_key('status') }} as k, {{ dim_key('v.status', 'Unassigned') }} as k2 from " + S + " v",
+        "select a.status from {{ ref('dim_vendor') }} a join {{ source( 'silver' , 'tickets' ) }} b on a.status = b.status",
+        "select status from " + S + " union all select status from " + S,
+        "select -- a comment\n 'update' as u, round(avg(cost), 2) as c, date_trunc('month', created_at) as m from " + S + " group by 1, 3",
+        "select sum(case when sla_hours > 1 then 1 else 0 end) over (partition by status) as w from " + S,
+    ]
+    for sql in ok:
+        assert G.static_errors(prop(model(sql=sql)), CONTRACT) == [], sql
+
+
+def test_existing_gold_models_pass_the_guard():
+    from pathlib import Path
+    gold = Path(G.__file__).resolve().parents[1] / "dbt" / "models" / "gold"
+    for f in sorted(gold.glob("*.sql")):
+        if f.stem in ("dim_date", "fct_tickets"):  # generator / Jinja loop: deliberately outside the agent allowlist
+            continue
+        errs = G.static_errors(prop(model(name=f.stem, sql=f.read_text())), CONTRACT)
+        assert errs == [], (f.name, errs)
+
+
+def test_stray_brackets_message_points_to_curly_braces():
+    errs = G.static_errors(prop(model(sql=ATTACKS["stray_brackets"])), CONTRACT)
+    assert any("double curly braces" in e for e in errs)
+
+
+YAML_ATTACKS = {
+    "to_expr": "to: \"ref('dim_vendor') if run_query('x') else ref('dim_vendor')\"",
+    "to_source": "to: \"source('bronze','tickets')\"",
+    "to_unknown_model": "to: ref('no_such_model')",
+    "values_env": "values: [\"env_var('OPENAI_API_KEY')\"]",
+    "values_call": "values: [\"var('x')\"]",
+    "values_jinja": "values: ['{{ env_var(\"K\") }}']",
+}
+
+
+@pytest.mark.parametrize("key", sorted(YAML_ATTACKS))
+@pytest.mark.parametrize("keyword", ["tests", "data_tests"])
+def test_yaml_test_arguments_rejected(key, keyword):
+    test = "relationships" if key.startswith("to_") else "accepted_values"
+    yml = (f"version: 2\nmodels:\n  - name: mart_status_counts\n    columns:\n      - name: status\n"
+           f"        {keyword}:\n          - {test}:\n              {YAML_ATTACKS[key]}\n              field: status\n")
+    assert any(e.startswith("schema_yml") for e in G.static_errors(prop(schema_yml=yml), CONTRACT)), key
+
+
+def test_yaml_data_tests_key_also_validated_when_tests_present():
+    yml = ("version: 2\nmodels:\n  - name: mart_status_counts\n    columns:\n      - name: status\n"
+           "        tests: [not_null]\n        data_tests: [custom_evil]\n")
+    assert any("custom_evil" in e for e in G.static_errors(prop(schema_yml=yml), CONTRACT))
+
+
+def test_yaml_good_tests_pass():
+    yml = ("version: 2\nmodels:\n  - name: mart_status_counts\n    columns:\n      - name: status\n"
+           "        tests:\n          - not_null\n          - accepted_values:\n              values: ['Open', 'Closed']\n"
+           "          - relationships:\n              to: ref('dim_vendor')\n              field: vendor\n")
+    assert G.static_errors(prop(schema_yml=yml), CONTRACT, known_models={"dim_vendor"}) == []
+
+
+def test_description_with_jinja_rejected():
+    for d in ("{{ env_var('K') }}", "x {% if 1 %}", "{# c #}"):
+        assert any("description" in e for e in G.static_errors(prop(model(description=d)), CONTRACT))
+
+
+def test_yaml_description_with_jinja_rejected():
+    yml = "version: 2\nmodels:\n  - name: mart_status_counts\n    description: \"{{ env_var('K') }}\"\n"
+    assert any(e.startswith("schema_yml") for e in G.static_errors(prop(schema_yml=yml), CONTRACT))
+
+
+def test_built_output_columns_checked_for_pii(spark, silver, cfg_settings):
+    spark.sql("DROP TABLE IF EXISTS silver.tickets_pii_probe")
+    sneaky = model("mart_sneaky", "select status as Requester_Name2 from " + S)  # passes static checks
+    # a PII-named OUTPUT column slipping past the static layer is caught after the build
+    assert G._output_pii(["ticket_id", "SUBMITTED_BY"], G.pii_names(CONTRACT)) == ["SUBMITTED_BY"]
+    assert G._output_pii(["ticket_id"], G.pii_names(CONTRACT)) == []
+    assert G.static_errors(prop(sneaky), CONTRACT) == []
+
+
+def test_proposals_not_built_by_a_plain_dbt_build(spark, silver, cfg_settings):
+    from pipeline.gold import run_dbt
+    ws = cfg_settings.dbt_dir / "models" / "proposals"
+    ws.mkdir(parents=True, exist_ok=True)
+    try:
+        (ws / "leftover_probe.sql").write_text("select status from " + S)
+        run_dbt(spark, cfg_settings, ["build", "--select", "leftover_probe"])
+        assert not spark.catalog.tableExists("gold_proposal.leftover_probe")
+    finally:
+        shutil.rmtree(ws, ignore_errors=True)
 
 
 def test_validator_accepts_ref_source_and_with(spec):

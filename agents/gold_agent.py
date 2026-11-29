@@ -33,6 +33,7 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel
 
+from agents.gold_sql_guard import sql_errors
 from agents.graph import AgentSpec
 from agents.profiler import masked_bronze, profile, resolve_pii
 from agents.registry import register
@@ -51,9 +52,6 @@ NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,62}")
 PREFIX = "agent_"
 PROPOSED_BY = "gold_agent"
 
-RAW_SCHEMAS = ("silver", "bronze", "meta", "spark_catalog", "delta")
-FORBIDDEN_KEYWORDS = ("insert", "delete", "drop", "create", "alter", "merge", "update", "grant", "truncate",
-                      "call", "vacuum", "optimize")
 ALLOWED_TESTS = ("unique", "not_null", "accepted_values", "relationships")
 ALLOWED_TEST_ARGS = ("values", "quote", "to", "field")
 
@@ -76,13 +74,7 @@ class WorkspaceBusy(RuntimeError):
 
 # ---------------------------------------------------------------- static (code) validation
 
-_COMMENTS = re.compile(r"/\*.*?\*/|--[^\n]*|\{#.*?#\}", re.S)
-_LITERALS = re.compile(r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.|\"\")*\"", re.S)
-_REF = re.compile(r"""\{\{\s*ref\(\s*(['"])(\w+)\1\s*\)\s*\}\}""")
-_SOURCE = re.compile(r"""\{\{\s*source\(\s*(['"])(\w+)\1\s*,\s*(['"])(\w+)\3\s*\)\s*\}\}""")
-_DIM_KEY = re.compile(r"\{\{\s*dim_key\((.*?)\)\s*\}\}", re.S)
 _REF_ANY = re.compile(r"""ref\(\s*(['"])(\w+)\1\s*\)""")
-_WILDCARD = re.compile(r"(?:\bselect\s+(?:distinct\s+)?|,\s*)(?:\w+\s*\.\s*)?\*")
 _JINJA = re.compile(r"\{[{%#]")
 
 
@@ -102,59 +94,52 @@ def _mentions_pii(text: str, pii: list[str]) -> list[str]:
     return [n for n in pii if _word(n).search(plain)]
 
 
-def _sql_errors(m: DbtModel, pii: list[str]) -> list[str]:
-    p = f"model {m.name}:"
-    if not m.sql.strip():
-        return [f"{p} sql is empty"]
-    errs: list[str] = []
-    text = _COMMENTS.sub(" ", m.sql)
-    hit = _mentions_pii(text, pii)
-    if hit:
-        errs.append(f"{p} references PII column(s) {hit}; PII must never reach gold")
-
-    for mt in _SOURCE.finditer(text):
-        if mt.group(2) != "silver":
-            errs.append(f"{p} source() may only read the silver source (ref()/source() only)")
-    has_source = bool(_SOURCE.search(text))
-    text = _REF.sub(" _ref_ ", text)
-    text = _SOURCE.sub(" _src_ ", text)
-    text = _DIM_KEY.sub(r" (\1) ", text)
-    if _JINJA.search(text):
-        errs.append(f"{p} only ref(), source('silver', ..) and dim_key() Jinja is allowed (no config, hooks, "
-                    "run_query or macros)")
-    code = _LITERALS.sub("''", text).replace("`", "")
-    if re.search(rf"(?<![\w.])(?:{'|'.join(RAW_SCHEMAS)})\s*\.\s*\w", code, re.I):
-        errs.append(f"{p} references a raw table schema directly; use ref()/source() only")
-    if not re.match(r"\s*(select|with)\b", code, re.I):
-        errs.append(f"{p} must be a single SELECT/WITH statement")
-    if ";" in code:
-        errs.append(f"{p} must be a single statement (no semicolons)")
-    bad = sorted({k.lower() for k in re.findall(rf"\b({'|'.join(FORBIDDEN_KEYWORDS)})\b", code, re.I)})
-    if bad:
-        errs.append(f"{p} contains forbidden keyword(s) {bad}; only read-only SELECT is allowed")
-    if has_source and _WILDCARD.search(code):
-        errs.append(f"{p} selects a wildcard from a source; list columns explicitly")
-    return errs
+_TO_REF = re.compile(r"""ref\((['"])([a-z_][a-z0-9_]*)\1\)""")
+_FIELD = re.compile(r"[A-Za-z_]\w*")
+_BAD_VALUE = re.compile(r"[(){}\[\]]|\b(env_var|var|ref|source|doc)\b", re.I)
 
 
-def _check_tests(tests, where: str) -> list[str]:
+def _check_arg(test: str, key: str, val, refs: set[str], where: str) -> str | None:
+    if key == "to":
+        m = _TO_REF.fullmatch(val) if isinstance(val, str) else None
+        return None if m and m.group(2) in refs else f"schema_yml: {where}: relationships.to must be ref() of a proposed or existing gold model"
+    if key == "field":
+        return None if isinstance(val, str) and _FIELD.fullmatch(val) else f"schema_yml: {where}: field must be a plain column name"
+    if key == "quote":
+        return None if isinstance(val, bool) else f"schema_yml: {where}: quote must be true/false"
+    if key == "values":
+        ok = isinstance(val, list) and all(
+            isinstance(v, (int, float, bool)) or (isinstance(v, str) and not _BAD_VALUE.search(v)) for v in val)
+        return None if ok else f"schema_yml: {where}: accepted_values.values must be plain literals (no calls or brackets)"
+    return f"schema_yml: {where}: test argument {key!r} is not allowed"
+
+
+def _check_tests(tests, where: str, refs: set[str]) -> list[str]:
     errs: list[str] = []
     for t in tests if isinstance(tests, list) else [tests]:
         if isinstance(t, str):
             name, args = t, {}
-        elif isinstance(t, dict) and len(t) == 1:
+        elif isinstance(t, dict) and len(t) == 1 and isinstance(next(iter(t.values())), dict):
             name, args = next(iter(t.items()))
-            args = args if isinstance(args, dict) else {}
         else:
             errs.append(f"schema_yml: {where}: unsupported test form")
             continue
         if name not in ALLOWED_TESTS:
-            errs.append(f"schema_yml: {where}: test {name!r} is not allowed (use {list(ALLOWED_TESTS)})")
-        errs += [f"schema_yml: {where}: test argument {k!r} is not allowed" for k in args if k not in ALLOWED_TEST_ARGS]
+            errs.append(f"schema_yml: {where}: test {str(name)!r} is not allowed (use {list(ALLOWED_TESTS)})")
+            continue
+        errs += [e for k, v in args.items() if (e := _check_arg(name, k, v, refs, where))]
     return errs
 
 
-def _yaml_errors(p: GoldProposal, pii: list[str]) -> list[str]:
+def _both_test_keys(d: dict) -> list:
+    out: list = []
+    for key in ("tests", "data_tests"):  # dbt reads both: validate both
+        v = d.get(key) or []
+        out += v if isinstance(v, list) else [v]
+    return out
+
+
+def _yaml_errors(p: GoldProposal, pii: list[str], refs: set[str]) -> list[str]:
     text = p.schema_yml
     if not text.strip():
         return []
@@ -163,7 +148,7 @@ def _yaml_errors(p: GoldProposal, pii: list[str]) -> list[str]:
     if hit:
         errs.append(f"schema_yml: references PII column(s) {hit}")
     if _JINJA.search(text):
-        errs.append("schema_yml: Jinja is not allowed")
+        errs.append("schema_yml: Jinja ({{ {% {#) is not allowed anywhere in schema_yml")
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError:
@@ -182,18 +167,19 @@ def _yaml_errors(p: GoldProposal, pii: list[str]) -> list[str]:
             errs.append(f"schema_yml: unknown model {n!r} (not in `models`)")
         extra = set(ym) - {"name", "description", "columns", "tests", "data_tests"}
         errs += [f"schema_yml: model {n}: key {k!r} is not allowed" for k in sorted(extra)]
-        errs += _check_tests(ym.get("tests") or ym.get("data_tests") or [], f"model {n}")
+        errs += _check_tests(_both_test_keys(ym), f"model {n}", refs)
         for c in ym.get("columns") or []:
-            if not isinstance(c, dict):
-                errs.append(f"schema_yml: model {n}: column entries must be mappings")
+            if not isinstance(c, dict) or not isinstance(c.get("name"), str) or not _FIELD.fullmatch(c["name"]):
+                errs.append(f"schema_yml: model {n}: columns must be mappings with a plain name")
                 continue
             extra = set(c) - {"name", "description", "tests", "data_tests"}
             errs += [f"schema_yml: model {n}: column key {k!r} is not allowed" for k in sorted(extra)]
-            errs += _check_tests(c.get("tests") or c.get("data_tests") or [], f"model {n} column {c.get('name')}")
+            errs += _check_tests(_both_test_keys(c), f"model {n} column {c['name']}", refs)
     return errs
 
 
-def static_errors(p: GoldProposal, contract) -> list[str]:
+def static_errors(p: GoldProposal, contract, known_models: set[str] | None = None) -> list[str]:
+    """All code checks that need no dbt/Spark. `known_models` = existing gold model names (valid ref targets)."""
     errs: list[str] = []
     if not p.models:
         errs.append("proposal contains no models")
@@ -204,10 +190,14 @@ def static_errors(p: GoldProposal, contract) -> list[str]:
         if not NAME_RE.fullmatch(m.name):
             errs.append(f"model name {m.name!r} must match {NAME_RE.pattern}")
             continue
-        errs += _sql_errors(m, pii)
+        errs += sql_errors(m.name, m.sql, pii)
+        if _mentions_pii(m.sql, pii):  # text-level belt for the AST identifier check
+            errs.append(f"model {m.name}: references PII column(s) {_mentions_pii(m.sql, pii)}; PII must never reach gold")
+        if _JINJA.search(m.description) or "[[" in m.description:
+            errs.append(f"model {m.name}: description must not contain Jinja ({{{{ {{% {{#)")
         if _mentions_pii(m.description, pii):
             errs.append(f"model {m.name}: description references a PII column")
-    return errs + _yaml_errors(p, pii)
+    return errs + _yaml_errors(p, pii, set(names) | set(known_models or ()))
 
 
 # ---------------------------------------------------------------- name resolution and files
@@ -332,13 +322,25 @@ def _node_name(failure: str) -> str | None:
     return head if re.fullmatch(r"[\w.]+", head) else None
 
 
-def _dbt_errors(spark, p: GoldProposal, settings: Settings, mapping: dict[str, str]) -> list[str]:
-    spark.version  # start the lazy session before dbt's `session` method calls getOrCreate
+def _output_pii(columns: list[str], pii: list[str]) -> list[str]:
+    lowered = {n.lower() for n in pii}
+    return [c for c in columns if c.lower() in lowered]
+
+
+def _dbt_errors(spark, p: GoldProposal, settings: Settings, mapping: dict[str, str], pii: list[str]) -> list[str]:
+    out_errs: list[str] = []
     try:
+        spark.version  # start the lazy session before dbt's `session` method calls getOrCreate
         with _workspace(settings) as ws:
             _write_new(_plan(p, ws, mapping, None, "schema.yml"))
             try:
-                res = run_dbt(spark, settings, ["build", "--select", "path:models/proposals"])
+                res = run_dbt(spark, settings, ["build", "--select", "path:models/proposals",
+                                                "--vars", "{gold_proposals: true}"])
+                if res.success:  # belt and braces: no PII-named column in what was actually built
+                    for m in p.models:
+                        bad = _output_pii(spark.table(f"{PROPOSAL_SCHEMA}.{mapping[m.name]}").columns, pii)
+                        if bad:
+                            out_errs.append(f"model {m.name}: built output has PII column(s) {bad}")
             finally:
                 try:
                     spark.sql(f"DROP SCHEMA IF EXISTS {PROPOSAL_SCHEMA} CASCADE")
@@ -349,7 +351,7 @@ def _dbt_errors(spark, p: GoldProposal, settings: Settings, mapping: dict[str, s
     except Exception as e:  # never crash the graph: regenerate with a value-free message
         return [f"dbt build could not run ({type(e).__name__})"]
     if res.success:
-        return []
+        return out_errs
     errs, seen = [], set()
     for f in res.failures:
         node = _node_name(f)
@@ -363,13 +365,14 @@ def _dbt_errors(spark, p: GoldProposal, settings: Settings, mapping: dict[str, s
 
 def validate_proposal(spark, p: GoldProposal, settings: Settings) -> list[str]:
     contract = load_contract(settings.config_dir / CONTRACT_FILE)
-    errs = static_errors(p, contract)
-    res = resolve_names(p.models, existing_names(settings))
+    known = existing_names(settings)
+    errs = static_errors(p, contract, known)
+    res = resolve_names(p.models, known)
     errs += [f"model {n}: name collides with an existing model and {PREFIX}{n} is taken too; choose another name"
              for n, alt in res.collisions if alt is None]
     if errs:
         return errs
-    return _dbt_errors(spark, p, settings, res.mapping)
+    return _dbt_errors(spark, p, settings, res.mapping, pii_names(contract))
 
 
 # ---------------------------------------------------------------- context, render, promote
@@ -440,7 +443,7 @@ def render_artifact(p: GoldProposal, settings: Settings) -> tuple[str, str]:
 def promote_decided(p: GoldProposal, decision: dict | None, settings: Settings) -> list[Path]:
     """Copy the approved models into dbt/models/gold/; never overwrites; raises ValueError if the
     proposal is unsafe or a name cannot be resolved (nothing is written then)."""
-    errs = static_errors(p, load_contract(settings.config_dir / CONTRACT_FILE))
+    errs = static_errors(p, load_contract(settings.config_dir / CONTRACT_FILE), existing_names(settings))
     res = resolve_names(p.models, existing_names(settings))
     errs += [f"model {n}: {n} and {PREFIX}{n} both already exist" for n, alt in res.collisions if alt is None]
     if errs:
