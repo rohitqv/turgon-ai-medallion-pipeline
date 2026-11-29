@@ -142,6 +142,7 @@ class NullTokensParams(StrictParams):
 
 @register("null_tokens")
 class NullTokens(ColumnRule):
+    """Treat the given tokens (plus global null tokens) as NULL."""
     params_model = NullTokensParams
 
     def column(self, c, p, ctx, action):
@@ -155,6 +156,7 @@ class TextSanitizeParams(StrictParams):
 
 @register("text_sanitize")
 class TextSanitize(ColumnRule):
+    """Clean text columns (whitespace, control characters; optionally neutralize spreadsheet formulas)."""
     params_model = TextSanitizeParams
 
     def column(self, c, p, ctx, action):
@@ -183,6 +185,7 @@ class ParseTimestampParams(StrictParams):
 
 @register("parse_timestamp")
 class ParseTimestamp(ColumnRule):
+    """Parse strings to timestamps with the listed formats (UTC); unparseable values are affected."""
     params_model = ParseTimestampParams
 
     def column(self, c, p, ctx, action):
@@ -258,6 +261,7 @@ class ParseMoneyParams(StrictParams):
 
 @register("parse_money")
 class ParseMoney(ColumnRule):
+    """Parse currency strings to doubles; unparseable or disallowed negative values are affected."""
     params_model = ParseMoneyParams
 
     def column(self, c, p, ctx, action):
@@ -280,6 +284,7 @@ class ParseNumberParams(StrictParams):
 
 @register("parse_number")
 class ParseNumber(ColumnRule):
+    """Parse numeric strings to double or int; unparseable values are affected."""
     params_model = ParseNumberParams
 
     def column(self, c, p, ctx, action):
@@ -400,6 +405,7 @@ class RangeParams(StrictParams):
 
 @register("range")
 class RangeRule(ColumnRule):
+    """Values outside min/max, or equal to a sentinel value, are affected."""
     params_model = RangeParams
 
     def column(self, c, p, ctx, action):
@@ -422,6 +428,7 @@ class PatternParams(StrictParams):
 
 @register("pattern")
 class PatternRule(ColumnRule):
+    """Non-null values not matching the regex are affected."""
     params_model = PatternParams
 
     def column(self, c, p, ctx, action):
@@ -459,6 +466,7 @@ class ConditionalPresenceParams(StrictParams):
 
 @register("conditional_presence")
 class ConditionalPresence:
+    """Flag rows where then_column is missing (or present) when if_column holds one of the given values."""
     params_model = ConditionalPresenceParams
 
     def apply(self, df: DataFrame, rule: Rule, ctx: RuleContext) -> RuleOutput:

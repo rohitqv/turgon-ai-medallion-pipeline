@@ -238,3 +238,13 @@ def test_spec_prompt_name_selects_generate_prompt(env):
     a, b, _ = llms(env, mid, FakeChat(json=[OK_REVIEW]))
     run_agent(spec, env, llm_mid=a, llm_review=b)
     assert "ALT for tickets" in mid.json_seen[0][0].content
+
+
+def test_promote_decided_receives_decision(env):
+    seen = []
+    spec = make_spec([], [])
+    spec.promote_decided = lambda m, d: seen.append((m.value, d["by"])) or [Path("x")]
+    a, b, _ = llms(env, FakeChat(json=[Out(value="good")]), FakeChat(json=[OK_REVIEW]))
+    pid = run_agent(spec, env, llm_mid=a, llm_review=b)
+    resume(spec, pid, {"action": "approve", "by": "erin", "reason": None}, env)
+    assert seen == [("good", "erin")]

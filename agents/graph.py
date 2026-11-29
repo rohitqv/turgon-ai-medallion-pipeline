@@ -48,6 +48,9 @@ class AgentSpec:
     render_artifact: Callable[[BaseModel], tuple[str, str]]
     promote: Callable[[BaseModel], list[Path]]
     prompt: str = "generate"  # prompt file under agents/prompts/<name>/ used by the generate node
+    # optional: when set, promote receives the human decision ({"action","by","reason"}) too and
+    # `promote` is not called by the graph (lets artifacts record the approver)
+    promote_decided: Callable[[BaseModel, dict], list[Path]] | None = None
 
 
 class AgentState(TypedDict):
@@ -151,7 +154,11 @@ def build_graph(spec: AgentSpec, llm_mid: LLM | None, llm_review: LLM | None, ch
         return "promote" if state["decision"]["action"] == "approve" else END
 
     def promote(state: AgentState) -> dict:
-        spec.promote(spec.output_model.model_validate(state["proposal"]))
+        model = spec.output_model.model_validate(state["proposal"])
+        if spec.promote_decided is not None:
+            spec.promote_decided(model, state["decision"])
+        else:
+            spec.promote(model)
         return {}
 
     g = StateGraph(AgentState)

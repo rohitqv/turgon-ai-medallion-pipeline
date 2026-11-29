@@ -333,6 +333,61 @@ def cast_stats(df: DataFrame, column: str, target_type: str, formats: list[str])
     return CastStats(rtype, total, considered, ok, failed, rate, ex)
 
 
+class CannotDryRun(Exception):
+    """The rule is valid but reads columns that bronze_agent does not have (enrichment outputs)."""
+
+    def __init__(self, columns: list[str]):
+        super().__init__(f"cannot dry-run: columns {columns} are not in bronze_agent")
+        self.columns = columns
+
+
+@dataclass
+class RuleStats:
+    rule_id: str
+    affected: int
+    total: int
+    examples: list[dict]
+
+    @property
+    def rate(self) -> float:
+        return round(self.affected / self.total, 4) if self.total else 0.0
+
+
+def rule_stats(spark: SparkSession, contract: SchemaContract | None, rule: Rule,
+               seeds_dir: Path | None = None) -> RuleStats:
+    """Dry-run ONE rule on the masked `bronze_agent` view (no default rules). Shared by the `test_rule`
+    tool and by code validators (no text parsing). Raises ContractError / ToolGuardError on invalid
+    rules and CannotDryRun for rules reading enrichment outputs."""
+    if contract is not None:
+        _check_output_names(contract)  # load_rules-level contract checks
+    df = _view(spark)
+    if contract is None:
+        available = set(df.columns)
+    else:
+        df = resolve_aliases(df, contract)
+        available = {c.name for c in contract.columns} | {c for e in contract.enrichments for c in e.columns}
+    validate_rule(rule, contract, available)
+    cols = list(dict.fromkeys([*rule.columns, *_referenced(rule.params)]))
+    absent = [c for c in cols if c not in df.columns]
+    if absent:
+        raise CannotDryRun(absent)
+    seeds = {}
+    seed = rule.params.get("seed")
+    if isinstance(seed, str):
+        if seeds_dir is not None:
+            sdir = seeds_dir
+        else:
+            from pipeline.settings import get_settings
+
+            sdir = get_settings().seeds_dir
+        seeds = load_seeds(spark, sdir)
+        if seed not in seeds:
+            raise ToolGuardError(f"seed {seed!r} not found in {sdir}")
+    ctx = RuleContext(run_date=datetime.now(timezone.utc).date(), entity_values={}, seeds=seeds)
+    affected, total, ex = _apply_rule(rule, ctx, df, cols)
+    return RuleStats(rule.id, affected, total, ex)
+
+
 # --------------------------------------------------------------------------- tools
 
 TOOL_NAMES = ("profile_column", "run_sql", "test_cast", "test_rule")
@@ -405,36 +460,13 @@ def make_tools(
             data.setdefault("why", "agent test")
             data.setdefault("proposed_by", "agent:test_rule")
             rule = Rule.model_validate(data)
-            if contract is not None:
-                _check_output_names(contract)  # load_rules-level contract checks
-            df = _view(spark)
-            if contract is None:
-                available = set(df.columns)
-            else:
-                df = resolve_aliases(df, contract)
-                available = {c.name for c in contract.columns} | {c for e in contract.enrichments for c in e.columns}
-            validate_rule(rule, contract, available)
-            cols = list(dict.fromkeys([*rule.columns, *_referenced(rule.params)]))
-            absent = [c for c in cols if c not in df.columns]
-            if absent:
-                return (f"rule {rule.id} is valid but cannot be dry-run: column(s) {absent} are enrichment "
+            try:
+                st = rule_stats(spark, contract, rule, seeds_dir)
+            except CannotDryRun as e:
+                return (f"rule {rule.id} is valid but cannot be dry-run: column(s) {e.columns} are enrichment "
                         "outputs and enrichments are not joined in bronze_agent")
-            seeds = {}
-            seed = rule.params.get("seed")
-            if isinstance(seed, str):
-                if seeds_dir is not None:
-                    sdir = seeds_dir
-                else:
-                    from pipeline.settings import get_settings
-
-                    sdir = get_settings().seeds_dir
-                seeds = load_seeds(spark, sdir)
-                if seed not in seeds:
-                    raise ToolGuardError(f"seed {seed!r} not found in {sdir}")
-            ctx = RuleContext(run_date=datetime.now(timezone.utc).date(), entity_values={}, seeds=seeds)
-            affected, total, ex = _apply_rule(rule, ctx, df, cols)
-            rate = round(affected / total, 4) if total else 0.0
-            return _report(f"rule {rule.id} ({rule.type}, {rule.action}): affected={affected} total={total} rate={rate}", ex)
+            return _report(f"rule {rule.id} ({rule.type}, {rule.action}): affected={st.affected} total={st.total} "
+                           f"rate={st.rate}", st.examples)
 
         return bounded(run, "test_rule")
 
