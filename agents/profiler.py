@@ -56,6 +56,8 @@ _PHONE = (
     r"\+?\d(?:[\s()-]{0,2}\d){6,}(?!\.?\d)"
 )
 _CONTROL = r"[\x00-\x1f\x7f]"
+# ONE whitespace class used by both Python and Spark (Java `\s` alone is ASCII-only).
+_WS = r"[\s\u00a0\u1680\u2000-\u200d\u2028\u2029\u202f\u205f\u2060\u3000\ufeff]+"
 
 
 class ColumnProfile(BaseModel):
@@ -113,19 +115,20 @@ def _resolve_pii(requested: list, columns: list[str]) -> set[str]:
     return out
 
 
-def _redact(c: Column, person_values: list[str]) -> Column:
-    """Replace known person names -> <person>, emails -> <email>, phone-like runs -> <phone>."""
-    vals = sorted({v for v in person_values}, key=lambda v: (-len(v), v))
+def _redact(c: Column, person_values: list[str], phone: bool) -> Column:
+    """Replace known person names -> <person> and emails -> <email>; phone-like runs -> <phone>
+    only when `phone` (free-text columns: bare digit runs elsewhere are epochs, costs, ids)."""
+    vals = sorted(set(person_values), key=lambda v: (-len(v), v))
     for i in range(0, len(vals), PERSON_CHUNK):
-        alt = "|".join(re.escape(v) for v in vals[i : i + PERSON_CHUNK])
-        c = F.regexp_replace(c, rf"(?i)(?<![\w])(?:{alt})(?![\w])", "<person>")
+        alt = "|".join(_WS.join(re.escape(t) for t in v.split(" ")) for v in vals[i : i + PERSON_CHUNK])
+        c = F.regexp_replace(c, rf"(?iu)(?<![\w])(?:{alt})(?![\w])", "<person>")
     c = F.regexp_replace(c, _EMAIL, "<email>")
-    return F.regexp_replace(c, _PHONE, "<phone>")
+    return F.regexp_replace(c, _PHONE, "<phone>") if phone else c
 
 
 def _squash(c: Column) -> Column:
-    """Strip control chars and collapse whitespace: the text profile() will emit."""
-    return F.trim(F.regexp_replace(_clean(c), r"\s+", " "))
+    """Strip control chars and collapse whitespace (one shared class): what profile() emits."""
+    return F.trim(F.regexp_replace(_clean(c), _WS, " "))
 
 
 def masked_bronze(
@@ -140,19 +143,19 @@ def masked_bronze(
     * `pii_columns` (names or [name, *aliases] groups, case-insensitive; unknown names raise
       ValueError, an empty list raises) become per-process HMAC tokens
       sha2(salt || value); NULL stays NULL and null tokens (n/a, ...) are kept as-is.
-    * Free-text columns only are normalized (control chars, whitespace) and then redacted of
-      every distinct raw PII value (captured before tokenising), email address and
-      phone-like digit run. `text_columns` (names or [name, *aliases] groups, case-insensitive;
-      unmatched names ignored) overrides the default auto-detection: non-PII string columns
-      with average length > 30. Other columns (epochs, costs, short categoricals) pass through
-      unchanged, so their formats stay discoverable.
+    * EVERY non-PII string column is normalized (control chars, one shared whitespace class)
+      and redacted of every distinct raw PII value (captured before tokenising) and email
+      address. Phone-like digit runs are redacted only in free-text columns = declared
+      `text_columns` (names or [name, *aliases] groups, case-insensitive; a declared name
+      matching no column raises ValueError) UNION auto-detected long text (avg length > 30),
+      so epochs and costs elsewhere stay discoverable.
     """
     src = spark.table(source_table)
     pii = _resolve_pii(pii_columns, src.columns)
     people: list[str] = []
     for name in sorted(pii):
         for r in src.where(_q(name).isNotNull()).select(_q(name).cast("string").alias("v")).distinct().collect():
-            v = re.sub(r"\s+", " ", re.sub(_CONTROL, " ", r["v"])).strip()
+            v = re.sub(_WS, " ", re.sub(_CONTROL, " ", r["v"])).strip()
             if len(v) >= MIN_PERSON_LEN:
                 people.append(v)
     people = [
@@ -161,13 +164,18 @@ def masked_bronze(
         if not spark.createDataFrame([(v,)], "v string").select(is_null_token(F.col("v"))).first()[0]
     ]
     string_cols = [f.name for f in src.schema.fields if isinstance(f.dataType, StringType)]
-    if text_columns is None:
-        cand = [n for n in string_cols if n not in pii and not n.startswith("_")]
-        avgs = src.agg(*[F.avg(F.length(_q(n))).alias(f"a{i}") for i, n in enumerate(cand)]).first() if cand else None
-        free_text = {n for i, n in enumerate(cand) if (avgs[f"a{i}"] or 0) > LONG_TEXT_AVG_LEN}
-    else:
-        wanted = {n.lower() for item in text_columns for n in ([item] if isinstance(item, str) else item)}
-        free_text = {n for n in string_cols if n.lower() in wanted and n not in pii}
+    cand = [n for n in string_cols if n not in pii and not n.startswith("_")]
+    avgs = src.agg(*[F.avg(F.length(_q(n))).alias(f"a{i}") for i, n in enumerate(cand)]).first() if cand else None
+    free_text = {n for i, n in enumerate(cand) if (avgs[f"a{i}"] or 0) > LONG_TEXT_AVG_LEN}
+    by_lower: dict[str, list[str]] = {}
+    for n in string_cols:
+        by_lower.setdefault(n.lower(), []).append(n)
+    for item in text_columns or []:
+        names = [item] if isinstance(item, str) else list(item)
+        hit = [n for x in names for n in by_lower.get(x.lower(), [])]
+        if not hit:
+            raise ValueError(f"declared free-text column {names} matches no string column of the source table")
+        free_text.update(n for n in hit if n not in pii)
     cols: list[Column] = []
     for name in src.columns:
         if name.startswith("_"):
@@ -177,8 +185,8 @@ def masked_bronze(
             raw = c.cast("string")
             token = F.sha2(F.concat(F.lit(_SALT), raw), 256)
             cols.append(F.when(is_null_token(raw), raw).otherwise(token).alias(name))
-        elif name in free_text:
-            cols.append(_redact(_squash(c), people).alias(name))
+        elif name in string_cols:
+            cols.append(_redact(_squash(c), people, phone=name in free_text).alias(name))
         else:
             cols.append(c)
     df = src.select(*cols)

@@ -161,10 +161,12 @@ def mixed_table(spark):
     rows = [
         Row(
             submitted_by="Lisa Chen",
-            assigned_to="Lisa Chen",
+            assigned_to="Lisa Chen" if i % 2 else "Lisa\u2003Chen" if i == 2 else "Acme HVAC",
             created_at="1712345678",
             cost="12345678.50",
-            notes="Lisa  Chen\x01 said call back, the pipe in the lobby is leaking again " + str(i),
+            notes="Lisa  Chen\x01 said call back, the pipe in the lobby is leaking again " + str(i)
+            if i < 8
+            else "Lisa\u00a0Chen said call 555-123-4567, the pipe in the lobby is leaking again",
         )
         for i in range(10)
     ]
@@ -174,19 +176,27 @@ def mixed_table(spark):
     spark.sql(f"DROP TABLE IF EXISTS {t}")
 
 
-def test_redaction_only_in_free_text(spark, mixed_table):
+def test_person_email_everywhere_phone_only_free_text(spark, mixed_table):
     masked_bronze(spark, ["submitted_by"], source_table=mixed_table)
-    r = spark.table("bronze_agent").first()
-    assert r.created_at == "1712345678" and r.cost == "12345678.50"
-    assert r.assigned_to == "Lisa Chen"  # short categorical: not rewritten
-    assert r.notes.startswith("<person> said call back")  # normalized, then redacted
+    rows = spark.table("bronze_agent").collect()
+    assert all(r.created_at == "1712345678" and r.cost == "12345678.50" for r in rows)
+    assert {r.assigned_to for r in rows} == {"<person>", "Acme HVAC"}  # incl. U+2003-separated
+    assert all("Lisa" not in r.notes and "Chen" not in r.notes for r in rows)  # incl. NBSP-separated
+    assert all(r.notes.startswith("<person> said") for r in rows)
+    assert sum("<phone>" in r.notes for r in rows) == 2 and not any("555" in r.notes for r in rows)
     shapes = {c.name: dict(c.shapes) for c in profile(spark).columns}
     assert shapes["created_at"] == {"9999999999": 10}
     assert shapes["cost"] == {"99999999.99": 10}
-    # explicit override: treat assigned_to as free text too
+
+
+def test_declared_free_text_unions_auto_and_fails_closed(spark, mixed_table):
+    # declared column is added to (not replacing) auto-detected long text; notes stay redacted
     masked_bronze(spark, ["submitted_by"], source_table=mixed_table, text_columns=[["ASSIGNED_TO"]])
-    r = spark.table("bronze_agent").first()
-    assert r.assigned_to == "<person>" and "Lisa" in r.notes
+    assert all("Lisa" not in r.notes for r in spark.table("bronze_agent").collect())
+    with pytest.raises(ValueError):
+        masked_bronze(spark, ["submitted_by"], source_table=mixed_table, text_columns=["nope"])
+    with pytest.raises(ValueError):
+        masked_bronze(spark, ["submitted_by"], source_table=mixed_table, text_columns=[["nope", "nada"]])
 
 
 NEAR_SRC = "bronze.prof_near_fixture"
