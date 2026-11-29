@@ -153,3 +153,78 @@ def test_judge_tier_differs(tmp_path):
     with pytest.raises(AssertionError):
         load_llm_config(cfg)
     assert load_llm_config()["tiers"]["judge"] == "o3"
+
+
+class RateLimited(Exception):
+    pass
+
+
+def test_call_json_non_retryable_error_logged_and_wrapped(conn):
+    chat = FakeChat(["bad", RateLimited("429")])
+    with pytest.raises(LLMCallFailed) as ei:
+        make(conn, chat).call_json(MSG, Out, agent="t", proposal_id="p")
+    assert isinstance(ei.value.last_error, RateLimited) and chat.calls == 2
+    row = conn.execute("SELECT * FROM llm_calls").fetchone()
+    assert row["status"] == "failed" and row["input_tokens"] == 1000  # attempt 1 tokens kept
+    assert db.run_cost(conn, "p") > 0
+
+
+def test_call_json_non_retryable_first_error_no_retry(conn):
+    chat = FakeChat([RateLimited("429"), Out(label="a")])
+    with pytest.raises(LLMCallFailed):
+        make(conn, chat).call_json(MSG, Out, agent="t", proposal_id="p")
+    assert chat.calls == 1
+    assert conn.execute("SELECT status FROM llm_calls").fetchone()[0] == "failed"
+
+
+class ToolChat(FakeChat):
+    def invoke(self, messages):
+        self.calls += 1
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def test_chat_with_tools_non_retryable_error(conn):
+    chat = ToolChat([RateLimited("429")])
+    with pytest.raises(LLMCallFailed) as ei:
+        make(conn, chat).chat_with_tools(MSG, [], agent="t", proposal_id="p")
+    assert isinstance(ei.value.last_error, RateLimited) and chat.calls == 1
+    assert conn.execute("SELECT status FROM llm_calls").fetchone()[0] == "failed"
+
+
+def test_chat_with_tools_two_timeouts_fail(conn):
+    chat = ToolChat([TimeoutError(), TimeoutError()])
+    with pytest.raises(LLMCallFailed):
+        make(conn, chat).chat_with_tools(MSG, [], agent="t", proposal_id="p")
+    assert chat.calls == 2
+    assert conn.execute("SELECT status FROM llm_calls").fetchone()[0] == "failed"
+
+
+def test_parse_failure_then_timeout_is_two_invocations(conn):
+    chat = FakeChat(["bad", TimeoutError(), Out(label="never")])
+    with pytest.raises(LLMCallFailed):
+        make(conn, chat).call_json(MSG, Out, agent="t", proposal_id="p")
+    assert chat.calls == 2
+
+
+def test_cap_includes_in_flight_cost_of_first_attempt(conn):
+    chat = FakeChat(["bad", Out(label="a")], tokens=(1_000_000, 0))  # attempt 1 costs 0.40
+    with pytest.raises(CostCapExceeded):
+        make(conn, chat, cap=0.3).call_json(MSG, Out, agent="t", proposal_id="p")
+    assert chat.calls == 1
+    row = conn.execute("SELECT * FROM llm_calls").fetchone()
+    assert row["status"] == "cost_cap" and row["cost_usd"] == pytest.approx(0.40)
+    assert db.run_cost(conn, "p") == pytest.approx(0.40)
+
+
+def test_cache_key_differs_by_model_and_message(conn, tmp_path):
+    chat = FakeChat([Out(label="a"), Out(label="b"), Out(label="c")])
+    llm = make(conn, chat)
+    llm.call_json(MSG, Out, agent="t", proposal_id=None)
+    llm.call_json([HumanMessage(content="other")], Out, agent="t", proposal_id=None)
+    assert chat.calls == 2  # different message -> miss
+    llm_mid = make(conn, chat, tier="mid")
+    llm_mid.call_json(MSG, Out, agent="t", proposal_id=None)
+    assert chat.calls == 3  # different model -> miss

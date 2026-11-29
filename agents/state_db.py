@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import secrets
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -31,6 +32,29 @@ _PROPOSAL_FIELDS = ("status", "artifact_path", "summary_path", "risk_flags_json"
                     "approved_by", "decided_at", "reason")
 
 
+# One module-level lock serialises all access through shared connections (the
+# connection is opened with check_same_thread=False so thread pools can share it).
+_LOCK = threading.RLock()
+
+
+class _Result:
+    def __init__(self, rows, rowcount):
+        self._rows, self.rowcount = rows, rowcount
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return self._rows
+
+
+def _x(conn, sql, params=()):
+    """Run one statement under the lock and materialise its rows inside it."""
+    with _LOCK:
+        cur = conn.execute(sql, params)
+        return _Result(cur.fetchall(), cur.rowcount)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -38,21 +62,22 @@ def _now() -> str:
 def connect(path: Path) -> sqlite3.Connection:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, isolation_level=None)  # autocommit: each write is its own short txn
+    conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)  # autocommit: each write is its own short txn
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.executescript(_SCHEMA)
+    _x(conn, "PRAGMA journal_mode=WAL")
+    _x(conn, "PRAGMA foreign_keys=ON")
+    with _LOCK:
+        conn.executescript(_SCHEMA)
     return conn
 
 
 def cache_get(conn: sqlite3.Connection, key: str) -> dict | None:
-    row = conn.execute("SELECT response_json FROM llm_cache WHERE key=?", (key,)).fetchone()
+    row = _x(conn, "SELECT response_json FROM llm_cache WHERE key=?", (key,)).fetchone()
     return json.loads(row["response_json"]) if row else None
 
 
 def cache_put(conn: sqlite3.Connection, key: str, response: dict) -> None:
-    conn.execute("INSERT OR REPLACE INTO llm_cache(key, response_json, created_at) VALUES (?,?,?)",
+    _x(conn, "INSERT OR REPLACE INTO llm_cache(key, response_json, created_at) VALUES (?,?,?)",
                  (key, json.dumps(response), _now()))
 
 
@@ -62,7 +87,7 @@ def log_call(conn: sqlite3.Connection, **fields) -> None:
         raise ValueError(f"unknown llm_calls fields: {sorted(unknown)}")
     cols = list(fields) + ["created_at"]
     vals = list(fields.values()) + [_now()]
-    conn.execute(f"INSERT INTO llm_calls({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals)
+    _x(conn, f"INSERT INTO llm_calls({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals)
 
 
 def create_proposal(conn: sqlite3.Connection, agent: str, kind: str) -> str:
@@ -70,7 +95,7 @@ def create_proposal(conn: sqlite3.Connection, agent: str, kind: str) -> str:
     while True:
         pid = f"{agent}-{day}-{secrets.token_hex(2)}"
         try:
-            conn.execute("INSERT INTO proposals(id, agent, kind, status, created_at) "
+            _x(conn, "INSERT INTO proposals(id, agent, kind, status, created_at) "
                          "VALUES (?,?,?,'proposed',?)", (pid, agent, kind, _now()))
             return pid
         except sqlite3.IntegrityError:
@@ -84,21 +109,21 @@ def set_proposal(conn: sqlite3.Connection, proposal_id: str, **fields) -> None:
     if not fields:
         return
     sets = ", ".join(f"{k}=?" for k in fields)
-    cur = conn.execute(f"UPDATE proposals SET {sets} WHERE id=?", [*fields.values(), proposal_id])
+    cur = _x(conn, f"UPDATE proposals SET {sets} WHERE id=?", [*fields.values(), proposal_id])
     if cur.rowcount == 0:
         raise KeyError(proposal_id)
 
 
 def list_proposals(conn: sqlite3.Connection, status: str | None = None) -> list[dict]:
     if status is None:
-        rows = conn.execute("SELECT * FROM proposals ORDER BY created_at, id").fetchall()
+        rows = _x(conn, "SELECT * FROM proposals ORDER BY created_at, id").fetchall()
     else:
-        rows = conn.execute("SELECT * FROM proposals WHERE status=? ORDER BY created_at, id",
+        rows = _x(conn, "SELECT * FROM proposals WHERE status=? ORDER BY created_at, id",
                             (status,)).fetchall()
     return [dict(r) for r in rows]
 
 
 def run_cost(conn: sqlite3.Connection, proposal_id: str) -> float:
-    row = conn.execute("SELECT COALESCE(SUM(cost_usd),0) AS c FROM llm_calls WHERE proposal_id=?",
+    row = _x(conn, "SELECT COALESCE(SUM(cost_usd),0) AS c FROM llm_calls WHERE proposal_id=?",
                        (proposal_id,)).fetchone()
     return float(row["c"])

@@ -30,3 +30,19 @@ def test_cache_and_run_cost(tmp_path):
     db.log_call(conn, agent="x", proposal_id="p2", cost_usd=9.0, status="ok")
     assert db.run_cost(conn, "p1") == 0.75
     assert db.run_cost(conn, "none") == 0.0
+
+
+def test_concurrent_log_call_from_threads(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    conn = db.connect(tmp_path / "a.db")
+
+    def work(i):
+        for j in range(25):
+            db.log_call(conn, agent="x", proposal_id="p", cost_usd=0.01, status="ok")
+            db.run_cost(conn, "p")
+
+    with ThreadPoolExecutor(4) as ex:
+        list(ex.map(work, range(4)))
+    assert conn.execute("SELECT COUNT(*) FROM llm_calls").fetchone()[0] == 100
+    assert db.run_cost(conn, "p") == pytest.approx(1.0)

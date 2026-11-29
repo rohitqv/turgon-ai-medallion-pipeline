@@ -59,6 +59,13 @@ def _usage(raw) -> tuple[int, int]:
 
 
 class LLM:
+    """Budgeted LLM client.
+
+    Cost cap: with a `proposal_id` the cap applies to that proposal's logged spend
+    (`run_cost`); with `proposal_id=None` it applies to this LLM instance's running total.
+    Cache key = sha256(rendered messages + model id + schema class name), so a different
+    model, prompt or schema name misses the cache.
+    """
     def __init__(self, tier: Literal["cheap", "mid", "judge"], conn, cost_cap_usd: float,
                  chat_factory: Callable[[str], BaseChatModel] | None = None,
                  config_path: Path | None = None):
@@ -84,8 +91,10 @@ class LLM:
             return 0.0
         return in_tok / 1e6 * p["input"] + out_tok / 1e6 * p["output"]
 
-    def _check_cap(self, proposal_id: str | None) -> None:
-        spent = state_db.run_cost(self.conn, proposal_id) if proposal_id else self._spent
+    def _check_cap(self, proposal_id: str | None, pending: float = 0.0) -> None:
+        """`pending` = cost of earlier attempts of this call not yet logged."""
+        base = state_db.run_cost(self.conn, proposal_id) if proposal_id else self._spent
+        spent = base + pending
         if spent >= self.cost_cap_usd:
             raise CostCapExceeded(f"cost {spent:.4f} USD >= cap {self.cost_cap_usd:.4f} USD")
 
@@ -126,7 +135,7 @@ class LLM:
         kind: str | None = None  # kind of the first failure; a retry is only for that kind
         for attempt in range(MAX_ATTEMPTS):
             try:
-                self._check_cap(proposal_id)
+                self._check_cap(proposal_id, self._cost(in_tok, out_tok))
             except CostCapExceeded:
                 self._finish_failed(agent, proposal_id, phash, messages, in_tok, out_tok,
                                     started, "cost_cap")
@@ -136,6 +145,10 @@ class LLM:
             except TIMEOUT_ERRORS as e:
                 last_error, kind = e, "timeout"
                 continue
+            except Exception as e:  # non-retryable API failure (rate limit, auth, ...)
+                self._finish_failed(agent, proposal_id, phash, messages, in_tok, out_tok,
+                                    started, "failed", str(e))
+                raise LLMCallFailed(f"LLM call failed: {e}", e) from e
             raw = out.get("raw")
             i, o = _usage(raw)
             in_tok, out_tok = in_tok + i, out_tok + o
@@ -184,6 +197,11 @@ class LLM:
             except TIMEOUT_ERRORS as e:
                 last_error = e
                 continue
+            except Exception as e:  # non-retryable API failure
+                self._log(agent=agent, proposal_id=proposal_id, phash=phash, messages=messages,
+                          output=str(e), in_tok=0, out_tok=0, cost=0.0, started=started,
+                          status="failed")
+                raise LLMCallFailed(f"LLM call failed: {e}", e) from e
             i, o = _usage(msg)
             self._log(agent=agent, proposal_id=proposal_id, phash=phash, messages=messages,
                       output=json.dumps({"content": msg.content, "tool_calls": msg.tool_calls},
