@@ -1,0 +1,47 @@
+version: 1
+source: engine_fx
+key: ticket_id
+columns:
+- name: ticket_id
+  type: string
+  semantic_type: identifier
+  description: Primary key
+- name: created_at
+  aliases: [created]
+  type: timestamp
+  semantic_type: timestamp
+  formats: [yyyy-MM-dd HH:mm:ss, MM/dd/yyyy]
+- name: resolved_at
+  type: timestamp
+  semantic_type: timestamp
+  formats: [yyyy-MM-dd HH:mm:ss, MM/dd/yyyy]
+  required: false
+- name: cost
+  type: double
+  semantic_type: money
+  sensitivity: financial
+- name: category
+  type: string
+  semantic_type: enum
+- name: description
+  type: string
+  semantic_type: free_text
+  sensitivity: may_contain_pii
+- name: notes
+  type: string
+  semantic_type: free_text
+  required: false
+incidents:
+  reference_column: related_ref
+  tier_column: related_tier
+enrichments:
+- seed: description_enrichment
+  source_column: description
+  key_kind: normalized_hash
+  seed_key: description_hash
+  columns: [issue_type, urgency]
+- seed: notes_enrichment
+  source_column: notes
+  key_kind: template_hash
+  seed_key: notes_template_hash
+  columns: [notes_sentiment]

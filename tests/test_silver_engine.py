@@ -1,0 +1,182 @@
+import re
+import shutil
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from pipeline.meta import table_version
+from pipeline.silver.contracts import RuleSet, load_contract, load_rules
+from pipeline.silver.engine import CircuitBreakerTripped, build_silver, effective_rules
+from pipeline.silver.enrich import SeedMissingError, entity_values
+
+FIX = Path(__file__).parent / "fixtures"
+SILVER, QUAR, BRONZE = "silver.engine_fx", "silver.engine_fx_quarantine", "bronze.engine_fx"
+COLS = ["created", "resolved_at", "ticket_id", "cost", "category", "description", "notes"]  # `created` is an alias
+ROWS = [
+    ("2024-03-01 10:00:00", "2024-03-02 10:00:00", "T-1", "$100.50", "Plumbing", "Leaky tap", "Called 3 times"),
+    ("03/05/2024", None, "T-2", "-1", "hvac", "No heat", "Called 5 times"),
+    ("2024-03-06 09:00:00", None, "N/A", "10", "hvac", "Anonymous", None),
+    ("2024-03-07 09:00:00", None, "T-4", "10", "hvac", "test building", None),
+    ("2024-03-08 09:00:00", None, "T-5", "20", "hvac", "Unseen problem", "Called 9 times"),
+    ("2024-03-09 09:00:00", None, "T-6", "$100.50", "Plumbing", "Leak again, see T-1", None),
+    ("2024-03-10 09:00:00", None, "T-7", "$7", "electrical", "Worse, see T-2", None),
+    ("2024-03-11 09:00:00", None, "T-8", "5", "hvac", "see T-9", None),
+    ("2024-03-12 09:00:00", None, "T-9", "5", "hvac", "see T-8", None),
+    ("2024-04-02 10:00:00", "2024-04-01 10:00:00", "T-10", "1", "plumbing", "Order issue", None),
+    ("2024-04-03 10:00:00", None, "T-11", "2", "Gas leak", "Smell of gas", None),
+    ("garbage", None, "T-12", "3", "plumbing", "Bad date", None),
+]
+
+
+@pytest.fixture(scope="module")
+def contract():
+    return load_contract(FIX / "silver" / "schema.yml")
+
+
+@pytest.fixture(scope="module")
+def ruleset(contract):
+    return load_rules(FIX / "silver" / "rules.yml", contract)
+
+
+@pytest.fixture(autouse=True)
+def bronze(spark):
+    df = spark.createDataFrame(ROWS, ",".join(f"{c} STRING" for c in COLS))
+    from pyspark.sql import functions as F
+
+    df = (
+        df.withColumn("_row_hash", F.sha2(F.concat_ws("|", F.col("ticket_id"), F.col("description")), 256))
+        .withColumn("_source_file", F.lit("fx.csv"))
+        .withColumn("_run_id", F.lit("bronze-run"))
+        .withColumn("_ingested_at", F.current_timestamp())
+    )
+    spark.sql(f"DROP TABLE IF EXISTS {BRONZE}")
+    df.write.format("delta").saveAsTable(BRONZE)
+
+
+def _build(spark, contract, ruleset, rate=0.5, run_id="r1", seeds=FIX / "seeds"):
+    return build_silver(spark, contract, ruleset, seeds, run_id, date(2024, 6, 1), rate)
+
+
+def _by_id(spark):
+    return {r.ticket_id: r for r in spark.table(SILVER).collect()}
+
+
+def test_no_row_lost(spark, contract, ruleset):
+    res = _build(spark, contract, ruleset)
+    assert res.rows_in == len(ROWS)
+    assert res.rows_out + res.rows_quarantined == res.rows_in
+    assert spark.table(SILVER).count() == res.rows_out and spark.table(QUAR).count() == res.rows_quarantined
+    lineage = {r.ticket_id for r in spark.table(SILVER).collect()}
+    assert "T-1" in lineage and "N/A" not in lineage
+
+
+def test_quarantine_reasons(spark, contract, ruleset):
+    _build(spark, contract, ruleset)
+    q = {r.ticket_id: r for r in spark.table(QUAR).collect()}
+    missing = q[None]  # the null token is nullified first, then the key rule quarantines the empty key
+    assert missing._reason == "missing_key" and missing._rule_id == "default.identifier.ticket_id.key"
+    assert q["T-4"]._reason == "test_data" and q["T-4"]._rule_id == "test_rows"
+    assert q["T-4"]._run_id == "r1" and q["T-4"]._bronze_row_hash
+
+
+def test_rules_applied_lineage(spark, contract, ruleset):
+    _build(spark, contract, ruleset)
+    r = _by_id(spark)["T-2"]
+    assert "money_cost" in r._rules_applied and r.cost is None and "negative" in r.cost_flag
+    assert r._run_id == "r1" and r._bronze_row_hash
+
+
+def test_explicit_rule_overrides_default(contract, ruleset):
+    ids = [r.id for r in effective_rules(contract, ruleset)]
+    assert "money_cost" in ids and not any(i.startswith("default.money.cost.parse_money") for i in ids)
+    assert any(i.startswith("default.money.cost.null_tokens") for i in ids)  # other types keep their default
+    # only the contract key gets the key default
+    assert sum(1 for i in ids if ".key" in i) == 1 and "default.identifier.ticket_id.key" in ids
+
+
+def test_unseen_description_pending(spark, contract, ruleset):
+    _build(spark, contract, ruleset)
+    rows = _by_id(spark)
+    assert rows["T-5"].issue_type is None and rows["T-5"].enrichment_status == "pending"
+    assert rows["T-1"].issue_type == "leak" and rows["T-1"].notes_sentiment == "neutral"
+    assert rows["T-1"].enrichment_status == "complete"
+
+
+def test_incident_id_confirmed_only(spark, contract, ruleset):
+    _build(spark, contract, ruleset)
+    rows = _by_id(spark)
+    assert rows["T-6"].related_tier == "confirmed" and rows["T-6"].incident_id == "T-1"
+    assert rows["T-7"].related_tier == "unsupported" and rows["T-7"].incident_id == "T-7"
+    for k in ("T-8", "T-9"):
+        assert rows[k].incident_id == k and rows[k].incident_id_flag == "duplicate_chain_cycle"
+    assert rows["T-1"].incident_id == "T-1" and rows["T-1"].incident_id_flag is None
+
+
+def test_other_rules_and_rates(spark, contract, ruleset):
+    res = _build(spark, contract, ruleset)
+    rows = _by_id(spark)
+    assert "resolved_before_created" in rows["T-10"].resolved_at_flag
+    assert rows["T-11"].category == "Unknown" and "unmapped" in rows["T-11"].category_flag
+    assert rows["T-1"].category == "Plumbing" and rows["T-2"].category == "HVAC"
+    assert rows["T-12"].created_at is None
+    assert 0 < res.parse_rates["created_at"] < 1 and res.parse_rates["cost"] < 1
+    assert 0 < res.unmapped_rates["category"] < 0.2
+    assert res.rule_counts["test_rows"] == 1 and res.rule_counts["money_cost"] >= 1
+
+
+def test_comments_and_tags(spark, contract, ruleset):
+    _build(spark, contract, ruleset)
+    comment = {r.col_name: r.comment for r in spark.sql(f"DESCRIBE {SILVER}").collect()}
+    assert comment["ticket_id"] == "Primary key"
+    tags = spark.table("meta.column_tags").where(f"table_name = '{SILVER}'")
+    assert tags.count() == len(contract.columns)
+    _build(spark, contract, ruleset)
+    assert spark.table("meta.column_tags").where(f"table_name = '{SILVER}'").count() == len(contract.columns)
+
+
+def test_missing_seed_error(spark, contract, ruleset, tmp_path):
+    d = tmp_path / "seeds"
+    shutil.copytree(FIX / "seeds", d)
+    (d / "category_map.csv").unlink()
+    with pytest.raises(SeedMissingError, match="category_map"):
+        _build(spark, contract, ruleset, seeds=d)
+
+
+def test_entity_values(spark, contract):
+    from pipeline.silver.engine import _resolve_aliases
+
+    ev = entity_values(_resolve_aliases(spark.table(BRONZE), contract), contract)
+    assert "Gas leak" in ev["category"] and "description" not in ev
+
+
+def test_circuit_breaker(spark, contract, ruleset):
+    _build(spark, contract, ruleset)
+    before = (table_version(spark, SILVER), table_version(spark, QUAR))
+    content = sorted(spark.table(SILVER).select("_bronze_row_hash").collect())
+    with pytest.raises(CircuitBreakerTripped) as e:
+        _build(spark, contract, ruleset, rate=0.05, run_id="r2")
+    assert e.value.result.rows_quarantined == 2
+    assert (table_version(spark, SILVER), table_version(spark, QUAR)) == before
+    assert sorted(spark.table(SILVER).select("_bronze_row_hash").collect()) == content
+
+
+def test_rebuild_is_deterministic(spark, contract, ruleset):
+    def snap():
+        return spark.table(SILVER).drop("_run_id").orderBy("_bronze_row_hash").collect()
+
+    _build(spark, contract, ruleset, run_id="a")
+    first = snap()
+    _build(spark, contract, ruleset, run_id="b")
+    assert snap() == first and spark.table(SILVER).select("_run_id").distinct().first()[0] == "b"
+
+
+def test_engine_has_no_ticket_literals():
+    bad = re.compile(r"ticket|tkt|pestpro|\bsla\b", re.I)
+    hits = [
+        f"{p.name}:{n}: {line.strip()}"
+        for p in sorted((Path(__file__).parent.parent / "pipeline" / "silver").glob("*.py"))
+        for n, line in enumerate(p.read_text().splitlines(), 1)
+        if bad.search(line)
+    ]
+    assert not hits, hits

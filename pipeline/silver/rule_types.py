@@ -468,7 +468,7 @@ class ConditionalPresence:
 
 class TestRecordParams(StrictParams):
     columns: list[str]
-    patterns: list[str] = [r"^test\b", r"\btest (building|ticket|user)\b"]
+    patterns: list[str] = [r"^test\b", r"\btest (building|user|record)\b"]
 
 
 @register("test_record")
