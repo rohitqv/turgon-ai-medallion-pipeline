@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import argparse
+import sys
 from dataclasses import dataclass, field
 from datetime import date
+from pathlib import Path
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from pipeline.silver.contracts import SchemaContract
+from pipeline.bronze import read_strings
+from pipeline.settings import get_settings
+from pipeline.silver.contracts import ContractError, SchemaContract, load_contract
 from pipeline.silver.rule_types import RULE_TYPES, RuleContext, _is_null_token
+from pipeline.spark import LazySpark
 
 PARSE_RATE_DROP_THRESHOLD = 0.10
 
@@ -96,21 +102,16 @@ def baseline_parse_rates(spark: SparkSession, df: DataFrame, contract: SchemaCon
 
 def _main(argv: list[str] | None = None) -> int:
     """Read-only CLI: header/parse-rate drift of a candidate CSV vs the approved contract."""
-    import argparse
-    import sys
-    from pathlib import Path
-
-    from pipeline.bronze import read_strings
-    from pipeline.silver.contracts import ContractError, load_contract
-    from pipeline.settings import get_settings
-    from pipeline.spark import LazySpark
-
     ap = argparse.ArgumentParser(prog="pipeline.silver.drift")
     ap.add_argument("--file", required=True, help="candidate CSV")
     ap.add_argument("--contract", help="contract YAML (default: config/silver_schema.yml)")
     ap.add_argument("--baseline", help="known-good CSV whose parse rates are the baseline (optional)")
     args = ap.parse_args(argv)
 
+    for label, f in (("--file", args.file), ("--baseline", args.baseline)):
+        if f and not Path(f).is_file():
+            print(f"{label}: no such file: {f}", file=sys.stderr)
+            return 1
     settings = get_settings()
     contract_path = Path(args.contract) if args.contract else settings.config_dir / "silver_schema.yml"
     if not contract_path.exists():
@@ -129,8 +130,11 @@ def _main(argv: list[str] | None = None) -> int:
     except (ContractError, ValueError, OSError) as e:
         print(f"drift check failed: {e}", file=sys.stderr)
         return 1
-    print(report)
-    print("blocking drift: " + ("YES (file would not be ingested)" if report.has_blocking_drift else "no"))
+    print(f"missing: {report.missing}")
+    print(f"extra: {report.extra}")
+    print(f"renamed: {report.renamed}")
+    print(f"parse-rate drops: {report.parse_rate_drops}")
+    print("blocking: " + ("yes (file would not be ingested)" if report.has_blocking_drift else "no"))
     return 0
 
 
