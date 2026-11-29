@@ -12,12 +12,11 @@ from pyspark.sql import Row
 from agents import state_db
 from agents.classify_agent import CategoryBatch, CategoryOut, DescriptionBatch, DescriptionOut
 from agents.dq_agent import DQProposal
-from agents.llm import LLM, LLMCallFailed
+from agents.llm import LLM, LLMCallFailed, load_llm_config
 from evals import run_evals as E
 from evals.judge import JudgeVerdict, judge
 from fakes import FakeChat
 from pipeline.silver.contracts import Rule
-from agents.llm import load_llm_config
 
 JUDGE_MODEL = load_llm_config()["tiers"]["judge"]
 
@@ -257,7 +256,7 @@ def test_run_dq_scores_with_fakes(tmp_path, spark, settings):
     assert s.recall == 0.5 and s.format_compliance == 0.5 and s.consistency == 0.5
     assert len(s.canary_failures) == 1
     assert s.judge_pass_rate == 1.0 and s.latency_ms_p50 is not None
-    assert JUDGE_MODEL in seen["models"]  # judge tier differs from the candidate tier
+    assert JUDGE_MODEL in seen["models"]  # the judge tier was actually used
     saved = E.EvalReport.model_validate_json((tmp_path / f"{rep.prompt_hash}.json").read_text())
     assert saved == rep
 

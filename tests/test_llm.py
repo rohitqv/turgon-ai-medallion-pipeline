@@ -46,7 +46,10 @@ def make(conn, chat, cap=10.0, tier="cheap"):
     return LLM(tier, conn, cap, chat_factory=lambda model: chat)
 
 
-PRICE = load_llm_config()["prices_per_million"][load_llm_config()["tiers"]["cheap"]]
+CFG = load_llm_config()
+PRICE = CFG["prices_per_million"][CFG["tiers"]["cheap"]]
+ONE_M_INPUT_COST = PRICE["input"]  # USD for a call with 1M input tokens
+CAP_BELOW_ONE_CALL = ONE_M_INPUT_COST / 2
 MSG = [HumanMessage(content="classify")]
 
 
@@ -109,7 +112,7 @@ def test_cost_cap_blocks_call(conn):
 
 def test_cost_cap_running_total_without_proposal(conn):
     chat = FakeChat([Out(label="a"), Out(label="b")], tokens=(1_000_000, 0))
-    llm = make(conn, chat, cap=0.05)  # one call costs 0.10 (cheap tier input price)
+    llm = make(conn, chat, cap=CAP_BELOW_ONE_CALL)  # one 1M-token call costs more than the cap
     llm.call_json([HumanMessage(content="1")], Out, agent="t", proposal_id=None)
     with pytest.raises(CostCapExceeded):
         llm.call_json([HumanMessage(content="2")], Out, agent="t", proposal_id=None)
@@ -153,7 +156,8 @@ def test_judge_tier_differs(tmp_path):
     cfg.write_text("tiers: {cheap: a, mid: b, judge: b}\nprices_per_million: {}\n")
     with pytest.raises(AssertionError):
         load_llm_config(cfg)
-    assert load_llm_config()["tiers"]["judge"] == "gpt-6.2-astra"
+    tiers = CFG["tiers"]
+    assert tiers["judge"] not in (tiers["cheap"], tiers["mid"])
 
 
 class RateLimited(Exception):
@@ -211,13 +215,13 @@ def test_parse_failure_then_timeout_is_two_invocations(conn):
 
 
 def test_cap_includes_in_flight_cost_of_first_attempt(conn):
-    chat = FakeChat(["bad", Out(label="a")], tokens=(1_000_000, 0))  # attempt 1 costs 0.10
+    chat = FakeChat(["bad", Out(label="a")], tokens=(1_000_000, 0))  # attempt 1 costs ONE_M_INPUT_COST
     with pytest.raises(CostCapExceeded):
-        make(conn, chat, cap=0.05).call_json(MSG, Out, agent="t", proposal_id="p")
+        make(conn, chat, cap=CAP_BELOW_ONE_CALL).call_json(MSG, Out, agent="t", proposal_id="p")
     assert chat.calls == 1
     row = conn.execute("SELECT * FROM llm_calls").fetchone()
-    assert row["status"] == "cost_cap" and row["cost_usd"] == pytest.approx(0.10)
-    assert db.run_cost(conn, "p") == pytest.approx(0.10)
+    assert row["status"] == "cost_cap" and row["cost_usd"] == pytest.approx(ONE_M_INPUT_COST)
+    assert db.run_cost(conn, "p") == pytest.approx(ONE_M_INPUT_COST)
 
 
 def test_cache_key_differs_by_model_and_message(conn, tmp_path):
