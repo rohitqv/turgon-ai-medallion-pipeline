@@ -43,8 +43,8 @@ def test_lineage_columns_populated(spark, tmp_path):
     df = spark.table("bronze.tickets")
     for c in ["_source_file", "_source_row", "_file_hash", "_row_hash", "_ingested_at", "_run_id"]:
         assert df.where(f"{c} IS NULL").count() == 0, c
-    rows = sorted(r._source_row for r in df.select("_source_row").collect())
-    assert rows == [1, 2, 3, 4, 5]
+    got = {r.ticket_id: r._source_row for r in df.collect()}
+    assert got == {"T1": 1, "T2": 2, "T3": 3, "T4": 4, "T5": 5}
     assert df.select("_run_id").distinct().first()[0] == "r1"
 
 
@@ -64,6 +64,8 @@ def test_bom_crlf_multiline(spark, tmp_path):
     assert df.count() == 3
     desc = df.where("ticket_id = 'T2'").first().description
     assert "Line one" in desc and "line two" in desc and "\n" in desc
+    got = {r.ticket_id: r._source_row for r in df.collect()}
+    assert got == {"T1": 1, "T2": 2, "T3": 3}
 
 
 def test_header_only_file(spark, tmp_path):
@@ -86,3 +88,13 @@ def test_root_relative_source_file(spark, tmp_path):
     raw = _raw(tmp_path, "small.csv")
     ingest(spark, raw, "r1", root=tmp_path)
     assert spark.table("bronze.tickets").first()._source_file == "raw/small.csv"
+
+
+def test_zero_byte_file(spark, tmp_path):
+    res = ingest(spark, _raw(tmp_path, "empty.csv"), "r1")
+    assert res.rows == 0 and len(res.files_ingested) == 1
+    m = spark.table("meta.file_manifest").collect()
+    assert len(m) == 1 and m[0].rows == 0
+    assert not spark.catalog.tableExists("bronze.tickets")
+    res2 = ingest(spark, tmp_path / "raw", "r2")
+    assert len(res2.files_skipped) == 1

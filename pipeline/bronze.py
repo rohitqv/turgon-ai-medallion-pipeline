@@ -72,6 +72,14 @@ def _read_file(spark: SparkSession, path: Path, cols: list[str]):
     return spark.createDataFrame(rdd, out_schema)
 
 
+def _record(spark: SparkSession, fhash: str, name: str, n: int, run_id: str) -> None:
+    manifest = spark.createDataFrame(
+        [(fhash, name, n, datetime.now(timezone.utc), run_id)],
+        "file_hash STRING, source_file STRING, rows BIGINT, ingested_at TIMESTAMP, run_id STRING",
+    )
+    manifest.write.format("delta").mode("append").saveAsTable("meta.file_manifest")
+
+
 def ingest(spark: SparkSession, raw_dir: Path, run_id: str, root: Path | None = None) -> BronzeResult:
     root = Path(root) if root is not None else Path.cwd()
     ensure_meta_tables(spark)
@@ -86,6 +94,11 @@ def ingest(spark: SparkSession, raw_dir: Path, run_id: str, root: Path | None = 
             result.files_skipped.append(name)
             continue
         cols = _header(path)
+        if not cols:  # zero-byte file: nothing to read; record it so it is skipped next run
+            _record(spark, fhash, name, 0, run_id)
+            seen.add(fhash)
+            result.files_ingested.append(name)
+            continue
         df = _read_file(spark, path, cols).cache()
         n = df.count()
         row_hash = F.sha2(
@@ -108,11 +121,7 @@ def ingest(spark: SparkSession, raw_dir: Path, run_id: str, root: Path | None = 
             .option("mergeSchema", "true")
             .saveAsTable(TABLE)
         )
-        manifest = spark.createDataFrame(
-            [(fhash, name, n, datetime.now(timezone.utc), run_id)],
-            "file_hash STRING, source_file STRING, rows BIGINT, ingested_at TIMESTAMP, run_id STRING",
-        )
-        manifest.write.format("delta").mode("append").saveAsTable("meta.file_manifest")
+        _record(spark, fhash, name, n, run_id)
         df.unpersist()
         seen.add(fhash)
         result.files_ingested.append(name)
