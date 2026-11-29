@@ -296,6 +296,18 @@ def _in_set(task: Task, labels: Labels, payload: dict) -> bool:
 
 
 # -- queue ----------------------------------------------------------------------------------
+_QUEUED_DDL = ("CREATE TABLE IF NOT EXISTS classify_queued(task TEXT, key TEXT, proposed TEXT, "
+               "confidence REAL, PRIMARY KEY(task, key))")
+
+
+def _record_queued(conn, rows: list[dict]) -> None:
+    """The trusted record of what was queued; apply_queue only honours (task, key) pairs found here."""
+    _sql(conn, _QUEUED_DDL)
+    for r in rows:
+        _sql(conn, "INSERT OR REPLACE INTO classify_queued VALUES (?,?,?,?)",
+             (r["task"], r["key"], r["proposed"], r["confidence"]))
+
+
 def queue_path(settings, task: Task) -> Path:
     return Path(settings.root) / "proposals" / "classify" / f"queue_{task}.csv"
 
@@ -306,11 +318,12 @@ _FORMULA = ("=", "+", "-", "@", "\t", "\r")
 def _fence(v) -> str:
     """CSV formula-injection guard: prefix a risky leading char with `'`."""
     v = "" if v is None else str(v)
-    return "'" + v if v.startswith(_FORMULA) else v
+    return "'" + v if v.startswith(_FORMULA + ("'",)) else v
 
 
 def _unfence(v: str) -> str:
-    return v[1:] if v.startswith("'") and v[1:2] and v[1] in "=+-@\t\r" else v
+    """Exact inverse of _fence: drop one leading `'`."""
+    return v[1:] if v.startswith("'") else v
 
 
 def _write_queue(path: Path, new: list[dict], settled: set[str]) -> None:
@@ -337,21 +350,31 @@ def apply_queue(path: Path, conn, by: str, labels: Labels | None = None) -> int:
     with Path(path).open(newline="", encoding="utf-8") as f:
         rows = [{k: _unfence(v or "") for k, v in r.items()} for r in csv.DictReader(f)]
     plan = []
+    _sql(conn, _QUEUED_DDL)
+    trusted = {(r["task"], r["key"]): r for r in _sql(conn, "SELECT * FROM classify_queued").fetchall()}
+    skipped = 0
     for r in rows:
         d = (r["decision"] or "").strip()
         if not d or d.lower() == "reject":
             continue
         task: Task = r["task"]
-        payload = json.loads(r["proposed"])
+        known = trusted.get((task, r["key"]))
+        if known is None:
+            skipped += 1
+            continue
+        payload = json.loads(known["proposed"])  # never the CSV's own copy
         if d.lower() != "approve":
             if labels is None:
                 raise ValueError("labels are required to apply a label override")
             if d not in labels.allowed(task)[PRIMARY[task]]:
                 raise ValueError(f"decision {d!r} for {r['key']!r} is not in the label set")
             payload[PRIMARY[task]] = d
-        plan.append((task, r["key"], payload, float(r["confidence"] or 0)))
+        plan.append((task, r["key"], payload, float(known["confidence"] or 0)))
+    if skipped:
+        log.warning("apply_queue: skipped %d row(s) whose (task, key) was never queued", skipped)
     for task, key, payload, conf in plan:  # validate everything first, then write
         _store(conn, task, key, payload, conf, by)
+        _sql(conn, "DELETE FROM classify_queued WHERE task=? AND key=?", (task, key))
     return len(plan)
 
 
@@ -430,6 +453,7 @@ def classify(task: Task, spark, llm, conn, settings, batch_size: int = 50, max_w
         for q in queued:
             if q["current"]:
                 q["current"] = json.loads(q["current"])["label"]
+    _record_queued(conn, queued)
     stored = set(_existing(conn, task)) if not refresh else set()
     _write_queue(queue_path(settings, task), queued, stored)
     rep.cost_usd = state_db.run_cost(conn, pid)

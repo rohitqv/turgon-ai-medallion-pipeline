@@ -245,6 +245,8 @@ def test_apply_queue(spark, env):
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
+    C._record_queued(conn, [{"task": "category", "key": rows[1]["key"], "proposed": '{"label": "HVAC"}',
+                             "confidence": 0.5}])  # applied rows leave the queued record
     with pytest.raises(ValueError):
         C.apply_queue(path, conn, "rohit", labels=labels)
 
@@ -318,6 +320,8 @@ def test_queue_csv_formula_guard_round_trip(spark, env):
         w = csv.DictWriter(f, fieldnames=list(raw[0]))
         w.writeheader()
         w.writerows(raw)
+    C._record_queued(conn, [{"task": "category", "key": "-1 plumbing", "proposed": '{"label": "HVAC"}',
+                             "confidence": 0.5}])
     with pytest.raises(ValueError):  # unfenced to "=Electrical": not a label
         C.apply_queue(path, conn, "me", labels=C.load_labels(st))
 
@@ -382,3 +386,25 @@ def test_seeds_actually_join_in_silver(spark, env):
     rows = out.collect()
     assert len(rows) == 2 and all(r["enrichment_status"] == "complete" for r in rows)
     assert all(r["inferred_category"] and r["notes_implied_status"] == "pending_vendor" for r in rows)
+
+
+def test_fence_round_trip_exact():
+    for v in ["'-x", "'plain", "=1+1", "-5", "plain", ""]:
+        assert C._unfence(C._fence(v)) == v
+    assert C._fence("'plain") == "''plain" and C._fence("plain") == "plain"
+
+
+def test_apply_queue_ignores_unqueued_keys(spark, env):
+    st, conn = env
+    make_bronze(spark, [("Plumbing", "d", "n", "x")])
+    run("category", spark, st, conn, cat_answer(conf=0.5))
+    path = st.root / "proposals/classify/queue_category.csv"
+    rows = list(csv.DictReader(path.open()))
+    rows[0]["decision"] = "approve"
+    rows.append({**rows[0], "key": "evil", "proposed": '{"label": "HVAC"}', "decision": "approve"})
+    with path.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    assert C.apply_queue(path, conn, "me", labels=C.load_labels(st)) == 1
+    assert [r["raw_value"] for r in conn.execute("select raw_value from category_map")] == ["plumbing"]
