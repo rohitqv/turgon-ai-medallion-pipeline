@@ -1,0 +1,11 @@
+services:
+  app:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PROJECT_ROOT: /app
+    volumes:
+      - .:/app
+    command: python -m pipeline.run_pipeline

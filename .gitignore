@@ -225,3 +225,12 @@ __marimo__/
 
 # SDD scratch
 .superpowers/
+
+# Pipeline runtime
+state/
+dbt/target/
+dbt/logs/
+dbt/models/proposals/
+spark-warehouse/
+metastore_db/
+derby.log
