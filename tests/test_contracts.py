@@ -129,3 +129,59 @@ def test_save_roundtrip_stable_order(tmp_path, contract):
     assert rp.read_text().startswith("rules:\n- id: ts_created\n  type: parse_timestamp\n")
     save_contract(load_contract(cp), tmp_path / "s2.yml")
     assert cp.read_text() == (tmp_path / "s2.yml").read_text()
+
+
+def test_per_column_types_require_columns(tmp_path, contract):
+    for rtype in ("parse_money", "range", "enum_map"):
+        params = {"mapping": {"a": "b"}} if rtype == "enum_map" else {}
+        with pytest.raises(ContractError, match=r"r1.*column"):
+            load_rules(_rules_file(tmp_path, [_rule(type=rtype, columns=[], params=params)]), contract)
+    with pytest.raises(ContractError, match=r"r1.*exactly 1"):
+        load_rules(_rules_file(tmp_path, [_rule(type="enum_map", columns=["cost", "ticket_id"],
+                                                params={"mapping": {"a": "b"}})]), contract)
+
+
+def test_flag_column_only_for_types_that_write_it(tmp_path, contract):
+    contract = contract.model_copy(update={"incidents": None})
+    fo = dict(id="fo", type="field_order", columns=[], action="flag", why="t", proposed_by="t",
+              params=dict(before="cost", after="cost", flag_column="order_flag", flag_value="x"))
+    use = _rule(id="r2", type="range", columns=["cost_flag"], params={"min": 0})
+    with pytest.raises(ContractError, match="r2"):
+        load_rules(_rules_file(tmp_path, [fo, use]), contract)
+    load_rules(_rules_file(tmp_path, [fo, _rule(id="r3", type="range", columns=["order_flag"])]), contract)
+
+
+def test_sanitized_id_collision(tmp_path, contract):
+    with pytest.raises(ContractError, match=r"a_b.*collides"):
+        load_rules(_rules_file(tmp_path, [_rule(id="a-b"), _rule(id="a_b")]), contract)
+
+
+def _with_specs(contract, **kw):
+    from pipeline.silver.contracts import EnrichmentSpec
+    enr = EnrichmentSpec(seed="s", source_column="description", key_kind="normalized_hash", seed_key="k",
+                         columns=["enr_status"])
+    return contract.model_copy(update={"incidents": None, "enrichments": [enr], **kw})
+
+
+def test_enrichment_output_available_to_rules(tmp_path, contract):
+    c = _with_specs(contract)
+    load_rules(_rules_file(tmp_path, [_rule(type="pattern", columns=["enr_status"], params={"regex": "x"})]), c)
+
+
+def test_incident_output_not_available_to_rules(tmp_path, contract):
+    from pipeline.silver.contracts import IncidentSpec
+    c = _with_specs(contract, incidents=IncidentSpec(reference_column="description", tier_column="description"))
+    with pytest.raises(ContractError, match=r"r1.*incident_id"):
+        load_rules(_rules_file(tmp_path, [_rule(type="pattern", columns=["incident_id"], params={"regex": "x"})]), c)
+
+
+def test_output_name_collisions(tmp_path, contract):
+    from pipeline.silver.contracts import IncidentSpec
+    c = _with_specs(contract)
+    bad = c.model_copy(update={"enrichments": [c.enrichments[0].model_copy(update={"columns": ["cost"]})]})
+    with pytest.raises(ContractError, match="cost"):
+        load_rules(CFG / "silver_rules.yml", bad)
+    bad = c.model_copy(update={"incidents": IncidentSpec(reference_column="description", tier_column="description",
+                                                         output_column="enr_status")})
+    with pytest.raises(ContractError, match="enr_status"):
+        load_rules(CFG / "silver_rules.yml", bad)

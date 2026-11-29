@@ -5,6 +5,7 @@ Everything here is pure (no Spark): a bad config fails before any DataFrame is b
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -25,6 +26,30 @@ _REF_PARAMS = {
     "reference_column", "key_column", "time_column", "columns", "keys", "order_by",
     "completeness_columns",
 }
+
+
+# Per-column rule types: (min, max) number of rule.columns. Others take columns from params.
+_COLUMN_COUNTS = {
+    **{t: (1, None) for t in ("null_tokens", "text_sanitize", "parse_timestamp", "parse_money", "parse_number", "range", "pattern")},
+    "enum_map": (1, 1),
+}
+
+
+def _flag_targets(rule: "Rule") -> list[str]:
+    """Columns whose `<col>_flag` this rule type actually writes (mirrors rule_types*.py)."""
+    p = rule.params
+    if rule.type in _COLUMN_COUNTS:
+        return list(rule.columns)
+    if rule.type == "test_record":
+        base = rule.columns[0] if rule.columns else (p.get("columns") or [None])[0]
+        return [base] if base else []
+    if rule.type == "key":
+        return [p["column"]]
+    if rule.type == "dedup":
+        return [p["key"]]
+    if rule.type == "reference_extract":
+        return [p["source_column"]]
+    return []  # field_order / conditional_presence / corroborate / candidate_duplicates
 
 
 class ContractError(Exception):
@@ -114,7 +139,22 @@ def load_contract(path) -> SchemaContract:
             seen.add(n)
     if contract.key not in {c.name for c in contract.columns}:
         raise ContractError(f"key {contract.key!r} is not a contract column")
+    _check_output_names(contract)
     return contract
+
+
+def _enrichment_outputs(contract: SchemaContract) -> set[str]:
+    return {c for e in contract.enrichments for c in e.columns}
+
+
+def _check_output_names(contract: SchemaContract) -> None:
+    names = {c.name for c in contract.columns}
+    for c in sorted(_enrichment_outputs(contract) & names):
+        raise ContractError(f"enrichment output column {c!r} collides with a contract column")
+    if contract.incidents:
+        out = contract.incidents.output_column
+        if out in names or out in _enrichment_outputs(contract):
+            raise ContractError(f"incidents.output_column {out!r} collides with a contract/enrichment column")
 
 
 def _dump(model: BaseModel, path) -> None:
@@ -154,8 +194,11 @@ def load_rules(path, contract: SchemaContract) -> RuleSet:
     if unknown_top:
         raise ContractError(f"{path}: unknown top-level keys {sorted(unknown_top)}")
 
-    known = {c.name for c in contract.columns}
+    _check_output_names(contract)
+    # R14: enrichments are joined before rules; incidents resolve after all rules (output_column unavailable to rules)
+    known = {c.name for c in contract.columns} | _enrichment_outputs(contract)
     produced: set[str] = set()
+    sanitized: dict[str, str] = {}
     ids: set[str] = set()
     rules: list[Rule] = []
     for i, item in enumerate(raw):
@@ -167,6 +210,10 @@ def load_rules(path, contract: SchemaContract) -> RuleSet:
         if rule.id in ids:
             raise ContractError(f"rule {rule.id}: duplicate rule id")
         ids.add(rule.id)
+        san = re.sub(r"\W", "_", rule.id)
+        if san in sanitized:
+            raise ContractError(f"rule {rule.id}: id collides with rule {sanitized[san]} after sanitization ({san})")
+        sanitized[san] = rule.id
         rtype = RULE_TYPES.get(rule.type)
         if rtype is None:
             raise ContractError(f"rule {rule.id}: unknown rule type {rule.type!r}")
@@ -177,6 +224,11 @@ def load_rules(path, contract: SchemaContract) -> RuleSet:
         if rule.type in _FLAG_OR_FIX_ONLY and rule.action not in ("flag", "fix"):
             raise ContractError(f"rule {rule.id}: type {rule.type} only supports action flag or fix, got {rule.action}")
 
+        lo, hi = _COLUMN_COUNTS.get(rule.type, (0, None))
+        if len(rule.columns) < lo or (hi is not None and len(rule.columns) > hi):
+            want = f"exactly {lo}" if lo == hi else f"at least {lo}"
+            raise ContractError(f"rule {rule.id}: type {rule.type} needs {want} column(s) in `columns`, got {len(rule.columns)}")
+
         refs = list(rule.columns) + _referenced(rule.params)
         for col in refs:
             if col not in known and col not in produced:
@@ -185,7 +237,10 @@ def load_rules(path, contract: SchemaContract) -> RuleSet:
         for key in ("output_column", "flag_column"):
             if isinstance(rule.params.get(key), str):
                 produced.add(rule.params[key])
-        produced.update(f"{c}_flag" for c in refs)
+        try:
+            produced.update(f"{c}_flag" for c in _flag_targets(rule))
+        except KeyError as e:
+            raise ContractError(f"rule {rule.id}: missing param {e}") from e
         rules.append(rule)
 
     available = known | produced
