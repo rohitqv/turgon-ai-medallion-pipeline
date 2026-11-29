@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from pyspark.sql import Row
 
-from agents.profiler import masked_bronze, profile
+from agents.profiler import masked_bronze, profile, resolve_pii
 
 SRC = "bronze.prof_fixture"
 
@@ -74,6 +74,111 @@ def test_key_duplicates_and_determinism(spark, fixture_view):
     assert profile(spark, key="status").cross_row.key_duplicates_after_null_tokens == 28
 
 
+PII_SRC = "bronze.prof_pii_fixture"
+
+
+@pytest.fixture
+def pii_table(spark):
+    rows = [
+        Row(
+            ticket_id=f"T{i}",
+            status="Open" if i % 2 else "Closed",
+            SUBMITTER="Lisa Chen" if i % 2 else "Omar Haddad",
+            notes=f"Lisa Chen called from +1 (555) 123-4567 on 2024-10-24 14:32:10; mail lisa.chen@example.com or omar haddad about leak {i}",
+            _run_id="r",
+        )
+        for i in range(20)
+    ]
+    spark.createDataFrame(rows).write.mode("overwrite").saveAsTable(PII_SRC)
+    yield PII_SRC
+    spark.catalog.dropTempView("bronze_agent")
+    spark.sql(f"DROP TABLE IF EXISTS {PII_SRC}")
+
+
+def test_alias_and_case_insensitive_masking_and_redaction(spark, pii_table):
+    masked_bronze(spark, [["submitted_by", "submitter"]], source_table=pii_table)
+    df = spark.table("bronze_agent")
+    toks = [r[0] for r in df.select("SUBMITTER").collect()]
+    assert all(len(t) == 64 for t in toks) and len(set(toks)) == 2
+    notes = [r[0] for r in df.select("notes").collect()]
+    n = notes[0]
+    assert "Lisa" not in n and "lisa.chen" not in n and "555" not in n and "haddad" not in n.lower()
+    assert "<person>" in n and "<email>" in n and "<phone>" in n
+    assert "2024-10-24 14:32:10" in n  # dates are not phone numbers
+    p = profile(spark)
+    sub = next(c for c in p.columns if c.name == "SUBMITTER")
+    assert sub.top_values == [] and sub.shapes == [] and sub.distinct == 2
+    assert "SUBMITTER" not in p.entity_columns + p.text_columns
+    out = p.model_dump_json()
+    for raw in ["Lisa", "Chen", "Omar", "haddad", "example.com", "4567", *toks]:
+        assert raw.lower() not in out.lower(), raw
+
+
+def test_fail_closed_masking(spark, pii_table):
+    with pytest.raises(ValueError):
+        masked_bronze(spark, ["no_such_column"], source_table=pii_table)
+    with pytest.raises(ValueError):
+        masked_bronze(spark, [], source_table=pii_table)
+    with pytest.raises(ValueError):
+        masked_bronze(spark, [["nope", "nada"]], source_table=pii_table)
+
+
+def test_pii_cannot_be_check_column(spark, pii_table):
+    masked_bronze(spark, ["submitter"], source_table=pii_table)
+    with pytest.raises(ValueError):
+        profile(spark, presence_vs_enum=[("SUBMITTER", "status")])
+
+
+def test_resolve_pii(tmp_path):
+    missing = tmp_path / "none.yml"
+    assert resolve_pii(missing, None) == ["submitted_by"]
+    assert resolve_pii(missing, ["x"]) == ["x"]
+    cfg = tmp_path / "silver_schema.yml"
+    cfg.write_text("columns:\n  - name: submitted_by\n    sensitivity: pii\n    aliases: [Submitter]\n  - name: status\n    sensitivity: none\n")
+    assert resolve_pii(cfg, ["extra"]) == ["extra", ["submitted_by", "Submitter"]]
+    cfg.write_text("columns:\n  - name: status\n    sensitivity: none\n")
+    with pytest.raises(ValueError):
+        resolve_pii(cfg, None)
+
+
+NEAR_SRC = "bronze.prof_near_fixture"
+
+
+@pytest.fixture
+def near_view(spark):
+    rows = [Row(submitted_by="Pat Doe", ticket_id=f"T{i}", status="Open" if i % 2 else "Closed", notes=f"unique long free text note number {i} about the leak") for i in range(16)]
+    rows += [
+        Row(submitted_by="Pat Doe", ticket_id="D1", status="Open", notes="Radiator   leaking in the main lobby, please send someone"),
+        Row(submitted_by="Pat Doe", ticket_id="D2", status="Open", notes="radiator leaking in the MAIN lobby, please send someone"),
+        Row(submitted_by="Pat Doe", ticket_id="D3", status="Closed", notes="Light flickering in stairwell B on the third floor again"),
+        Row(submitted_by="Pat Doe", ticket_id="D4", status="Closed", notes="light flickering in stairwell b on the third floor again "),
+        Row(submitted_by="Pat Doe", ticket_id="D5", status="Open", notes="Light flickering in stairwell B on the third floor again"),  # other status
+    ]
+    spark.createDataFrame(rows).write.mode("overwrite").saveAsTable(NEAR_SRC)
+    masked_bronze(spark, ["submitted_by"], source_table=NEAR_SRC)
+    yield "bronze_agent"
+    spark.catalog.dropTempView("bronze_agent")
+    spark.sql(f"DROP TABLE IF EXISTS {NEAR_SRC}")
+
+
+def test_near_duplicates_and_autodetection(spark, near_view):
+    p = profile(spark)
+    assert p.cross_row.near_duplicate_groups == 2
+    assert p.text_columns == ["ticket_id", "notes"]
+    assert p.entity_columns == ["status"]
+    assert profile(spark, text_columns=["notes"], entity_columns=["status"]).cross_row.near_duplicate_groups == 2
+    assert profile(spark, text_columns=["ticket_id"]).cross_row.near_duplicate_groups == 0
+
+
+def test_control_chars_stripped(spark):
+    spark.createDataFrame([Row(v="a\x01b\nc")] * 3).createOrReplaceTempView("ctl_view")
+    try:
+        out = profile(spark, view="ctl_view", pii_columns=[]).model_dump_json()
+    finally:
+        spark.catalog.dropTempView("ctl_view")
+    assert "\\u0001" not in out and "\\n" not in out and "a b c" in out
+
+
 @pytest.mark.real_data
 def test_profile_size_budget(spark, tmp_path):
     from pipeline.bronze import ingest
@@ -89,10 +194,13 @@ def test_profile_size_budget(spark, tmp_path):
     d.mkdir()
     shutil.copy(raw, d / raw.name)
     ingest(spark, d, "rt")
-    masked_bronze(spark, ["submitted_by"])
-    p = profile(spark, timestamp_order_pairs=[("created_at", "resolved_at")], presence_vs_enum=[("status", "resolution_notes")], key="ticket_id")
-    out = p.model_dump_json()
-    spark.catalog.dropTempView("bronze_agent")
-    spark.sql("DROP TABLE IF EXISTS bronze.tickets")
-    spark.sql("DELETE FROM meta.file_manifest")
+    try:
+        masked_bronze(spark, ["submitted_by"])
+        p = profile(spark, timestamp_order_pairs=[("created_at", "resolved_at")], presence_vs_enum=[("status", "resolution_notes")], key="ticket_id")
+        assert "submitted_by" in {c.name for c in p.columns}
+        out = p.model_dump_json()
+    finally:
+        spark.catalog.dropTempView("bronze_agent")
+        spark.sql("DROP TABLE IF EXISTS bronze.tickets")
+        spark.sql("DELETE FROM meta.file_manifest")
     assert len(out) < 20000, len(out)

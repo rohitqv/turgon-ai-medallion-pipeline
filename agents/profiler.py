@@ -14,6 +14,9 @@ top-N groupBys for `approx_top_k`/sampling; ordering rules stay the same.
 from __future__ import annotations
 
 import argparse
+import re
+import secrets
+import sys
 from typing import Iterable
 
 from pydantic import BaseModel
@@ -31,12 +34,28 @@ TOP_TEMPLATES = 20
 MAX_REFERENCE_CANDIDATES = 20
 VALUE_TRUNC = 80
 SHAPE_TRUNC = 60
-TEMPLATE_TRUNC = 120
+TEMPLATE_TRUNC = 80
 REFERENCE_MIN_RATE = 0.01
 LONG_TEXT_AVG_LEN = 30
 TEXT_DISTINCT_RATIO = 0.3
 MIN_ENTITY_VALUE_LEN = 3
 EXAMPLES = 5
+MIN_PERSON_LEN = 3
+PERSON_CHUNK = 100
+
+# Per-process random salt: tokens are stable within a run (distinct counts, joins) but
+# unsalted-dictionary attacks are impossible and the salt/tokens are never emitted.
+_SALT = secrets.token_hex(16)
+# view name -> PII columns masked into it (profile() keeps those columns evidence-free).
+_MASKED: dict[str, frozenset[str]] = {}
+
+_EMAIL = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+# 7+ digits with optional single separators / leading +; dates and decimals are excluded.
+_PHONE = (
+    r"(?<![\w.:/-])(?!\d{4}-\d{2}-\d{2})(?!\d{1,2}[-/]\d{1,2}[-/]\d{2,4})"
+    r"\+?\d(?:[\s()-]{0,2}\d){6,}(?!\.?\d)"
+)
+_CONTROL = r"[\x00-\x1f\x7f]"
 
 
 class ColumnProfile(BaseModel):
@@ -66,24 +85,86 @@ class CrossRow(BaseModel):
 
 class Profile(BaseModel):
     row_count: int
+    entity_columns: list[str]
+    text_columns: list[str]
     columns: list[ColumnProfile]
     cross_column: list[Check]
     cross_row: CrossRow
 
 
+def _resolve_pii(requested: list, columns: list[str]) -> set[str]:
+    """Map requested PII names to real column names, case-insensitively.
+
+    Each item is a name (must match a column) or a list of a name plus aliases (at least
+    one must match; every matching column is masked). Fails closed.
+    """
+    if not requested:
+        raise ValueError("no PII columns given: refusing to build an unmasked view")
+    by_lower: dict[str, list[str]] = {}
+    for c in columns:
+        by_lower.setdefault(c.lower(), []).append(c)
+    out: set[str] = set()
+    for item in requested:
+        names = [item] if isinstance(item, str) else list(item)
+        hit = [c for n in names for c in by_lower.get(n.lower(), [])]
+        if not hit:
+            raise ValueError(f"PII column {names} matches no column of the source table")
+        out.update(hit)
+    return out
+
+
+def _redact(c: Column, person_values: list[str]) -> Column:
+    """Replace known person names -> <person>, emails -> <email>, phone-like runs -> <phone>."""
+    vals = sorted({v for v in person_values}, key=lambda v: (-len(v), v))
+    for i in range(0, len(vals), PERSON_CHUNK):
+        alt = "|".join(re.escape(v) for v in vals[i : i + PERSON_CHUNK])
+        c = F.regexp_replace(c, rf"(?i)(?<![\w])(?:{alt})(?![\w])", "<person>")
+    c = F.regexp_replace(c, _EMAIL, "<email>")
+    return F.regexp_replace(c, _PHONE, "<phone>")
+
+
 def masked_bronze(
-    spark: SparkSession, pii_columns: list[str], source_table: str = "bronze.tickets"
+    spark: SparkSession, pii_columns: list, source_table: str = "bronze.tickets"
 ) -> DataFrame:
-    """Register temp view `bronze_agent`: lineage (`_*`) columns dropped, PII -> sha2(col, 256)."""
-    pii = set(pii_columns)
+    """Register temp view `bronze_agent` safe to show an LLM.
+
+    * Lineage (`_*`) columns are dropped.
+    * `pii_columns` (names or [name, *aliases] groups, case-insensitive; unknown names raise
+      ValueError, an empty list raises) become per-process HMAC tokens
+      sha2(salt || value); NULL stays NULL and null tokens (n/a, ...) are kept as-is.
+    * Every distinct raw PII value (captured before tokenising), email address and
+      phone-like digit run is redacted from all other string columns.
+    """
+    src = spark.table(source_table)
+    pii = _resolve_pii(pii_columns, src.columns)
+    people: list[str] = []
+    for name in sorted(pii):
+        for r in src.where(_q(name).isNotNull()).select(_q(name).cast("string").alias("v")).distinct().collect():
+            v = r["v"].strip()
+            if len(v) >= MIN_PERSON_LEN:
+                people.append(v)
+    people = [
+        v
+        for v in people
+        if not spark.createDataFrame([(v,)], "v string").select(is_null_token(F.col("v"))).first()[0]
+    ]
+    string_cols = {f.name for f in src.schema.fields if isinstance(f.dataType, StringType)}
     cols: list[Column] = []
-    for name in spark.table(source_table).columns:
+    for name in src.columns:
         if name.startswith("_"):
             continue
-        c = F.col(f"`{name}`")
-        cols.append(F.sha2(c.cast("string"), 256).alias(name) if name in pii else c)
-    df = spark.table(source_table).select(*cols)
+        c = _q(name)
+        if name in pii:
+            raw = c.cast("string")
+            token = F.sha2(F.concat(F.lit(_SALT), raw), 256)
+            cols.append(F.when(is_null_token(raw), raw).otherwise(token).alias(name))
+        elif name in string_cols:
+            cols.append(_redact(c, people).alias(name))
+        else:
+            cols.append(c)
+    df = src.select(*cols)
     df.createOrReplaceTempView(VIEW)
+    _MASKED[VIEW] = frozenset(n for n in pii if not n.startswith("_"))
     return df
 
 
@@ -92,7 +173,12 @@ def _q(name: str) -> Column:
 
 
 def _trunc(s: str, n: int) -> str:
+    s = re.sub(_CONTROL, " ", s)
     return s if len(s) <= n else s[:n]
+
+
+def _clean(c: Column) -> Column:
+    return F.regexp_replace(c, _CONTROL, " ")
 
 
 def _top(df: DataFrame, expr: Column, n: int, trunc: int) -> list[tuple[str, int]]:
@@ -196,6 +282,7 @@ def profile(
     timestamp_order_pairs: Iterable[tuple[str, str]] = (),
     presence_vs_enum: Iterable[tuple[str, str]] = (),
     key: str | None = None,
+    pii_columns: Iterable[str] | None = None,
 ) -> Profile:
     """Profile `view`.
 
@@ -203,11 +290,23 @@ def profile(
       * entity columns: distinct non-null values <= `max_distinct_for_entities`
         and not text columns;
       * text columns: average length > 30 OR distinct ratio (distinct / non-null) > 0.3.
-    Entity values are folded into templates as <column>. `near_duplicate_groups` hashes
-    only the long free-text columns (avg length > 30) when text columns are auto-detected
-    (a unique id column would otherwise make every row distinct); an explicit
-    `text_columns` is used whole.
+    Entity values are folded into templates as <column>. `near_duplicate_groups` counts
+    groups of >= 2 rows sharing all entity values and the normalized hash of every long
+    free-text column (avg length > 30) among the text columns, in BOTH auto and explicit
+    modes (a unique id column would otherwise make every row distinct).
+
+    PII columns (default: those `masked_bronze` masked into `view`; override with
+    `pii_columns`) get only null_rate, null_token_rate, distinct and length stats: no top
+    values, shapes, templates or entity folding. They are never text/entity columns.
     """
+    pii = frozenset(pii_columns) if pii_columns is not None else _MASKED.get(view, frozenset())
+    timestamp_order_pairs = list(timestamp_order_pairs)
+    presence_vs_enum = list(presence_vs_enum)
+    # Checks that emit raw values (enum values, timestamp examples) must not touch PII;
+    # counting presence of a PII column or its duplicate key emits no values.
+    for named in [c for pair in timestamp_order_pairs for c in pair] + [e for e, _ in presence_vs_enum]:
+        if named in pii:
+            raise ValueError(f"PII column {named!r} cannot be used in a value-emitting check")
     df = spark.table(view).cache()
     cols = df.columns
     st = _stats(df, cols)
@@ -222,27 +321,28 @@ def profile(
         return st[n]["avg"] > LONG_TEXT_AVG_LEN or (nn > 0 and st[n]["distinct"] / nn > TEXT_DISTINCT_RATIO)
 
     auto_text = text_columns is None
-    texts = [c for c in string_cols if is_text(c)] if auto_text else list(text_columns)
+    texts = [c for c in string_cols if c not in pii and is_text(c)] if auto_text else [c for c in text_columns if c not in pii]
     entities = (
-        [c for c in string_cols if c not in texts and 0 < st[c]["distinct"] <= max_distinct_for_entities]
+        [c for c in string_cols if c not in pii and c not in texts and 0 < st[c]["distinct"] <= max_distinct_for_entities]
         if entity_columns is None
-        else list(entity_columns)
+        else [c for c in entity_columns if c not in pii]
     )
 
     columns = []
     for name in cols:
-        c = _q(name).cast("string")
+        c = _clean(_q(name).cast("string"))
         s = st[name]
+        is_pii = name in pii
         columns.append(
             ColumnProfile(
                 name=name,
                 null_rate=_rate(s["nulls"], total),
                 null_token_rate=_rate(s["tokens"], total),
                 distinct=s["distinct"],
-                top_values=_top(df, c, TOP_VALUES, VALUE_TRUNC),
+                top_values=[] if is_pii else _top(df, c, TOP_VALUES, VALUE_TRUNC),
                 min_len=s["lo"],
                 max_len=s["hi"],
-                shapes=_top(df, _shape(c), TOP_SHAPES, SHAPE_TRUNC),
+                shapes=[] if is_pii else _top(df, _shape(c), TOP_SHAPES, SHAPE_TRUNC),
             )
         )
 
@@ -264,7 +364,7 @@ def profile(
     for t in texts:
         rows = (
             df.where(_q(t).isNotNull())
-            .groupBy(template_col(_q(t), entity_values).alias("tpl"))
+            .groupBy(template_col(_clean(_q(t)), entity_values).alias("tpl"))
             .count()
             .orderBy(F.desc("count"), F.asc("tpl"))
             .collect()
@@ -293,7 +393,7 @@ def profile(
         key_dups = int(dup or 0)
 
     # Near duplicates: groups (>=2 rows) sharing all entity values + normalized hash of each text col.
-    near_texts = texts if not auto_text else [t for t in texts if st[t]["avg"] > LONG_TEXT_AVG_LEN]
+    near_texts = [t for t in texts if st[t]["avg"] > LONG_TEXT_AVG_LEN]
     group_cols = [_q(e) for e in entities] + [normalized_hash_col(_q(t)) for t in near_texts]
     near = 0
     if near_texts:
@@ -304,6 +404,8 @@ def profile(
     df.unpersist()
     return Profile(
         row_count=total,
+        entity_columns=entities,
+        text_columns=texts,
         columns=columns,
         cross_column=cross_column,
         cross_row=CrossRow(
@@ -315,27 +417,43 @@ def profile(
     )
 
 
-def _pii_from_config(path) -> list[str] | None:
+def _pii_from_config(path) -> list[list[str]] | None:
+    """PII groups [name, *aliases] from the schema config (None if the file is absent)."""
     import yaml
 
     if not path.exists():
         return None
-    found: list[str] = []
+    groups: list[list[str]] = []
+
+    def group(name: str, node: dict) -> list[str]:
+        aliases = node.get("aliases") or []
+        return [name] + [a for a in aliases if isinstance(a, str)]
 
     def walk(node):
         if isinstance(node, dict):
             if node.get("sensitivity") == "pii" and isinstance(node.get("name"), str):
-                found.append(node["name"])
+                groups.append(group(node["name"], node))
             for k, v in node.items():
-                if isinstance(v, dict) and v.get("sensitivity") == "pii":
-                    found.append(str(k))
+                if isinstance(v, dict) and v.get("sensitivity") == "pii" and "name" not in v:
+                    groups.append(group(str(k), v))
                 walk(v)
         elif isinstance(node, list):
             for v in node:
                 walk(v)
 
     walk(yaml.safe_load(path.read_text()))
-    return sorted(set(found))
+    return groups
+
+
+def resolve_pii(config_path, explicit: list[str] | None) -> list:
+    """Explicit names plus config groups; default ["submitted_by"] only if neither exists."""
+    cfg = _pii_from_config(config_path)
+    if cfg is not None and not cfg and not explicit:
+        raise ValueError(f"{config_path} declares no pii columns; pass --pii explicitly")
+    items: list = list(explicit or []) + list(cfg or [])
+    if cfg is None and not explicit:
+        items = ["submitted_by"]
+    return items
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -343,16 +461,18 @@ def main(argv: list[str] | None = None) -> None:
     from pipeline.spark import get_spark
 
     ap = argparse.ArgumentParser(description="Print the deterministic profile of masked bronze.")
-    ap.add_argument("--pii", nargs="*", default=None, help="PII columns (default: config/silver_schema.yml, else submitted_by)")
+    ap.add_argument(
+        "--pii", nargs="+", default=None,
+        help="PII columns, in addition to config/silver_schema.yml (default when no config: submitted_by)",
+    )
     ap.add_argument("--source-table", default="bronze.tickets")
     ap.add_argument("--key", default=None)
     args = ap.parse_args(argv)
     settings = get_settings()
-    pii = args.pii
-    if pii is None:
-        pii = _pii_from_config(settings.config_dir / "silver_schema.yml") or ["submitted_by"]
+    items = resolve_pii(settings.config_dir / "silver_schema.yml", args.pii)
     spark = get_spark(settings, app="profiler")
-    masked_bronze(spark, pii, args.source_table)
+    masked_bronze(spark, items, args.source_table)
+    print(f"masked PII columns: {sorted(_MASKED[VIEW])}", file=sys.stderr)
     print(profile(spark, key=args.key).model_dump_json(indent=2))
 
 
