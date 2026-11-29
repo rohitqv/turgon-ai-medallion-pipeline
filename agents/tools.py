@@ -1,8 +1,9 @@
 """Read-only LangChain tools for the schema / DQ / review agents.
 
 Every guardrail is enforced here in code, never by prompt:
-  * `run_sql`: exactly one SELECT (sqlglot), only the agent views, forced LIMIT 50, 5 s Spark
-    job-group timeout, output capped at 50 rows / 4,000 chars.
+  * `run_sql`: exactly one SELECT (sqlglot) over `bronze_agent` only, forced LIMIT 50, 5 s Spark
+    job-group timeout, output capped at 50 rows / 4,000 chars. The statement is re-rendered from
+    the AST (no comments), re-parsed and re-checked; only that rendering is executed.
   * all tools read the PII-masked `bronze_agent` view only and never write anything.
   * tools return strings and never raise: failures come back as "ERROR: <message>" so the
     graph can feed them to the model.
@@ -10,12 +11,11 @@ Every guardrail is enforced here in code, never by prompt:
 from __future__ import annotations
 
 import json
-import re
 import threading
 import uuid
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, TypeVar
 
 import sqlglot
 from langchain_core.tools import BaseTool, tool
@@ -25,46 +25,87 @@ from pyspark.sql import functions as F
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
-from agents import profiler
-from agents.profiler import VIEW, ColumnProfile
-from pipeline.silver.contracts import ContractError, Rule, SchemaContract, _referenced, validate_rule
+from agents.profiler import VIEW, profile_one
+from pipeline.silver.contracts import ContractError, Rule, SchemaContract, _check_output_names, _referenced, validate_rule
 from pipeline.silver.enrich import load_seeds
-from pipeline.silver.rule_types import RULE_TYPES, RuleContext, is_null_token, marker_name, reason_name
+from pipeline.silver.rule_types import RULE_TYPES, RuleContext, is_null_token, reason_name
 
-ALLOWED_TABLES = frozenset({"bronze_agent", "silver_agent"})
+T = TypeVar("T")
+ALLOWED_TABLES = frozenset({"bronze_agent"})
 MAX_ROWS = 50
 MAX_CHARS = 4000
-TIMEOUT_S = 5.0
+TIMEOUT_S = 5.0  # run_sql (spec)
+TOOL_TIMEOUT_S = 30.0  # profile_column / test_cast / test_rule: bounded, but they scan the whole view
+MAX_JOINS = 2
 EXAMPLES = 10
 TRUNC_MARK = "[truncated]"
 CAST_TYPES = ("timestamp", "double", "int")
 
-# Functions that read files or reflect into the JVM.
-_DENIED_FUNCS = frozenset(
-    {
-        "read_files", "input_file_name", "input_file_block_start", "input_file_block_length",
-        "reflect", "try_reflect", "java_method", "call_function", "from_xml", "schema_of_xml",
-        "current_user", "session_user", "current_catalog", "current_database", "current_schema",
-    }
+# Node-type allowlist: any AST node outside it (QueryTransform, CTE/With, Lateral, Unnest,
+# Values, Hint, Pivot, table sampling, DDL/DML, ...) is rejected. Function nodes are further
+# restricted by name below; operators come in through the Binary / Unary bases.
+_ALLOWED_NODES = (
+    exp.Select, exp.Union, exp.Intersect, exp.Except, exp.From, exp.Table, exp.TableAlias, exp.Alias,
+    exp.Column, exp.Identifier, exp.Star, exp.Literal, exp.Null, exp.Boolean, exp.Where, exp.Group,
+    exp.Having, exp.Qualify, exp.Order, exp.Ordered, exp.Limit, exp.Offset, exp.Join, exp.Subquery,
+    exp.Paren, exp.Tuple, exp.Bracket, exp.Dot, exp.Distinct, exp.Window, exp.Filter, exp.Interval,
+    exp.DataType, exp.DataTypeParam, exp.Var, exp.Between, exp.In, exp.Binary, exp.Unary, exp.Func,
 )
-_FORBIDDEN_NODES = tuple(
-    getattr(exp, n)
-    for n in ("DDL", "DML", "Insert", "Update", "Delete", "Merge", "Create", "Drop", "Alter", "Command",
-              "Set", "Use", "Copy", "TruncateTable", "LoadData", "Describe", "Show")
-    if hasattr(exp, n)
+# Spark built-ins only (sql_name of typed nodes / lowercase name of anonymous calls). No
+# generators (explode, sequence, repeat, ...), reflection, file access or UDF-capable calls.
+_ALLOWED_FUNCS = frozenset(
+    """count sum avg mean min max stddev stddev_samp stddev_pop variance var_samp var_pop approx_count_distinct
+    first last any_value median mode percentile approx_percentile row_number rank dense_rank ntile lag lead
+    length char_length character_length bit_length lower upper lcase ucase trim ltrim rtrim btrim substr substring
+    concat concat_ws coalesce nullif ifnull nvl nvl2 if case cast try_cast round floor ceil ceiling abs sign sqrt
+    power pow exp ln log mod pmod greatest least isnull isnotnull isnan regexp_extract regexp_replace regexp_like
+    rlike regexp split instr locate position replace translate initcap left right reverse startswith endswith
+    contains to_date to_timestamp date_format year month day dayofmonth dayofweek dayofyear hour minute second
+    quarter weekofyear datediff date_add date_sub add_months months_between date_trunc trunc unix_timestamp
+    from_unixtime current_date current_timestamp now size cardinality array_contains md5 sha1 sha2 hash crc32
+    like ilike between not abs bool_and bool_or every some count_if sum_distinct collect_set_size
+    extract date_part substring_index levenshtein soundex""".split()
 )
-_SET_OPS = (getattr(exp, "SetOperation", exp.Union),)
+_BANNED_FUNC_HINT = "only Spark built-in scalar/aggregate/window functions are allowed"
 
 
 class ToolGuardError(Exception):
     """A tool call violated a code-enforced guardrail."""
 
 
-def guard_select(sql: str) -> str:
-    """Validate `sql` as a single read-only SELECT over the agent views; return SQL with LIMIT 50.
+def _check_tree(root: exp.Expression) -> None:
+    if not isinstance(root, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
+        raise ToolGuardError(f"only SELECT statements are allowed, got {type(root).__name__}")
+    joins = 0
+    for node in root.walk():
+        if isinstance(node, (exp.CTE, exp.With)):
+            raise ToolGuardError("WITH / CTEs are not allowed: use subqueries")
+        if not isinstance(node, _ALLOWED_NODES):
+            raise ToolGuardError(f"{type(node).__name__} is not allowed in agent SQL")
+        if isinstance(node, exp.Func) and not isinstance(node, (exp.Binary, exp.Unary)):
+            name = (node.name if isinstance(node, exp.Anonymous) else node.sql_name()).lower()
+            if name not in _ALLOWED_FUNCS:
+                raise ToolGuardError(f"function {name!r} is not allowed ({_BANNED_FUNC_HINT})")
+        if isinstance(node, exp.Dot) and any(isinstance(n, exp.Func) for n in (node.this, node.expression)):
+            raise ToolGuardError("qualified function calls are not allowed")
+        if isinstance(node, exp.Table):
+            if not isinstance(node.this, exp.Identifier) or node.db or node.catalog or node.name.lower() not in ALLOWED_TABLES:
+                raise ToolGuardError(f"table {node.sql(dialect='spark')!r} is not allowed: query only {sorted(ALLOWED_TABLES)}")
+        if isinstance(node, exp.Join):
+            joins += 1
+            on, using = node.args.get("on"), node.args.get("using")
+            if node.args.get("kind") == "CROSS" or not (using or (on is not None and on.find(exp.Column) is not None)):
+                raise ToolGuardError("cartesian / comma / CROSS joins are not allowed: join with a column condition")
+    if joins > MAX_JOINS:
+        raise ToolGuardError(f"at most {MAX_JOINS} joins are allowed")
 
-    The returned statement is `SELECT * FROM (<sql>) _q LIMIT 50`, so the row cap holds whatever
-    LIMIT the caller wrote (or omitted).
+
+def guard_select(sql: str) -> str:
+    """Validate `sql` as a single read-only SELECT over `bronze_agent`; return the SQL to execute.
+
+    The parsed AST is rendered without comments, re-parsed and re-checked, and ONLY that
+    rendering is returned, wrapped as `SELECT * FROM (<sql>) _q LIMIT 50` so the row cap holds
+    whatever LIMIT the caller wrote (or omitted).
     """
     try:
         stmts = [s for s in sqlglot.parse(sql, read="spark") if s is not None]
@@ -72,28 +113,17 @@ def guard_select(sql: str) -> str:
         raise ToolGuardError(f"SQL parse error: {e}") from e
     if len(stmts) != 1:
         raise ToolGuardError(f"exactly one statement is allowed, got {len(stmts)}")
-    root = stmts[0]
-    if not isinstance(root, (exp.Select, *_SET_OPS)):
-        raise ToolGuardError(f"only SELECT statements are allowed, got {type(root).__name__}")
-    for node in root.walk():
-        if isinstance(node, _FORBIDDEN_NODES):
-            raise ToolGuardError(f"{type(node).__name__} is not allowed")
-        if isinstance(node, exp.Func):
-            names = {node.sql_name().lower(), (node.name or "").lower()}
-            bad = names & _DENIED_FUNCS
-            if bad:
-                raise ToolGuardError(f"function {sorted(bad)[0]!r} is not allowed")
-    ctes = {c.alias.lower() for c in root.find_all(exp.CTE)}
-    for t in root.find_all(exp.Table):
-        if isinstance(t.this, exp.Func):
-            raise ToolGuardError("table-valued functions are not allowed")
-        name = t.name.lower()
-        if t.db or t.catalog or not (name in ALLOWED_TABLES or (name in ctes)):
-            raise ToolGuardError(
-                f"table {t.sql(dialect='spark')!r} is not allowed: query only {sorted(ALLOWED_TABLES)}"
-            )
-    inner = root.sql(dialect="spark")
-    return f"SELECT * FROM ({inner}) _q LIMIT {MAX_ROWS}"
+    _check_tree(stmts[0])
+    rendered = stmts[0].sql(dialect="spark", comments=False)
+    try:
+        again = [s for s in sqlglot.parse(rendered, read="spark") if s is not None]
+    except SqlglotError as e:
+        raise ToolGuardError(f"SQL parse error: {e}") from e
+    if len(again) != 1:
+        raise ToolGuardError("exactly one statement is allowed")
+    _check_tree(again[0])
+    final = again[0].sql(dialect="spark", comments=False)
+    return f"SELECT * FROM ({final}) _q LIMIT {MAX_ROWS}"
 
 
 # --------------------------------------------------------------------------- execution helpers
@@ -105,33 +135,32 @@ def _cap(text: str) -> str:
     return text[: MAX_CHARS - len(TRUNC_MARK) - 1] + "\n" + TRUNC_MARK
 
 
-def _render(columns: list[str], rows: list, total: int | None = None) -> str:
+def _render(columns: list[str], rows: list) -> str:
     shown = rows[:MAX_ROWS]
     head = f"columns: {', '.join(columns)}; rows: {len(shown)}"
-    if len(rows) > MAX_ROWS or (total is not None and total > len(shown)):
-        head += f" (of {total if total is not None else '>' + str(MAX_ROWS)})"
     lines = [json.dumps(r.asDict(recursive=True), default=str, ensure_ascii=False) for r in shown]
     return _cap("\n".join([head, *lines]))
 
 
-def _run_with_timeout(spark: SparkSession, sql: str) -> list:
+def _with_timeout(spark: SparkSession, fn: Callable[[], T], seconds: float, what: str = "query") -> T:
+    """Run `fn` in its own Spark job group; cancel the group after `seconds`."""
     sc = spark.sparkContext
-    group = f"agent-sql-{uuid.uuid4().hex}"
+    group = f"agent-tool-{uuid.uuid4().hex}"
     fired = threading.Event()
 
     def cancel() -> None:
         fired.set()
         sc.cancelJobGroup(group)
 
-    timer = threading.Timer(TIMEOUT_S, cancel)
+    timer = threading.Timer(seconds, cancel)
     timer.daemon = True
-    sc.setJobGroup(group, "agent read-only query", interruptOnCancel=True)
+    sc.setJobGroup(group, "agent read-only tool", interruptOnCancel=True)
     timer.start()
     try:
-        return spark.sql(sql).collect()
+        return fn()
     except Exception as e:
         if fired.is_set():
-            raise ToolGuardError(f"query timed out after {TIMEOUT_S:g}s") from e
+            raise ToolGuardError(f"{what} timed out after {seconds:g}s") from e
         raise
     finally:
         timer.cancel()
@@ -140,10 +169,27 @@ def _run_with_timeout(spark: SparkSession, sql: str) -> list:
         sc.setLocalProperty("spark.job.interruptOnCancel", None)
 
 
+def _collect_sql(spark: SparkSession, sql: str) -> tuple[list[str], list]:
+    df = spark.sql(sql)
+    return list(df.columns), df.collect()
+
+
 def _view(spark: SparkSession) -> DataFrame:
     if not spark.catalog.tableExists(VIEW):
         raise ToolGuardError(f"view {VIEW} does not exist yet")
     return spark.table(VIEW)
+
+
+def _resolve_aliases(df: DataFrame, contract: SchemaContract | None) -> DataFrame:
+    """Rename contract aliases present in the view to contract names (as the silver engine does)."""
+    if contract is None:
+        return df
+    for spec in contract.columns:
+        if spec.name not in df.columns:
+            alias = next((a for a in spec.aliases if a in df.columns), None)
+            if alias:
+                df = df.withColumnRenamed(alias, spec.name)
+    return df
 
 
 def _examples(df: DataFrame, affected, cols: list[str], reason: str | None) -> list[dict]:
@@ -155,7 +201,7 @@ def _examples(df: DataFrame, affected, cols: list[str], reason: str | None) -> l
     return [r.asDict() for r in rows]
 
 
-def _apply_rule(spark: SparkSession, rule: Rule, ctx: RuleContext, df: DataFrame, cols: list[str]) -> tuple[int, int, list[dict]]:
+def _apply_rule(rule: Rule, ctx: RuleContext, df: DataFrame, cols: list[str]) -> tuple[int, int, list[dict]]:
     raw = df.withColumns({f"_raw_{c}": F.col(c) for c in cols})
     out = RULE_TYPES[rule.type].apply(raw, rule, ctx)
     out_df = out.df.cache()
@@ -204,6 +250,9 @@ def make_tools(
         if unknown:
             raise ValueError(f"unknown tool(s) {unknown}; available: {list(TOOL_NAMES)}")
 
+    def bounded(fn: Callable[[], str], what: str) -> str:
+        return _guarded(lambda: _with_timeout(spark, fn, TOOL_TIMEOUT_S, what))
+
     @tool
     def profile_column(column: str) -> str:
         """Profile one column of the masked bronze view: null rate, null-token rate, distinct count, top values, length range and value shapes (digits->9, letters->A). PII columns report counts only."""
@@ -212,32 +261,18 @@ def make_tools(
             df = _view(spark)
             if column not in df.columns:
                 raise ToolGuardError(f"unknown column {column!r}; columns: {df.columns}")
-            st = profiler._stats(df, [column])
-            s, total = st[column], st["__total__"]["total"]
-            c = profiler._clean(profiler._q(column).cast("string"))
-            pii = column.lower() in {n.lower() for n in profiler._MASKED.get(VIEW, ())}
-            prof = ColumnProfile(
-                name=column,
-                null_rate=profiler._rate(s["nulls"], total),
-                null_token_rate=profiler._rate(s["tokens"], total),
-                distinct=s["distinct"],
-                top_values=[] if pii else profiler._top(df, c, profiler.TOP_VALUES, profiler.VALUE_TRUNC),
-                min_len=s["lo"],
-                max_len=s["hi"],
-                shapes=[] if pii else profiler._top(df, profiler._shape(c), profiler.TOP_SHAPES, profiler.SHAPE_TRUNC),
-            )
-            return _cap(prof.model_dump_json())
+            return _cap(profile_one(df, column).model_dump_json())
 
-        return _guarded(run)
+        return bounded(run, "profile_column")
 
     @tool
     def run_sql(query: str) -> str:
-        """Run ONE read-only SELECT against the views bronze_agent / silver_agent. At most 50 rows are returned (LIMIT is forced), 5 second timeout, output truncated to 4000 characters."""
+        """Run ONE read-only SELECT against the view bronze_agent (no CTEs, no cartesian joins, Spark built-in functions only). At most 50 rows are returned (LIMIT is forced), 5 second timeout, output truncated to 4000 characters."""
 
         def run() -> str:
             sql = guard_select(query)
-            rows = _run_with_timeout(spark, sql)
-            return _render(list(rows[0].asDict().keys()) if rows else [], rows)
+            cols, rows = _with_timeout(spark, lambda: _collect_sql(spark, sql), TIMEOUT_S)
+            return _render(cols, rows)
 
         return _guarded(run)
 
@@ -265,16 +300,16 @@ def make_tools(
                         why="cast test", proposed_by="agent:test_cast")
             ctx = RuleContext(run_date=datetime.now(timezone.utc).date())
             considered = df.where(F.col(f"`{column}`").isNotNull() & ~is_null_token(F.col(f"`{column}`"))).count()
-            failed, _, ex = _apply_rule(spark, rule, ctx, df, [column])
+            failed, total, ex = _apply_rule(rule, ctx, df, [column])
             ok = considered - failed
             rate = round(ok / considered, 4) if considered else 0.0
             return _report(
-                f"tested {column} as {target_type} ({rtype}): total={df.count()} considered={considered} "
+                f"tested {column} as {target_type} ({rtype}): total={total} considered={considered} "
                 f"ok={ok} failed={failed} success_rate={rate}",
                 ex,
             )
 
-        return _guarded(run)
+        return bounded(run, "test_cast")
 
     @tool
     def test_rule(rule_json: str) -> str:
@@ -290,8 +325,15 @@ def make_tools(
             data.setdefault("why", "agent test")
             data.setdefault("proposed_by", "agent:test_rule")
             rule = Rule.model_validate(data)
-            df = _view(spark)
-            validate_rule(rule, contract, set(df.columns))
+            if contract is not None:
+                _check_output_names(contract)  # load_rules-level contract checks
+            df = _resolve_aliases(_view(spark), contract)
+            enrich = {c for e in contract.enrichments for c in e.columns} if contract else set()
+            validate_rule(rule, contract, set(df.columns) | enrich)
+            cols = list(dict.fromkeys([*rule.columns, *_referenced(rule.params)]))
+            absent = [c for c in cols if c not in df.columns]
+            if absent:
+                raise ToolGuardError(f"column(s) {absent} are enrichment outputs, not available in bronze_agent")
             seeds = {}
             seed = rule.params.get("seed")
             if isinstance(seed, str):
@@ -305,12 +347,11 @@ def make_tools(
                 if seed not in seeds:
                     raise ToolGuardError(f"seed {seed!r} not found in {sdir}")
             ctx = RuleContext(run_date=datetime.now(timezone.utc).date(), entity_values={}, seeds=seeds)
-            cols = list(dict.fromkeys([*rule.columns, *[c for c in _referenced(rule.params) if c in df.columns]]))
-            affected, total, ex = _apply_rule(spark, rule, ctx, df, cols)
+            affected, total, ex = _apply_rule(rule, ctx, df, cols)
             rate = round(affected / total, 4) if total else 0.0
             return _report(f"rule {rule.id} ({rule.type}, {rule.action}): affected={affected} total={total} rate={rate}", ex)
 
-        return _guarded(run)
+        return bounded(run, "test_rule")
 
     by_name = {t.name: t for t in (profile_column, run_sql, test_cast, test_rule)}
     return [by_name[n] for n in (names if names is not None else TOOL_NAMES)]

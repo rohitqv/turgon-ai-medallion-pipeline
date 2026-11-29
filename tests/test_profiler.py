@@ -262,3 +262,42 @@ def test_profile_size_budget(spark, tmp_path):
         spark.sql("DROP TABLE IF EXISTS bronze.tickets")
         spark.sql("DELETE FROM meta.file_manifest")
     assert len(out) < 20000, len(out)
+
+
+WS_SRC = "bronze.prof_ws_fixture"
+
+
+@pytest.mark.parametrize("sep", ["\x85", "\x1c", " ", " ", "⁠"])
+def test_person_redacted_across_whitespace_differentials(spark, sep):
+    rows = [
+        Row(
+            submitted_by="Lisa Chen",
+            category=f"Lisa{sep}Chen",
+            notes=f"Technician replaced the part after Lisa{sep}Chen reported the leak yesterday",
+        ),
+        Row(submitted_by="Omar Haddad", category="plain", notes="Technician replaced the part after the visit ok"),
+    ]
+    spark.createDataFrame(rows).write.mode("overwrite").saveAsTable(WS_SRC)
+    try:
+        masked_bronze(spark, ["submitted_by"], source_table=WS_SRC)
+        r = spark.table("bronze_agent").where("category LIKE '%<person>%' OR category = 'plain'").collect()
+        got = {x["category"] for x in r}
+        assert "<person>" in got
+        notes = [x["notes"] for x in spark.table("bronze_agent").collect()]
+        assert any("<person>" in n for n in notes)
+        assert not any("Lisa" in n or "Chen" in n for n in notes)
+    finally:
+        spark.catalog.dropTempView("bronze_agent")
+        spark.sql(f"DROP TABLE IF EXISTS {WS_SRC}")
+
+
+def test_profile_one_matches_profile_and_masks_pii(spark, fixture_view):
+    from agents.profiler import profile_one
+
+    df = spark.table("bronze_agent")
+    p = profile(spark, text_columns=["notes"])
+    for c in p.columns:
+        assert profile_one(df, c.name) == c
+    sub = profile_one(df, "submitted_by")
+    assert sub.top_values == [] and sub.shapes == []
+    assert profile_one(df, "submitted_by", pii=[]).top_values != []

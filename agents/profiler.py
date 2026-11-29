@@ -55,9 +55,11 @@ _PHONE = (
     r"(?<![\w.:/-])(?!\d{4}-\d{2}-\d{2})(?!\d{1,2}[-/]\d{1,2}[-/]\d{2,4})"
     r"\+?\d(?:[\s()-]{0,2}\d){6,}(?!\.?\d)"
 )
-_CONTROL = r"[\x00-\x1f\x7f]"
-# ONE whitespace class used by both Python and Spark (Java `\s` alone is ASCII-only).
-_WS = r"[\s\u00a0\u1680\u2000-\u200d\u2028\u2029\u202f\u205f\u2060\u3000\ufeff]+"
+# C0 + DEL + C1 controls: replaced by a space (both sides) BEFORE whitespace collapsing.
+_CONTROL = r"[\x00-\x1f\x7f-\x9f]"
+# ONE whitespace class for Python and Java: every code point listed explicitly, no `\s`
+# (Python's `\s` includes \x1c-\x1f/\x85, Java's is ASCII-only: a parser differential).
+_WS = r"[\x09-\x0d\x20\x85\xa0\u1680\u2000-\u200d\u2028\u2029\u202f\u205f\u2060\u3000\ufeff]+"
 
 
 class ColumnProfile(BaseModel):
@@ -300,6 +302,34 @@ def _presence_checks(df: DataFrame, enum_col: str, other: str) -> list[Check]:
     ]
 
 
+def profile_one(
+    df: DataFrame,
+    name: str,
+    pii: Iterable[str] | None = None,
+    stats: dict[str, dict] | None = None,
+) -> ColumnProfile:
+    """Per-column evidence for `name`. PII columns (case-insensitive; default: those masked into
+    `bronze_agent`) get counts and length stats only: no top values or shapes.
+
+    `stats` is a precomputed `_stats(df, ...)` result containing `name` (reused by `profile`).
+    """
+    pii_l = frozenset(n.lower() for n in (pii if pii is not None else _MASKED.get(VIEW, ())))
+    st = stats if stats is not None else _stats(df, [name])
+    s, total = st[name], st["__total__"]["total"]
+    c = _clean(_q(name).cast("string"))
+    is_pii = name.lower() in pii_l
+    return ColumnProfile(
+        name=name,
+        null_rate=_rate(s["nulls"], total),
+        null_token_rate=_rate(s["tokens"], total),
+        distinct=s["distinct"],
+        top_values=[] if is_pii else _top(df, c, TOP_VALUES, VALUE_TRUNC),
+        min_len=s["lo"],
+        max_len=s["hi"],
+        shapes=[] if is_pii else _top(df, _shape(c), TOP_SHAPES, SHAPE_TRUNC),
+    )
+
+
 def profile(
     spark: SparkSession,
     view: str = VIEW,
@@ -355,23 +385,7 @@ def profile(
         else [c for c in entity_columns if c.lower() not in pii]
     )
 
-    columns = []
-    for name in cols:
-        c = _clean(_q(name).cast("string"))
-        s = st[name]
-        is_pii = name.lower() in pii
-        columns.append(
-            ColumnProfile(
-                name=name,
-                null_rate=_rate(s["nulls"], total),
-                null_token_rate=_rate(s["tokens"], total),
-                distinct=s["distinct"],
-                top_values=[] if is_pii else _top(df, c, TOP_VALUES, VALUE_TRUNC),
-                min_len=s["lo"],
-                max_len=s["hi"],
-                shapes=[] if is_pii else _top(df, _shape(c), TOP_SHAPES, SHAPE_TRUNC),
-            )
-        )
+    columns = [profile_one(df, name, pii, stats=st) for name in cols]
 
     cross_column = [_order_check(df, b, a) for b, a in timestamp_order_pairs]
     for enum_col, other in presence_vs_enum:

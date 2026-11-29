@@ -1,4 +1,3 @@
-import dataclasses
 import json
 import re
 import time
@@ -73,6 +72,7 @@ def test_guard_rejects_ddl_dml(sql):
         "SELECT input_file_name() FROM bronze_agent",
         "SELECT reflect('java.lang.System','getenv') FROM bronze_agent",
         "SELECT * FROM bronze_agent WHERE x IN (SELECT y FROM other)",
+        "SELECT * FROM silver_agent",
     ],
 )
 def test_guard_rejects_other_tables(sql):
@@ -85,14 +85,51 @@ def test_guard_rejects_other_tables(sql):
     [
         "SELECT * FROM bronze_agent",
         "select * from BRONZE_AGENT limit 3",
-        "WITH c AS (SELECT * FROM bronze_agent) SELECT * FROM c",
-        "SELECT 1 FROM bronze_agent UNION ALL SELECT 2 FROM silver_agent",
+        "SELECT 1 FROM bronze_agent UNION ALL SELECT 2 FROM bronze_agent",
         "SELECT 1",
         "SELECT * FROM bronze_agent;",
+        "SELECT status, count(*) c, substr(note, 1, 5), regexp_replace(note, 'a', 'b'), cast(cost AS int) FROM bronze_agent GROUP BY status, note, cost HAVING count(*) > 0 ORDER BY c DESC",
+        "SELECT a.ticket_id FROM bronze_agent a JOIN bronze_agent b ON a.ticket_id = b.ticket_id",
+        "SELECT ticket_id, row_number() OVER (PARTITION BY status ORDER BY ticket_id) rn FROM bronze_agent",
+        "SELECT * FROM (SELECT * FROM bronze_agent WHERE status IN ('Open') AND note LIKE 'n%') s",
     ],
 )
 def test_guard_accepts(sql):
     assert re.search(r"LIMIT\s+50\s*$", guard_select(sql), re.I)
+
+
+BYPASSES = [
+    # comment escape: PII / other tables hidden from a naive reader
+    "SELECT * FROM bronze_agent /* */ , other",
+    "SELECT * FROM bronze_agent -- x\n, other",
+    # TRANSFORM ... USING runs a shell command
+    "SELECT TRANSFORM(ticket_id) USING 'cat /etc/passwd' FROM bronze_agent",
+    # qualified / catalog / unknown UDFs and generators
+    "SELECT my_db.evil(ticket_id) FROM bronze_agent",
+    "SELECT evil(ticket_id) FROM bronze_agent",
+    "SELECT explode(sequence(1, 100000000)) FROM bronze_agent",
+    "SELECT * FROM bronze_agent LATERAL VIEW explode(array(1,2)) t AS x",
+    "SELECT repeat('x', 1000000000) FROM bronze_agent",
+    # CTE
+    "WITH c AS (SELECT * FROM bronze_agent) SELECT * FROM c",
+    # cartesian joins
+    "SELECT * FROM bronze_agent a, bronze_agent b",
+    "SELECT * FROM bronze_agent a CROSS JOIN bronze_agent b",
+    "SELECT * FROM bronze_agent a JOIN bronze_agent b ON 1 = 1",
+    "SELECT * FROM bronze_agent a JOIN bronze_agent b ON a.ticket_id = b.ticket_id "
+    "JOIN bronze_agent c ON a.ticket_id = c.ticket_id JOIN bronze_agent d ON a.ticket_id = d.ticket_id",
+]
+
+
+@pytest.mark.parametrize("sql", BYPASSES)
+def test_guard_rejects_bypasses(sql):
+    with pytest.raises(ToolGuardError):
+        guard_select(sql)
+
+
+def test_guard_output_has_no_comments():
+    out = guard_select("SELECT /* hidden */ ticket_id FROM bronze_agent -- tail")
+    assert "/*" not in out and "--" not in out
 
 
 def test_guard_forces_limit(tools):
@@ -118,26 +155,41 @@ def test_run_sql_errors_are_strings(tools):
     assert tools["run_sql"].invoke({"query": "SELECT nope FROM bronze_agent"}).startswith("ERROR:")
 
 
-def test_run_sql_timeout(spark, view, monkeypatch):
-    monkeypatch.setattr(T, "TIMEOUT_S", 0.5)
+def _slow_job(spark):
+    import time as _t
+
+    def slow(_):
+        _t.sleep(60)
+        return 1
+
+    return spark.sparkContext.parallelize([1], 1).map(slow).collect()
+
+
+def test_with_timeout_cancels_and_recovers(spark):
+    t0 = time.time()
+    with pytest.raises(ToolGuardError, match="timed out after 1s"):
+        T._with_timeout(spark, lambda: _slow_job(spark), 1.0)
+    assert time.time() - t0 < 30
+    assert spark.range(3).count() == 3  # session healthy, job group cleared
+
+
+def test_run_sql_timeout_is_converted(spark, view, monkeypatch):
+    monkeypatch.setattr(T, "TIMEOUT_S", 1.0)
+    monkeypatch.setattr(T, "_collect_sql", lambda sp, sql: (["x"], _slow_job(sp)))
     t = {x.name: x for x in make_tools(spark, None)}
-    slow = (
-        "SELECT sum(length(sha2(concat(a.ticket_id, b.ticket_id, c.ticket_id, d.ticket_id), 512))) "
-        "FROM bronze_agent a CROSS JOIN bronze_agent b CROSS JOIN bronze_agent c CROSS JOIN bronze_agent d"
-    )
-    out = t["run_sql"].invoke({"query": slow})
-    assert out == "ERROR: query timed out after 0.5s"
-    # session still healthy afterwards
-    monkeypatch.setattr(T, "TIMEOUT_S", 5.0)
-    # cancelled tasks may take a moment to unwind in local mode; the session must recover
-    deadline = time.time() + 120
-    out = ""
-    while time.time() < deadline:
-        out = t["run_sql"].invoke({"query": "SELECT count(*) AS n FROM bronze_agent"})
-        if '"n": 120' in out:
-            break
-        time.sleep(2)
-    assert '"n": 120' in out
+    assert t["run_sql"].invoke({"query": "SELECT 1"}) == "ERROR: query timed out after 1s"
+
+
+def test_analysis_tools_are_bounded(spark, view, monkeypatch):
+    monkeypatch.setattr(T, "TOOL_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(T, "profile_one", lambda df, name: _slow_job(spark))
+    t = {x.name: x for x in make_tools(spark, None)}
+    assert t["profile_column"].invoke({"column": "status"}).startswith("ERROR: profile_column timed out")
+
+
+def test_run_sql_empty_result_has_columns(tools):
+    out = tools["run_sql"].invoke({"query": "SELECT ticket_id, status FROM bronze_agent WHERE 1 = 0"})
+    assert out.startswith("columns: ticket_id, status; rows: 0")
 
 
 def test_profile_column(tools):
@@ -193,6 +245,23 @@ def test_test_rule_fills_missing_metadata_and_rejects_bad(tools):
         json.dumps({**ok, "action": "explode"}),
     ]:
         assert tools["test_rule"].invoke({"rule_json": bad}).startswith("ERROR:")
+
+
+def test_test_rule_resolves_contract_aliases(spark, view, tmp_path):
+    from pipeline.silver.contracts import ColumnSpec, SchemaContract
+
+    contract = SchemaContract(
+        version=1, source="t", key="id",
+        columns=[
+            ColumnSpec(name="id", aliases=["ticket_id"], type="string", semantic_type="identifier"),
+            ColumnSpec(name="state", aliases=["status"], type="string", semantic_type="enum"),
+        ],
+    )
+    t = {x.name: x for x in make_tools(spark, contract)}
+    ok = {"id": "n1", "type": "null_tokens", "columns": ["state"], "action": "nullify"}
+    assert "affected=60" in t["test_rule"].invoke({"rule_json": json.dumps(ok)})
+    bad = {**ok, "columns": ["not_in_contract"]}
+    assert t["test_rule"].invoke({"rule_json": json.dumps(bad)}).startswith("ERROR:")
 
 
 def test_test_rule_enum_seed(spark, view, tmp_path):
