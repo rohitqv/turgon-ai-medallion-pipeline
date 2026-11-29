@@ -90,6 +90,15 @@ def test_guard_rejects_other_tables(sql):
         "SELECT * FROM bronze_agent;",
         "SELECT status, count(*) c, substr(note, 1, 5), regexp_replace(note, 'a', 'b'), cast(cost AS int) FROM bronze_agent GROUP BY status, note, cost HAVING count(*) > 0 ORDER BY c DESC",
         "SELECT a.ticket_id FROM bronze_agent a JOIN bronze_agent b ON a.ticket_id = b.ticket_id",
+        "SELECT a.ticket_id FROM bronze_agent a LEFT JOIN bronze_agent b ON (a.ticket_id = b.ticket_id AND a.status <> b.status)",
+        "SELECT year(created_at), month(created_at), to_timestamp(created_at, 'yyyy-MM-dd'), to_date(created_at), "
+        "date_format(created_at, 'yyyy'), datediff(created_at, created_at), approx_count_distinct(status), "
+        "unix_timestamp(created_at), from_unixtime(1), dayofweek(created_at), instr(note, 'x'), size(split(note, ' ')), "
+        "sha1(note), var_pop(cost), percentile_approx(cost, 0.5), date_trunc('day', created_at), hour(created_at) "
+        "FROM bronze_agent GROUP BY ALL",
+        "SELECT sum(cost) OVER (PARTITION BY status ORDER BY ticket_id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM bronze_agent",
+        "SELECT * FROM bronze_agent WHERE EXISTS (SELECT 1 FROM bronze_agent WHERE status = 'Open')",
+        "SELECT * FROM bronze_agent WHERE note RLIKE 'a' AND NOT (cost IS NULL)",
         "SELECT ticket_id, row_number() OVER (PARTITION BY status ORDER BY ticket_id) rn FROM bronze_agent",
         "SELECT * FROM (SELECT * FROM bronze_agent WHERE status IN ('Open') AND note LIKE 'n%') s",
     ],
@@ -110,6 +119,17 @@ BYPASSES = [
     "SELECT explode(sequence(1, 100000000)) FROM bronze_agent",
     "SELECT * FROM bronze_agent LATERAL VIEW explode(array(1,2)) t AS x",
     "SELECT repeat('x', 1000000000) FROM bronze_agent",
+    # trivial / non-equi / OR ON clauses are cartesian in disguise
+    "SELECT count(*) FROM bronze_agent a JOIN bronze_agent b ON a.ticket_id <> b.ticket_id JOIN bronze_agent c ON a.ticket_id <> c.ticket_id",
+    "SELECT count(*) FROM bronze_agent a LEFT JOIN bronze_agent b ON TRUE OR a.ticket_id = b.ticket_id",
+    "SELECT count(*) FROM bronze_agent a JOIN bronze_agent b ON a.status IS NOT NULL",
+    "SELECT count(*) FROM bronze_agent a JOIN bronze_agent b ON a.ticket_id = b.ticket_id JOIN bronze_agent c ON c.status = c.status",
+    # Spark variable substitution exfiltrates env / system properties
+    "SELECT '${env:PATH}' AS x FROM bronze_agent",
+    "SELECT * FROM bronze_agent WHERE note = '${system:user.name}'",
+    # parser blow-ups are rejections, not crashes
+    "SELECT MAP(x) USING 'cat' FROM bronze_agent",
+    "SELECT TRANSFORM(a, b) USING 'cat' AS (c) FROM bronze_agent",
     # CTE
     "WITH c AS (SELECT * FROM bronze_agent) SELECT * FROM c",
     # cartesian joins
@@ -125,6 +145,28 @@ BYPASSES = [
 def test_guard_rejects_bypasses(sql):
     with pytest.raises(ToolGuardError):
         guard_select(sql)
+
+
+def test_run_sql_disables_variable_substitution_and_restores(spark, view, monkeypatch):
+    seen = {}
+
+    def fake(sp, sql):
+        seen["during"] = sp.conf.get(T.SUBST_CONF)
+        return ["x"], []
+
+    spark.conf.set(T.SUBST_CONF, "true")
+    monkeypatch.setattr(T, "_collect_sql", fake)
+    t = {x.name: x for x in make_tools(spark, None)}
+    t["run_sql"].invoke({"query": "SELECT 1"})
+    assert seen["during"] == "false"
+    assert spark.conf.get(T.SUBST_CONF) == "true"
+
+
+def test_tools_fail_closed_without_temp_view(spark):
+    spark.catalog.dropTempView("bronze_agent")
+    t = {x.name: x for x in make_tools(spark, None)}
+    assert t["run_sql"].invoke({"query": "SELECT 1"}).startswith("ERROR: temporary view bronze_agent")
+    assert t["profile_column"].invoke({"column": "x"}).startswith("ERROR: temporary view bronze_agent")
 
 
 def test_guard_output_has_no_comments():
@@ -262,6 +304,23 @@ def test_test_rule_resolves_contract_aliases(spark, view, tmp_path):
     assert "affected=60" in t["test_rule"].invoke({"rule_json": json.dumps(ok)})
     bad = {**ok, "columns": ["not_in_contract"]}
     assert t["test_rule"].invoke({"rule_json": json.dumps(bad)}).startswith("ERROR:")
+    # `cost` is a column of the view but not of the contract: rejected like load_rules would
+    in_view_only = {**ok, "columns": ["cost"]}
+    assert "not a contract column" in t["test_rule"].invoke({"rule_json": json.dumps(in_view_only)})
+
+
+def test_test_rule_enrichment_output_is_valid_but_not_dry_runnable(spark, view):
+    from pipeline.silver.contracts import ColumnSpec, EnrichmentSpec, SchemaContract
+
+    contract = SchemaContract(
+        version=1, source="t", key="id",
+        columns=[ColumnSpec(name="id", aliases=["ticket_id"], type="string", semantic_type="identifier")],
+        enrichments=[EnrichmentSpec(seed="s", source_column="id", key_kind="normalized_hash", seed_key="k", columns=["vendor"])],
+    )
+    t = {x.name: x for x in make_tools(spark, contract)}
+    rule = {"id": "v1", "type": "null_tokens", "columns": ["vendor"], "action": "nullify"}
+    out = t["test_rule"].invoke({"rule_json": json.dumps(rule)})
+    assert out.startswith("rule v1 is valid but cannot be dry-run") and "ERROR" not in out
 
 
 def test_test_rule_enum_seed(spark, view, tmp_path):

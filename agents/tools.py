@@ -11,6 +11,7 @@ Every guardrail is enforced here in code, never by prompt:
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -27,10 +28,12 @@ from sqlglot.errors import SqlglotError
 
 from agents.profiler import VIEW, profile_one
 from pipeline.silver.contracts import ContractError, Rule, SchemaContract, _check_output_names, _referenced, validate_rule
+from pipeline.silver.engine import resolve_aliases
 from pipeline.silver.enrich import load_seeds
 from pipeline.silver.rule_types import RULE_TYPES, RuleContext, is_null_token, reason_name
 
 T = TypeVar("T")
+SUBST_CONF = "spark.sql.variable.substitute"
 ALLOWED_TABLES = frozenset({"bronze_agent"})
 MAX_ROWS = 50
 MAX_CHARS = 4000
@@ -49,28 +52,71 @@ _ALLOWED_NODES = (
     exp.Column, exp.Identifier, exp.Star, exp.Literal, exp.Null, exp.Boolean, exp.Where, exp.Group,
     exp.Having, exp.Qualify, exp.Order, exp.Ordered, exp.Limit, exp.Offset, exp.Join, exp.Subquery,
     exp.Paren, exp.Tuple, exp.Bracket, exp.Dot, exp.Distinct, exp.Window, exp.Filter, exp.Interval,
-    exp.DataType, exp.DataTypeParam, exp.Var, exp.Between, exp.In, exp.Binary, exp.Unary, exp.Func,
+    exp.DataType, exp.DataTypeParam, exp.Var, exp.WindowSpec, exp.Between, exp.In, exp.Binary, exp.Unary, exp.Func,
 )
 # Spark built-ins only (sql_name of typed nodes / lowercase name of anonymous calls). No
 # generators (explode, sequence, repeat, ...), reflection, file access or UDF-capable calls.
 _ALLOWED_FUNCS = frozenset(
     """count sum avg mean min max stddev stddev_samp stddev_pop variance var_samp var_pop approx_count_distinct
-    first last any_value median mode percentile approx_percentile row_number rank dense_rank ntile lag lead
-    length char_length character_length bit_length lower upper lcase ucase trim ltrim rtrim btrim substr substring
-    concat concat_ws coalesce nullif ifnull nvl nvl2 if case cast try_cast round floor ceil ceiling abs sign sqrt
-    power pow exp ln log mod pmod greatest least isnull isnotnull isnan regexp_extract regexp_replace regexp_like
-    rlike regexp split instr locate position replace translate initcap left right reverse startswith endswith
-    contains to_date to_timestamp date_format year month day dayofmonth dayofweek dayofyear hour minute second
-    quarter weekofyear datediff date_add date_sub add_months months_between date_trunc trunc unix_timestamp
-    from_unixtime current_date current_timestamp now size cardinality array_contains md5 sha1 sha2 hash crc32
-    like ilike between not abs bool_and bool_or every some count_if sum_distinct collect_set_size
-    extract date_part substring_index levenshtein soundex""".split()
+    first last any_value median mode percentile approx_percentile percentile_approx row_number rank dense_rank
+    ntile lag lead length char_length character_length bit_length lower upper lcase ucase trim ltrim rtrim btrim
+    substr substring concat concat_ws coalesce nullif ifnull nvl nvl2 if case cast try_cast round floor ceil
+    ceiling abs sign sqrt power pow exp ln log mod pmod greatest least isnull isnotnull isnan nanvl try_divide
+    regexp_extract regexp_replace regexp_like rlike regexp split instr locate position replace translate initcap
+    left right reverse startswith endswith contains chr ascii to_date to_timestamp date_format year month day
+    dayofmonth dayofweek dayofyear hour minute second quarter weekofyear datediff date_add date_sub add_months
+    months_between date_trunc trunc unix_timestamp from_unixtime current_date current_timestamp now size
+    cardinality array_contains md5 sha sha1 sha2 hash crc32 count_if bool_and bool_or every some extract
+    date_part substring_index levenshtein soundex exists""".split()
 )
+# Func classes whose Spark rendering is an infix operator (name cannot be read off the text).
+_OPERATOR_FUNC_CLASSES = (exp.RegexpLike,)
 _BANNED_FUNC_HINT = "only Spark built-in scalar/aggregate/window functions are allowed"
 
 
 class ToolGuardError(Exception):
     """A tool call violated a code-enforced guardrail."""
+
+
+def _spark_func_name(node: exp.Func) -> str:
+    """The function name as Spark spells it (sqlglot's canonical sql_name differs, e.g. to_date)."""
+    if isinstance(node, exp.Anonymous):
+        return str(node.name).lower()
+    m = re.match(r"\s*([A-Za-z_]\w*)", node.sql(dialect="spark", comments=False))
+    return m.group(1).lower() if m else ""
+
+
+def _conjuncts(e: exp.Expression) -> list[exp.Expression]:
+    while isinstance(e, exp.Paren):
+        e = e.this
+    if isinstance(e, exp.And):
+        return _conjuncts(e.this) + _conjuncts(e.expression)
+    return [e]
+
+
+def _check_join(join: exp.Join) -> None:
+    """Every join needs an equality between a column of the joined side and a column of another
+    side (qualified by table alias); a top-level OR or any non-equi-only ON is a cartesian risk."""
+    msg = "joins need an ON a.x = b.y equality between two different table aliases (no cartesian/CROSS/OR joins)"
+    if join.args.get("kind") == "CROSS":
+        raise ToolGuardError(msg)
+    if join.args.get("using"):
+        return
+    on = join.args.get("on")
+    if on is None:
+        raise ToolGuardError(msg)
+    top = on
+    while isinstance(top, exp.Paren):
+        top = top.this
+    if isinstance(top, exp.Or):
+        raise ToolGuardError(msg)
+    right = join.this.alias_or_name
+    for c in _conjuncts(on):
+        if isinstance(c, exp.EQ) and isinstance(c.this, exp.Column) and isinstance(c.expression, exp.Column):
+            l, r = c.this.table, c.expression.table
+            if l and r and l != r and right in (l, r):
+                return
+    raise ToolGuardError(msg)
 
 
 def _check_tree(root: exp.Expression) -> None:
@@ -82,8 +128,8 @@ def _check_tree(root: exp.Expression) -> None:
             raise ToolGuardError("WITH / CTEs are not allowed: use subqueries")
         if not isinstance(node, _ALLOWED_NODES):
             raise ToolGuardError(f"{type(node).__name__} is not allowed in agent SQL")
-        if isinstance(node, exp.Func) and not isinstance(node, (exp.Binary, exp.Unary)):
-            name = (node.name if isinstance(node, exp.Anonymous) else node.sql_name()).lower()
+        if isinstance(node, exp.Func) and not isinstance(node, _OPERATOR_FUNC_CLASSES):
+            name = _spark_func_name(node)
             if name not in _ALLOWED_FUNCS:
                 raise ToolGuardError(f"function {name!r} is not allowed ({_BANNED_FUNC_HINT})")
         if isinstance(node, exp.Dot) and any(isinstance(n, exp.Func) for n in (node.this, node.expression)):
@@ -93,11 +139,21 @@ def _check_tree(root: exp.Expression) -> None:
                 raise ToolGuardError(f"table {node.sql(dialect='spark')!r} is not allowed: query only {sorted(ALLOWED_TABLES)}")
         if isinstance(node, exp.Join):
             joins += 1
-            on, using = node.args.get("on"), node.args.get("using")
-            if node.args.get("kind") == "CROSS" or not (using or (on is not None and on.find(exp.Column) is not None)):
-                raise ToolGuardError("cartesian / comma / CROSS joins are not allowed: join with a column condition")
+            _check_join(node)
     if joins > MAX_JOINS:
         raise ToolGuardError(f"at most {MAX_JOINS} joins are allowed")
+
+
+def _parse_one_stmt(sql: str) -> exp.Expression:
+    try:
+        stmts = [x for x in sqlglot.parse(sql, read="spark") if x is not None]
+    except SqlglotError as e:
+        raise ToolGuardError(f"SQL parse error: {e}") from e
+    except Exception as e:  # parser bugs (IndexError on malformed TRANSFORM, ...) are rejections too
+        raise ToolGuardError(f"SQL could not be parsed ({type(e).__name__})") from e
+    if len(stmts) != 1:
+        raise ToolGuardError(f"exactly one statement is allowed, got {len(stmts)}")
+    return stmts[0]
 
 
 def guard_select(sql: str) -> str:
@@ -105,24 +161,19 @@ def guard_select(sql: str) -> str:
 
     The parsed AST is rendered without comments, re-parsed and re-checked, and ONLY that
     rendering is returned, wrapped as `SELECT * FROM (<sql>) _q LIMIT 50` so the row cap holds
-    whatever LIMIT the caller wrote (or omitted).
+    whatever LIMIT the caller wrote (or omitted). Text containing `${` is rejected outright
+    (Spark variable substitution would expand `${env:...}` inside string literals).
     """
-    try:
-        stmts = [s for s in sqlglot.parse(sql, read="spark") if s is not None]
-    except SqlglotError as e:
-        raise ToolGuardError(f"SQL parse error: {e}") from e
-    if len(stmts) != 1:
-        raise ToolGuardError(f"exactly one statement is allowed, got {len(stmts)}")
-    _check_tree(stmts[0])
-    rendered = stmts[0].sql(dialect="spark", comments=False)
-    try:
-        again = [s for s in sqlglot.parse(rendered, read="spark") if s is not None]
-    except SqlglotError as e:
-        raise ToolGuardError(f"SQL parse error: {e}") from e
-    if len(again) != 1:
-        raise ToolGuardError("exactly one statement is allowed")
-    _check_tree(again[0])
-    final = again[0].sql(dialect="spark", comments=False)
+    if "${" in sql:
+        raise ToolGuardError("'${' (variable substitution) is not allowed")
+    first = _parse_one_stmt(sql)
+    _check_tree(first)
+    rendered = first.sql(dialect="spark", comments=False)
+    again = _parse_one_stmt(rendered)
+    _check_tree(again)
+    final = again.sql(dialect="spark", comments=False)
+    if "${" in rendered or "${" in final:
+        raise ToolGuardError("'${' (variable substitution) is not allowed")
     return f"SELECT * FROM ({final}) _q LIMIT {MAX_ROWS}"
 
 
@@ -154,6 +205,10 @@ def _with_timeout(spark: SparkSession, fn: Callable[[], T], seconds: float, what
 
     timer = threading.Timer(seconds, cancel)
     timer.daemon = True
+    # Spark expands ${env:X}/${system:X} inside SQL text before parsing: off while agent tools run
+    # (guard_select also rejects '${'); restored in `finally`.
+    prev_subst = spark.conf.get(SUBST_CONF, "true")
+    spark.conf.set(SUBST_CONF, "false")
     sc.setJobGroup(group, "agent read-only tool", interruptOnCancel=True)
     timer.start()
     try:
@@ -164,6 +219,7 @@ def _with_timeout(spark: SparkSession, fn: Callable[[], T], seconds: float, what
         raise
     finally:
         timer.cancel()
+        spark.conf.set(SUBST_CONF, prev_subst)
         sc.setLocalProperty("spark.jobGroup.id", None)
         sc.setLocalProperty("spark.job.description", None)
         sc.setLocalProperty("spark.job.interruptOnCancel", None)
@@ -175,21 +231,14 @@ def _collect_sql(spark: SparkSession, sql: str) -> tuple[list[str], list]:
 
 
 def _view(spark: SparkSession) -> DataFrame:
-    if not spark.catalog.tableExists(VIEW):
-        raise ToolGuardError(f"view {VIEW} does not exist yet")
+    # fail closed: only the registered temp view counts, never a same-named table
+    try:
+        registered = bool(spark.catalog.getTable(VIEW).isTemporary)  # temp views shadow tables
+    except Exception:
+        registered = False
+    if not registered:
+        raise ToolGuardError(f"temporary view {VIEW} is not registered")
     return spark.table(VIEW)
-
-
-def _resolve_aliases(df: DataFrame, contract: SchemaContract | None) -> DataFrame:
-    """Rename contract aliases present in the view to contract names (as the silver engine does)."""
-    if contract is None:
-        return df
-    for spec in contract.columns:
-        if spec.name not in df.columns:
-            alias = next((a for a in spec.aliases if a in df.columns), None)
-            if alias:
-                df = df.withColumnRenamed(alias, spec.name)
-    return df
 
 
 def _examples(df: DataFrame, affected, cols: list[str], reason: str | None) -> list[dict]:
@@ -271,6 +320,7 @@ def make_tools(
 
         def run() -> str:
             sql = guard_select(query)
+            _view(spark)
             cols, rows = _with_timeout(spark, lambda: _collect_sql(spark, sql), TIMEOUT_S)
             return _render(cols, rows)
 
@@ -327,13 +377,18 @@ def make_tools(
             rule = Rule.model_validate(data)
             if contract is not None:
                 _check_output_names(contract)  # load_rules-level contract checks
-            df = _resolve_aliases(_view(spark), contract)
-            enrich = {c for e in contract.enrichments for c in e.columns} if contract else set()
-            validate_rule(rule, contract, set(df.columns) | enrich)
+            df = _view(spark)
+            if contract is None:
+                available = set(df.columns)
+            else:
+                df = resolve_aliases(df, contract)
+                available = {c.name for c in contract.columns} | {c for e in contract.enrichments for c in e.columns}
+            validate_rule(rule, contract, available)
             cols = list(dict.fromkeys([*rule.columns, *_referenced(rule.params)]))
             absent = [c for c in cols if c not in df.columns]
             if absent:
-                raise ToolGuardError(f"column(s) {absent} are enrichment outputs, not available in bronze_agent")
+                return (f"rule {rule.id} is valid but cannot be dry-run: column(s) {absent} are enrichment "
+                        "outputs and enrichments are not joined in bronze_agent")
             seeds = {}
             seed = rule.params.get("seed")
             if isinstance(seed, str):

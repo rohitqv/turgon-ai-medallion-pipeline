@@ -57,7 +57,7 @@ def effective_rules(contract: SchemaContract, ruleset: RuleSet) -> list[Rule]:
     return out + list(ruleset.rules)
 
 
-def _resolve_aliases(df: DataFrame, contract: SchemaContract) -> DataFrame:
+def resolve_aliases(df: DataFrame, contract: SchemaContract) -> DataFrame:
     renames, keep = {}, []
     for spec in contract.columns:
         if spec.name not in df.columns:
@@ -71,6 +71,9 @@ def _resolve_aliases(df: DataFrame, contract: SchemaContract) -> DataFrame:
     df = df.select(*[c for c in df.columns if c in known or c.startswith("_")])
     missing = {n: F.lit(None).cast("string") for n in keep if n not in df.columns}
     return df.withColumns(missing) if missing else df
+
+
+_resolve_aliases = resolve_aliases  # back-compat name
 
 
 def _quarantine_part(df: DataFrame, rule: Rule, aff) -> DataFrame:
@@ -145,7 +148,7 @@ def build_silver(
 
     bronze = spark.table(bronze_t)
     rows_in = bronze.count()
-    df = _resolve_aliases(bronze, contract)
+    df = resolve_aliases(bronze, contract)
     ev = entity_values(df, contract)
     ctx = RuleContext(run_date=run_date, entity_values=ev, seeds=seeds)
     df = join_enrichments(df, contract, seeds, ev)
