@@ -153,6 +153,7 @@ def test_cli_list_approve_reject(env, capsys, monkeypatch):
     spec, pid, conn, _, _ = run(env, FakeChat(json=[Out(value="good")]), FakeChat(json=[OK_REVIEW]),
                                 promoted=promoted)
     monkeypatch.setitem(AGENT_SPECS, "fake", lambda s: spec)
+    monkeypatch.delenv("APPROVER", raising=False)  # a developer's .env may define it
     assert approve_main(["list", "--status", "proposed"], env) == 0
     assert pid in capsys.readouterr().out
     assert approve_main(["approve", pid], env) == 2  # no approver given

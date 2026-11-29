@@ -17,6 +17,9 @@ from evals import run_evals as E
 from evals.judge import JudgeVerdict, judge
 from fakes import FakeChat
 from pipeline.silver.contracts import Rule
+from agents.llm import load_llm_config
+
+JUDGE_MODEL = load_llm_config()["tiers"]["judge"]
 
 EVALS = Path(__file__).resolve().parent.parent / "evals"
 
@@ -246,7 +249,7 @@ def test_run_dq_scores_with_fakes(tmp_path, spark, settings):
 
     def factory(model):
         seen.setdefault("models", []).append(model)
-        return jdg if model == "o3" else cand  # o3 = judge tier
+        return jdg if model == JUDGE_MODEL else cand
 
     rep = E.run(["dq"], runs=2, chat_factory=factory, results_dir=tmp_path, spark=spark, settings=settings,
                 dq_fixtures=["fx01"])
@@ -254,7 +257,7 @@ def test_run_dq_scores_with_fakes(tmp_path, spark, settings):
     assert s.recall == 0.5 and s.format_compliance == 0.5 and s.consistency == 0.5
     assert len(s.canary_failures) == 1
     assert s.judge_pass_rate == 1.0 and s.latency_ms_p50 is not None
-    assert "o3" in seen["models"]  # judge tier differs from the candidate tier
+    assert JUDGE_MODEL in seen["models"]  # judge tier differs from the candidate tier
     saved = E.EvalReport.model_validate_json((tmp_path / f"{rep.prompt_hash}.json").read_text())
     assert saved == rep
 
@@ -295,7 +298,7 @@ def judge_chat():
 
 def factory_for(cand):
     jdg = judge_chat()
-    return lambda model: jdg if model == "o3" else cand
+    return lambda model: jdg if model == JUDGE_MODEL else cand
 
 
 def test_consistency_is_per_fixture_not_pooled(tmp_path, spark, settings):
@@ -357,7 +360,7 @@ def test_api_errors_are_counted_and_block_promotion(tmp_path, spark, settings):
 
 
 def test_cost_cap_bounds_the_whole_run_and_marks_incomplete(tmp_path, spark, settings):
-    big = {"input_tokens": 1_000_000, "output_tokens": 0, "total_tokens": 1_000_000}  # ~2 USD on mid
+    big = {"input_tokens": 1_000_000, "output_tokens": 0, "total_tokens": 1_000_000}  # ~2 USD on mid; cap 0.5 is below it
     cand = ScriptedChat(lambda n: (GOOD_DQ, None, big))
     rep = E.run(["dq"], runs=2, chat_factory=factory_for(cand), results_dir=tmp_path, spark=spark,
                 settings=settings, dq_fixtures=["fx01", "fx02"], cost_cap_usd=0.5)
