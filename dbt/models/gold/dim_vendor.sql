@@ -6,6 +6,6 @@ select
     coalesce(v.assigned_to, 'Unassigned') as vendor,
     coalesce(t.vendor_type, 'unknown') as vendor_type
 from v
-left join {{ ref('vendor_type') }} t on t.vendor = v.assigned_to
+left join {{ ref('vendor_type') }} t on lower(trim(t.vendor)) = lower(trim(v.assigned_to))
 union
 select {{ dim_key("cast(null as string)", 'Unassigned') }}, 'Unassigned', 'unknown'

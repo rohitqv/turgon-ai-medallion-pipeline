@@ -234,3 +234,4 @@ dbt/models/proposals/
 spark-warehouse/
 metastore_db/
 derby.log
+dbt/.user.yml

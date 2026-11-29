@@ -35,8 +35,13 @@ select
         when resolution_hours is not null and sla_hours is not null
         then resolution_hours <= sla_hours
     end as sla_met,
-    date_order_flag,
-    status_date_conflict,
+    {% for c in flag_columns(source('silver', 'tickets')) %}{{ c }},
+    {% endfor %}status_date_conflict,
+    notes_status_conflict,
+    notes_implied_status,
+    inferred_category,
+    urgency_signal,
+    enrichment_status,
     duplicate_claim_tier,
     claimed_duplicate_of,
     _run_id

@@ -7,7 +7,7 @@ model-paths: ["models"]
 test-paths: ["tests"]
 macro-paths: ["macros"]
 # Only vendor_type.csv is a dbt seed; the other files in config/seeds are
-# consumed by the silver engine and are disabled below.
+# consumed by the silver engine; seeds are allow-listed below.
 seed-paths: ["../config/seeds"]
 target-path: "../state/dbt_target"
 log-path: "../state/dbt_logs"
@@ -23,9 +23,7 @@ seeds:
   medallion_gold:
     +file_format: delta
     +schema: gold
-    category_map:
-      +enabled: false
-    description_enrichment:
-      +enabled: false
-    notes_enrichment:
-      +enabled: false
+    # Allow-list: every seed is disabled unless enabled explicitly below.
+    +enabled: false
+    vendor_type:
+      +enabled: true

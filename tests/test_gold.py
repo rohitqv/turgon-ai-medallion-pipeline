@@ -21,6 +21,7 @@ SILVER_SCHEMA = T.StructType(
         T.StructField("cost", T.DoubleType()),
         T.StructField("sla_hours", T.DoubleType()),
         T.StructField("date_order_flag", T.StringType()),
+        T.StructField("cost_flag", T.StringType()),
         T.StructField("status_date_conflict", T.StringType()),
         T.StructField("duplicate_claim_tier", T.StringType()),
         T.StructField("claimed_duplicate_of", T.StringType()),
@@ -40,7 +41,7 @@ C0 = dt(2024, 3, 1, 8, 0, 0)
 
 
 def _row(tid, status, *, created=C0, hours=None, sla=8.0, flag=None, cat="Plumbing", prio="High",
-         bld="HQ", vendor="ABC Mechanical", cost=100.0, incident=None, dup_of=None):
+         bld="HQ", vendor="ABC Mechanical", cost=100.0, incident=None, dup_of=None, **extra):
     from datetime import timedelta
 
     resolved = created + timedelta(hours=hours) if hours is not None else None
@@ -49,24 +50,26 @@ def _row(tid, status, *, created=C0, hours=None, sla=8.0, flag=None, cat="Plumbi
         "category_canonical": cat, "priority": prio, "status": status, "building": bld,
         "description": "d", "assigned_to": vendor, "cost": cost, "sla_hours": sla,
         "date_order_flag": flag, "claimed_duplicate_of": dup_of, "incident_id": incident or tid,
-        "_bronze_row_hash": "h" + tid, "_run_id": "run-1", "_rules_applied": [],
+        "_bronze_row_hash": "h" + tid, "_run_id": "run-1", "_rules_applied": [], **extra,
     }
 
 
 ROWS = [
     _row("T1", "Resolved", hours=5),                                   # met
-    _row("T2", "Open", hours=5),                                       # open -> NULL
+    _row("T2", "Open", hours=5, cost_flag="negative_cost"),                                      # open -> NULL
     _row("T3", "Resolved", hours=5, flag="resolved_before_created"),   # flagged -> NULL
-    _row("T4", "Resolved", hours=5, sla=None),                         # no sla -> NULL
+    _row("T4", "Resolved", hours=5, sla=None, cost=None),                        # no sla -> NULL
     _row("T5", "Closed", hours=10, vendor="vendor tech"),              # missed
     _row("T6", "Escalated", cat=None, bld=None, vendor=None, cost=None, prio="Low"),
-    _row("T7", "Open", incident="T1", dup_of="T1", cost=50.0),         # child of T1
+    _row("T7", "Escalated", incident="T1", dup_of="T1", cost=50.0, created=dt(2024, 3, 2, 8, 0, 0), hours=24, urgency_signal="high"),        # child of T1
     _row("T8", "Resolved", hours=2, created=dt(2024, 5, 20, 9, 0, 0), cat="Security", bld="Tower B",
          vendor="CityWide Electric", prio="Critical"),
     _row("T9", "In Progress", created=dt(2024, 6, 2, 9, 0, 0), vendor="Joe (in-house)"),
     _row("T10", "Closed", hours=1, created=dt(2024, 6, 3, 9, 0, 0), prio="Medium"),
     _row("T11", "Resolved", hours=30, created=dt(2024, 6, 4, 9, 0, 0), sla=24.0),
     _row("T12", "Open", created=dt(2024, 6, 5, 9, 0, 0), vendor="overnight crew"),
+    _row("T13", "Pending Vendor", created=dt(2024, 6, 6, 9, 0, 0), prio="Unknown"),
+    _row("T14", "Unknown", created=dt(2024, 6, 7, 9, 0, 0), prio=None),
 ]
 
 
@@ -107,3 +110,51 @@ def test_sla_definition(spark, gold):
     assert got["T5"] is False
     hours = {r.ticket_id: r.resolution_hours for r in spark.table("gold.fct_tickets").collect()}
     assert hours["T1"] == pytest.approx(5.0) and hours["T2"] is None and hours["T3"] is None
+
+
+def test_flags_pass_through(spark, gold):
+    assert gold[1].success, gold[1].failures
+    f = {r.ticket_id: r for r in spark.table("gold.fct_tickets").collect()}
+    assert f["T2"].cost_flag == "negative_cost" and f["T3"].date_order_flag == "resolved_before_created"
+    assert f["T7"].urgency_signal == "high" and f["T7"].claimed_duplicate_of == "T1"
+    for c in ("notes_status_conflict", "enrichment_status", "inferred_category", "duplicate_claim_tier"):
+        assert c in spark.table("gold.fct_tickets").columns
+
+
+def test_incident_takes_root_timing(spark, gold):
+    inc = spark.table("gold.fct_incidents").where("incident_id = 'T1'").first()
+    assert inc.created_at == C0 and inc.resolved_at == dt(2024, 3, 1, 13, 0, 0)  # root T1, not child T7
+    assert inc.resolution_hours == pytest.approx(5.0) and inc.sla_met is True and inc.status == "Resolved"
+    assert inc.ticket_count == 2 and inc.total_cost == 150.0
+
+
+def test_mart_sla_performance(spark, gold):
+    r = spark.table("gold.mart_sla_performance").where(
+        "category = 'Plumbing' and priority = 'High' and month = '2024-03-01'").first()
+    # incidents T1..T5; sla_met: T1 true, T5 false; resolution hours T1=5, T4=5, T5=10
+    assert r.incidents == 5
+    assert r.sla_met_pct == pytest.approx(0.5)
+    assert r.sla_coverage_pct == pytest.approx(0.4)
+    assert r.median_resolution_hours == pytest.approx(5.0)
+    assert r.p90_resolution_hours == pytest.approx(10.0)
+
+
+def test_mart_vendor_scorecard(spark, gold):
+    r = spark.table("gold.mart_vendor_scorecard").where(
+        "vendor = 'ABC Mechanical' and quarter = '2024-01-01'").first()
+    # tickets T1,T2,T3,T4,T7; T7 escalated + claimed duplicate; costs 100,100,100,NULL,50
+    assert r.tickets == 5
+    assert r.escalation_rate == pytest.approx(0.2)
+    assert r.claimed_duplicate_rate == pytest.approx(0.2)
+    assert r.avg_cost == pytest.approx(87.5)
+    assert r.sla_met_pct == pytest.approx(1.0) and r.sla_coverage_pct == pytest.approx(0.2)
+    assert r.vendor_type == "external"
+
+
+def test_mart_cost_by_site(spark, gold):
+    r = spark.table("gold.mart_cost_by_site").where(
+        "building = 'HQ' and category = 'Plumbing' and month = '2024-03-01'").first()
+    # T1,T2,T3,T4,T5,T7: costs 100,100,100,NULL,100,50
+    assert r.total_cost == pytest.approx(450.0)
+    assert r.avg_cost == pytest.approx(90.0)
+    assert r.cost_coverage_pct == pytest.approx(5 / 6)

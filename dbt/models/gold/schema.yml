@@ -36,11 +36,11 @@ models:
       - name: status
         tests:
           - accepted_values:
-              values: ['Open', 'In Progress', 'Resolved', 'Closed', 'Escalated']
+              values: ['Open', 'In Progress', 'Resolved', 'Closed', 'Escalated', 'Pending Vendor', 'Unknown']
       - name: priority
         tests:
           - accepted_values:
-              values: ['Low', 'Medium', 'High', 'Critical']
+              values: ['Low', 'Medium', 'High', 'Critical', 'Unknown']
   - name: fct_incidents
     columns:
       - name: incident_id
