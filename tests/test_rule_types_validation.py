@@ -114,12 +114,13 @@ def test_reference_extract_and_dangling(spark):
 
 
 def test_corroborate_tiers(spark):
-    data = [("TKT-1", None, "net down", "A", "2026-01-01 00:00:00"),
-            ("TKT-2", "TKT-1", "net down", "A", "2026-01-01 05:00:00"),   # 3 signals
-            ("TKT-3", "TKT-1", "printer", "B", "2026-03-01 00:00:00"),    # 0..1
-            ("TKT-4", "TKT-1", "net down now", "A", "2026-03-01 00:00:00"),  # 2 signals
-            ("TKT-5", "TKT-404", "x", "A", "2026-01-01 00:00:00")]
-    df = apply(spark, data, "id string, ref string, d string, site string, created_at string", "corroborate",
+    data = [("TKT-1", None, "net down", "A", "2026-01-01 00:00:00", "h1"),
+            ("TKT-2", "TKT-1", "net down", "A", "2026-01-01 05:00:00", "h2"),   # 3 signals
+            ("TKT-3", "TKT-1", "printer", "B", "2026-03-01 00:00:00", "h3"),    # 0..1
+            ("TKT-4", "TKT-1", "net down now", "A", "2026-03-01 00:00:00", "h4"),  # 2 signals
+            ("TKT-5", "TKT-404", "x", "A", "2026-01-01 00:00:00", "h5")]
+    df = apply(spark, data, "id string, ref string, d string, site string, created_at string, _row_hash string",
+               "corroborate",
                {"reference_column": "ref", "key_column": "id", "confirmed_min": 3, "plausible_min": 2,
                 "output_column": "tier",
                 "signals": [{"kind": "equal", "column": "site"},
@@ -141,3 +142,56 @@ def test_candidate_duplicates_window(spark):
     assert g1[0] is not None and g1 == g2 == (g1[0], True)
     for k in [("u2", "2026-01-01 00:00:00"), ("u2", "2026-01-05 04:00:00"), (None, "2026-01-01 00:00:00")]:
         assert got[k] == (None, False)
+
+
+def test_corroborate_deterministic_on_repeated_keys(spark):
+    data = [("TKT-1", None, "a", "h1"), ("TKT-1", None, "b", "h2"), ("TKT-2", "TKT-1", "a", "h3")]
+    params = {"reference_column": "ref", "key_column": "id", "confirmed_min": 1, "plausible_min": 1,
+              "output_column": "tier", "signals": [{"kind": "equal", "column": "d"}]}
+    runs = [apply(spark, data[::step], "id string, ref string, d string, _row_hash string", "corroborate", params)
+            .where("id = 'TKT-2'").select("tier").collect()[0][0] for step in (1, -1)]
+    assert runs == ["confirmed", "confirmed"]  # lowest hash (d='a') wins both times
+
+
+def test_dedup_ignores_flag_columns(spark):
+    data = [("TKT-1", "a", "x", "2026-01-01", "h1"),   # clean, earlier
+            ("TKT-1", "a", None, "2026-01-02", "h2")]  # only non-null thing is a flag
+    df = spark.createDataFrame(data, "id string, a string, x_flag string, created_at string, _row_hash string")
+    df = df.withColumn("x_flag", F.when(F.col("_row_hash") == "h1", F.lit(None)).otherwise(F.lit("f")))
+    df = df.withColumn("b", F.when(F.col("_row_hash") == "h1", "v"))  # h2 is less complete on b
+    df = df.withColumn("c", F.when(F.col("_row_hash") == "h1", "v"))
+    rule = Rule(id="r1", type="dedup", params={"key": "id", "order_by": ["created_at"]}, action="quarantine",
+                why="t", proposed_by="test")
+    out = RULE_TYPES["dedup"].apply(df, rule, CTX).df
+    assert {r["_row_hash"]: r["id_flag"] for r in out.collect()} == {"h1": None, "h2": "duplicate_of:h1"}
+
+
+def test_enum_map_seed_collision_raises(spark):
+    import pytest
+    seed = spark.createDataFrame([("Hi ", "High"), ("hi", "Low")], "k string, c string")
+    ctx = RuleContext(run_date=date(2026, 11, 29), seeds={"prio": seed})
+    with pytest.raises(ValueError, match="prio.*'hi'"):
+        apply(spark, [("hi",)], "v string", "enum_map", {"seed": "prio", "seed_key": "k", "seed_value": "c"},
+              columns=["v"], ctx=ctx)
+
+
+def test_reason_columns_are_per_rule(spark):
+    df = spark.createDataFrame([("N/A", "h1"), ("TKT-1", "h2"), ("TKT-1", "h3")], "id string, _row_hash string")
+    r1 = Rule(id="key-r", type="key", params={"column": "id"}, action="quarantine", why="t", proposed_by="t")
+    r2 = Rule(id="dd", type="dedup", params={"key": "id", "order_by": ["_row_hash"]}, action="quarantine",
+              why="t", proposed_by="t")
+    o1 = RULE_TYPES["key"].apply(df, r1, CTX)
+    o2 = RULE_TYPES["dedup"].apply(o1.df, r2, CTX)
+    got = {r["_row_hash"]: (r["_reason_key_r"], r["_reason_dd"]) for r in o2.df.collect()}
+    assert got == {"h1": ("missing_key", None), "h2": (None, "duplicate_of:h3"), "h3": (None, None)}
+
+
+def test_reason_for_computed_types(spark):
+    df = apply(spark, [("TKT-1", "see ticket #9")], "id string, note string", "reference_extract",
+               {"source_column": "note", "regex": r"#(\d+)", "output_column": "ref", "key_column": "id",
+                "prefix": "TKT-"}, columns=["note"])
+    assert df.select("_reason_r1").collect()[0][0] == "dangling_reference"
+    c = apply(spark, [("A", None, "h1"), ("B", "A", "h2")], "id string, ref string, _row_hash string", "corroborate",
+              {"reference_column": "ref", "key_column": "id", "confirmed_min": 1, "plausible_min": 1,
+               "output_column": "tier", "signals": [{"kind": "equal", "column": "id"}]})
+    assert {r["id"]: r["_reason_r1"] for r in c.collect()} == {"A": None, "B": "corroboration:unsupported"}

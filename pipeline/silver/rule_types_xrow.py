@@ -15,11 +15,15 @@ from pipeline.text import normalize_text_col
 class DedupParams(StrictParams):
     key: str
     order_by: list[str] = ["created_at", "_ingested_at"]
+    completeness_columns: list[str] | None = None
 
 
 @register("dedup")
 class Dedup:
     """Keep first per key: fewest nulls over non-underscore columns, then order_by desc, then _row_hash.
+
+    Completeness counts nulls over `completeness_columns`, default: non-underscore columns excluding
+    `*_flag` (so engine-added flags do not make a row look more complete).
 
     Rows with a null key never group together. Losers get flag `duplicate_of:<winner _row_hash>`
     (prefix = rule.flag or "duplicate_of") in `<key>_flag`.
@@ -30,9 +34,11 @@ class Dedup:
     def apply(self, df: DataFrame, rule: Rule, ctx: RuleContext) -> RuleOutput:
         p = self.params_model.model_validate(rule.params)
         nulls = F.lit(0)
-        for name in df.columns:
-            if not name.startswith("_"):
-                nulls = nulls + F.col(name).isNull().cast("int")
+        counted = p.completeness_columns
+        if counted is None:
+            counted = [n for n in df.columns if not n.startswith("_") and not n.endswith("_flag")]
+        for name in counted:
+            nulls = nulls + F.col(name).isNull().cast("int")
         part = F.coalesce(F.col(p.key).cast("string"), F.concat(F.lit("\0null:"), F.col("_row_hash")))
         order = [F.col("_dd_nulls").asc()] + [F.col(c).desc_nulls_last() for c in p.order_by] + [F.col("_row_hash")]
         w = Window.partitionBy("_dd_part").orderBy(*order)
@@ -122,8 +128,13 @@ class Corroborate:
         p = self.params_model.model_validate(rule.params)
         other = df.select(
             F.col(p.key_column).cast("string").alias("_co_key"),
+            F.col("_row_hash").alias("_co_hash"),
             *[F.col(s.column).alias(f"_co_s{i}") for i, s in enumerate(p.signals)],
-        ).where(F.col("_co_key").isNotNull()).dropDuplicates(["_co_key"])
+        ).where(F.col("_co_key").isNotNull())
+        # repeated keys (e.g. dedup losers still present): deterministically take the lowest _row_hash
+        other = other.withColumn(
+            "_co_rn", F.row_number().over(Window.partitionBy("_co_key").orderBy("_co_hash"))
+        ).where("_co_rn = 1").drop("_co_rn", "_co_hash")
         ref = F.col(p.reference_column)
         df = df.join(other, ref.cast("string") == F.col("_co_key"), "left")
         score = F.lit(0)
@@ -135,7 +146,8 @@ class Corroborate:
             .when(score >= p.plausible_min, "plausible")
             .otherwise("unsupported")
         )
-        out = emit(df, rule, touched=ref.isNotNull(), values={p.output_column: tier})
+        out = emit(df, rule, touched=ref.isNotNull(), values={p.output_column: tier},
+                   reason=F.concat(F.lit("corroboration:"), tier))
         return RuleOutput(out.df.drop("_co_key", *[f"_co_s{i}" for i in range(len(p.signals))]), out.affected)
 
 
@@ -152,6 +164,10 @@ class CandidateDuplicates:
 
     Clusters chain: a row joins the cluster when within window of the previous row (by time). Rows with a
     null key or time get NULL. affected = row is in a group.
+
+    Groups are chains: each consecutive pair (by time) is within window_hours, so a group can span longer
+    than the window. Group id = sha2(keys + chain start) and is stable for a fixed input. Candidates are only
+    flagged, never merged.
     """
 
     params_model = CandidateDuplicatesParams
@@ -175,5 +191,6 @@ class CandidateDuplicates:
         df = df.withColumns({"_cd_size": F.count(F.lit(1)).over(w2), "_cd_start": F.min("_cd_t").over(w2)})
         gid = F.sha2(F.concat_ws("|", *[F.col(k) for k in kcols], F.col("_cd_start").cast("string")), 256)
         group = F.when(F.col("_cd_ok") & (F.col("_cd_size") >= 2), gid)
-        out = emit(df, rule, touched=group.isNotNull(), values={p.output_column: group})
+        out = emit(df, rule, touched=group.isNotNull(), values={p.output_column: group},
+                   reason="candidate_duplicate")
         return RuleOutput(out.df.drop("_cd_t", "_cd_ok", *kcols, "_cd_n", "_cd_size", "_cd_start"), out.affected)

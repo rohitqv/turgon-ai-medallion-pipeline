@@ -202,3 +202,9 @@ def test_params_reject_unknown_keys(name):
         model.model_validate({**base, "bogus": 1})
     with pytest.raises(ValidationError):
         NullTokensParams(extra_token=["x"])
+
+
+def test_text_sanitize_nullify_formula(spark):
+    df = run(spark, ["=cmd()", "safe"], "text_sanitize", {"escape_formula": True}, action="nullify")
+    assert [tuple(r) for r in df.select("v", "v_flag", "_aff").collect()] == [
+        (None, "formula_injection", True), ("safe", None, False)]

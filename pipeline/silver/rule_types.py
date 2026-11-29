@@ -74,6 +74,17 @@ def marker_name(rule_id: str) -> str:
     return "_affected_" + re.sub(r"\W", "_", rule_id)
 
 
+def reason_name(rule_id: str) -> str:
+    """Hidden column carrying this rule's own label for the rows it affected (NULL elsewhere)."""
+    return "_reason_" + re.sub(r"\W", "_", rule_id)
+
+
+def _labels(pairs: list[tuple[Column, Column | str]]) -> Column:
+    """Comma-joined labels whose condition holds; NULL when none do."""
+    r = F.concat_ws(",", *[F.when(F.coalesce(c, F.lit(False)), F.lit(l) if isinstance(l, str) else l) for c, l in pairs])
+    return F.when(r != "", r)
+
+
 class ColumnRule:
     """Applies `column()` to every column in rule.columns.
 
@@ -92,7 +103,8 @@ class ColumnRule:
         p = self.params_model.model_validate(rule.params)
         write_back = rule.action in ("fix", "nullify")
         marker = marker_name(rule.id)
-        df = df.withColumn(marker, F.lit(False))
+        reason = reason_name(rule.id)
+        df = df.withColumns({marker: F.lit(False), reason: F.lit(None).cast("string")})
         for name in rule.columns:
             res = self.column(F.col(name), p, ctx, rule.action)
             flag_name = f"{name}_flag"
@@ -101,6 +113,9 @@ class ColumnRule:
                 flag = F.when(cond, F.concat_ws(",", flag, F.lit(rule.flag or label))).otherwise(flag)
             touched = res.violation if not write_back else (F.coalesce(res.changed, F.lit(False)) | res.violation)
             cols = {marker: F.col(marker) | touched}
+            if res.flags:
+                cols[reason] = F.concat_ws(",", F.col(reason), _labels([(c, rule.flag or l) for c, l in res.flags]))
+                cols[reason] = F.when(cols[reason] != "", cols[reason])
             if res.flags:
                 cols[flag_name] = flag
             if write_back:
@@ -150,6 +165,8 @@ class TextSanitize(ColumnRule):
             flags.append((formula, "formula_injection"))
             if action == "fix":
                 t = F.when(formula, F.concat(F.lit("'"), t)).otherwise(t)
+            elif action == "nullify":
+                t = F.when(~F.coalesce(formula, F.lit(False)), t)
         return ColumnResult(t, _changed(s, t), flags)
 
 
@@ -288,6 +305,7 @@ def emit(
     touched: Column,
     flags: list[tuple[str, Column, Column | str]] | None = None,
     values: dict[str, Column] | None = None,
+    reason: Column | str | None = None,
 ) -> RuleOutput:
     """Write the hidden marker, comma-joined flags (flag_col, condition, label) and new/rewritten columns.
 
@@ -296,6 +314,11 @@ def emit(
     """
     marker = marker_name(rule.id)
     cols: dict[str, Column] = {marker: F.coalesce(touched, F.lit(False))}
+    if reason is not None:
+        r = F.lit(reason) if isinstance(reason, str) else reason
+        cols[reason_name(rule.id)] = F.when(cols[marker], r)
+    else:
+        cols[reason_name(rule.id)] = _labels([(cond, label) for _, cond, label in flags or []])
     for flag_col, cond, label in flags or []:
         cur = cols.get(flag_col)
         if cur is None:
@@ -346,7 +369,12 @@ class EnumMap:
         if p.seed is not None:
             seed = ctx.seeds[p.seed].select(
                 normalize_text_col(F.col(p.seed_key)).alias(k_), F.col(p.seed_value).cast("string").alias(v_)
-            ).dropDuplicates([k_])
+            )
+            dups = seed.groupBy(k_).agg(F.countDistinct(v_).alias("_n")).where("_n > 1")
+            if dups.limit(1).count():
+                keys = sorted(r[k_] for r in dups.limit(10).collect())
+                raise ValueError(f"enum_map: seed {p.seed!r} has conflicting values for normalized key(s) {keys}")
+            seed = seed.dropDuplicates([k_])
             df = df.join(F.broadcast(seed), n == F.col(k_), "left")
             mapped = F.coalesce(mapped, F.col(v_))
         df = df.withColumn(m_, mapped).drop(*[x for x in (k_, v_) if x in df.columns])
