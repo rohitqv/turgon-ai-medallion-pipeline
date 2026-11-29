@@ -370,7 +370,7 @@ class EnumMap:
             seed = ctx.seeds[p.seed].select(
                 normalize_text_col(F.col(p.seed_key)).alias(k_), F.col(p.seed_value).cast("string").alias(v_)
             )
-            dups = seed.groupBy(k_).agg(F.countDistinct(v_).alias("_n")).where("_n > 1")
+            dups = seed.groupBy(k_).agg(F.countDistinct(F.coalesce(F.col(v_), F.lit("\0<NULL>"))).alias("_n")).where("_n > 1")
             if dups.limit(1).count():
                 keys = sorted(r[k_] for r in dups.limit(10).collect())
                 raise ValueError(f"enum_map: seed {p.seed!r} has conflicting values for normalized key(s) {keys}")

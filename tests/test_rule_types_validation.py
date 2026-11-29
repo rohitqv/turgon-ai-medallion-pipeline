@@ -153,17 +153,30 @@ def test_corroborate_deterministic_on_repeated_keys(spark):
     assert runs == ["confirmed", "confirmed"]  # lowest hash (d='a') wins both times
 
 
-def test_dedup_ignores_flag_columns(spark):
-    data = [("TKT-1", "a", "x", "2026-01-01", "h1"),   # clean, earlier
-            ("TKT-1", "a", None, "2026-01-02", "h2")]  # only non-null thing is a flag
-    df = spark.createDataFrame(data, "id string, a string, x_flag string, created_at string, _row_hash string")
-    df = df.withColumn("x_flag", F.when(F.col("_row_hash") == "h1", F.lit(None)).otherwise(F.lit("f")))
-    df = df.withColumn("b", F.when(F.col("_row_hash") == "h1", "v"))  # h2 is less complete on b
-    df = df.withColumn("c", F.when(F.col("_row_hash") == "h1", "v"))
-    rule = Rule(id="r1", type="dedup", params={"key": "id", "order_by": ["created_at"]}, action="quarantine",
-                why="t", proposed_by="test")
+def _dedup(spark, data, schema, params):
+    df = spark.createDataFrame(data, schema)
+    rule = Rule(id="r1", type="dedup", params=params, action="quarantine", why="t", proposed_by="test")
     out = RULE_TYPES["dedup"].apply(df, rule, CTX).df
-    assert {r["_row_hash"]: r["id_flag"] for r in out.collect()} == {"h1": None, "h2": "duplicate_of:h1"}
+    return {r["_row_hash"]: r["id_flag"] for r in out.collect()}
+
+
+def test_dedup_ignores_flag_columns(spark):
+    # identical data columns; the flagged row is earlier. Counting x_flag would make it win on completeness.
+    data = [("TKT-1", "a", None, "2026-01-02", "h1"), ("TKT-1", "a", "f", "2026-01-01", "h2")]
+    got = _dedup(spark, data, "id string, a string, x_flag string, created_at string, _row_hash string",
+                 {"key": "id", "order_by": ["created_at"]})
+    assert got == {"h1": None, "h2": "duplicate_of:h1"}
+
+
+def test_dedup_explicit_completeness_columns(spark):
+    data = [("TKT-1", None, "v", "2026-01-02", "h1"), ("TKT-1", "a", None, "2026-01-01", "h2")]
+    schema = "id string, a string, b string, created_at string, _row_hash string"
+    # default: equal null counts -> later created (h1) wins
+    assert _dedup(spark, data, schema, {"key": "id", "order_by": ["created_at"]}) == {
+        "h1": None, "h2": "duplicate_of:h1"}
+    # only `a` counts -> h2 is more complete and wins despite being earlier
+    assert _dedup(spark, data, schema, {"key": "id", "order_by": ["created_at"], "completeness_columns": ["a"]}) == {
+        "h1": "duplicate_of:h2", "h2": None}
 
 
 def test_enum_map_seed_collision_raises(spark):
@@ -195,3 +208,12 @@ def test_reason_for_computed_types(spark):
               {"reference_column": "ref", "key_column": "id", "confirmed_min": 1, "plausible_min": 1,
                "output_column": "tier", "signals": [{"kind": "equal", "column": "id"}]})
     assert {r["id"]: r["_reason_r1"] for r in c.collect()} == {"A": None, "B": "corroboration:unsupported"}
+
+
+def test_enum_map_seed_null_value_collision_raises(spark):
+    import pytest
+    seed = spark.createDataFrame([("hi", None), ("Hi ", "Low")], "k string, c string")
+    ctx = RuleContext(run_date=date(2026, 11, 29), seeds={"prio": seed})
+    with pytest.raises(ValueError, match="prio.*'hi'"):
+        apply(spark, [("hi",)], "v string", "enum_map", {"seed": "prio", "seed_key": "k", "seed_value": "c"},
+              columns=["v"], ctx=ctx)
