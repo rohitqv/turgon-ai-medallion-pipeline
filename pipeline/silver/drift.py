@@ -80,3 +80,59 @@ def check_drift(
             if rate is not None and base - rate > PARSE_RATE_DROP_THRESHOLD:
                 report.parse_rate_drops[spec.name] = round(base - rate, 4)
     return report
+
+
+def baseline_parse_rates(spark: SparkSession, df: DataFrame, contract: SchemaContract) -> dict[str, float]:
+    """Parse rate per timestamp/money contract column present in `df` (a known-good file as baseline)."""
+    present = {c for c in df.columns if not c.startswith("_")}
+    out: dict[str, float] = {}
+    for spec in contract.columns:
+        if spec.semantic_type in ("timestamp", "money") and spec.name in present:
+            rate = _parse_rate(df, spec.name, spec.semantic_type, spec.formats)
+            if rate is not None:
+                out[spec.name] = rate
+    return out
+
+
+def _main(argv: list[str] | None = None) -> int:
+    """Read-only CLI: header/parse-rate drift of a candidate CSV vs the approved contract."""
+    import argparse
+    import sys
+    from pathlib import Path
+
+    from pipeline.bronze import read_strings
+    from pipeline.silver.contracts import ContractError, load_contract
+    from pipeline.settings import get_settings
+    from pipeline.spark import LazySpark
+
+    ap = argparse.ArgumentParser(prog="pipeline.silver.drift")
+    ap.add_argument("--file", required=True, help="candidate CSV")
+    ap.add_argument("--contract", help="contract YAML (default: config/silver_schema.yml)")
+    ap.add_argument("--baseline", help="known-good CSV whose parse rates are the baseline (optional)")
+    args = ap.parse_args(argv)
+
+    settings = get_settings()
+    contract_path = Path(args.contract) if args.contract else settings.config_dir / "silver_schema.yml"
+    if not contract_path.exists():
+        print(
+            "no approved contract at config/silver_schema.yml — run the schema agent and approve its proposal first",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        contract = load_contract(contract_path)
+        spark = LazySpark(settings, "drift_cli")
+        baseline = None
+        if args.baseline:
+            baseline = baseline_parse_rates(spark, read_strings(spark, Path(args.baseline)), contract)
+        report = check_drift(spark, read_strings(spark, Path(args.file)), contract, baseline)
+    except (ContractError, ValueError, OSError) as e:
+        print(f"drift check failed: {e}", file=sys.stderr)
+        return 1
+    print(report)
+    print("blocking drift: " + ("YES (file would not be ingested)" if report.has_blocking_drift else "no"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

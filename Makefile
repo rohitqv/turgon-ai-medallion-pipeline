@@ -60,8 +60,15 @@ trace:
 docs:
 	docker compose run --rm -p 8080:8080 app python -m pipeline.gold docs
 
+# Needs config/silver_schema.yml (approve the schema agent's proposal first). Read-only: never writes bronze/meta.
+# The agent step runs only if OPENAI_API_KEY is set; otherwise it is skipped (exit 0).
 drift-demo:
-	@echo "not yet implemented"
+	$(RUN) python -m pipeline.silver.drift --file data/samples/drift/raw_tickets_drift_sample.csv --baseline data/raw/raw_tickets.csv
+	@if [ -n "$$OPENAI_API_KEY" ]; then \
+		$(RUN) python -m agents.cli run --name schema --mode drift --drift-file data/samples/drift/raw_tickets_drift_sample.csv; \
+	else \
+		echo "agent step skipped: OPENAI_API_KEY not set (the drift report above does not need it)"; \
+	fi
 
 agent-report:
 	$(RUN) python -m agents.report
