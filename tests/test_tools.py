@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from pyspark.sql import Row
 
+from agents import profiler
 from agents import tools as T
 from agents.profiler import masked_bronze
 from agents.tools import ToolGuardError, guard_select, make_tools
@@ -14,8 +15,9 @@ from pipeline.silver.contracts import ContractError, Rule, validate_rule
 SRC = "bronze.tools_fixture"
 
 
-@pytest.fixture
-def view(spark):
+@pytest.fixture(scope="module")
+def _fixture_table(spark):
+    """The expensive Delta write, done once per module; tests only read it."""
     rows = [
         Row(
             ticket_id=f"TKT-{i}",
@@ -29,10 +31,20 @@ def view(spark):
         for i in range(120)
     ]
     spark.createDataFrame(rows).write.mode("overwrite").saveAsTable(SRC)
-    masked_bronze(spark, ["submitted_by"], source_table=SRC)
+    # masked_bronze runs one Spark job per distinct PII value (slow): do it once per module.
+    masked = masked_bronze(spark, ["submitted_by"], source_table=SRC)
+    yield masked, profiler._MASKED[profiler.VIEW]
+    spark.sql(f"DROP TABLE IF EXISTS {SRC}")
+
+
+@pytest.fixture
+def view(spark, _fixture_table):
+    """Per-test temp view (some tests drop it), re-registered from the module's masked frame."""
+    masked, pii = _fixture_table
+    masked.createOrReplaceTempView(profiler.VIEW)
+    profiler._MASKED[profiler.VIEW] = pii
     yield
     spark.catalog.dropTempView("bronze_agent")
-    spark.sql(f"DROP TABLE IF EXISTS {SRC}")
 
 
 @pytest.fixture

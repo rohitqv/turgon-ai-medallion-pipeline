@@ -9,3 +9,16 @@ services:
     volumes:
       - .:/app
     command: python -m pipeline.run_pipeline
+
+  # Long-lived container for fast test cycles (`make dev-up`); only started with --profile dev.
+  dev:
+    build: .
+    profiles: ["dev"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PROJECT_ROOT: /app
+    volumes:
+      - .:/app
+    command: sleep infinity

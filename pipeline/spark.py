@@ -26,7 +26,9 @@ def no_variable_substitution(spark):
             spark.conf.set(SUBST_CONF, prev)
 
 
-def get_spark(settings: Settings, app: str = "medallion") -> SparkSession:
+def get_spark(
+    settings: Settings, app: str = "medallion", extra_conf: dict[str, str] | None = None
+) -> SparkSession:
     settings.state_dir.mkdir(parents=True, exist_ok=True)
     settings.warehouse_dir.mkdir(parents=True, exist_ok=True)
     derby_home = str(settings.state_dir)
@@ -47,6 +49,8 @@ def get_spark(settings: Settings, app: str = "medallion") -> SparkSession:
         .config("spark.sql.shuffle.partitions", "4")
         .enableHiveSupport()
     )
+    for key, value in (extra_conf or {}).items():
+        builder = builder.config(key, value)
     spark = configure_spark_with_delta_pip(builder).getOrCreate()
     for schema in SCHEMAS:
         spark.sql(f"CREATE SCHEMA IF NOT EXISTS {schema}")

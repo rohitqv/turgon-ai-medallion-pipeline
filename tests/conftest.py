@@ -19,8 +19,20 @@ def settings(tmp_path_factory) -> Settings:
     )
 
 
+# Test-only tuning: tiny fixture data, so minimise per-job scheduling/shuffle overhead.
+# Never applied to production get_spark() defaults.
+TEST_SPARK_CONF = {
+    "spark.sql.shuffle.partitions": "1",
+    "spark.default.parallelism": "1",
+    "spark.sql.adaptive.enabled": "false",
+    "spark.databricks.delta.snapshotPartitions": "1",
+    "spark.databricks.delta.stats.collect": "false",
+    "spark.ui.showConsoleProgress": "false",
+}
+
+
 @pytest.fixture(scope="session")
 def spark(settings):
-    session = get_spark(settings, app="tests")
+    session = get_spark(settings, app="tests", extra_conf=TEST_SPARK_CONF)
     yield session
     session.stop()
