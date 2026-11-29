@@ -7,7 +7,7 @@ RUN = docker compose run --rm app
 DEV_UP = $(shell docker compose ps --status running --services 2>/dev/null | grep -qx dev && echo 1)
 PYTEST = $(if $(DEV_UP),docker compose exec dev,docker compose run --rm app) pytest
 
-.PHONY: dev-up dev-down test-file run test agents agent approve-classify review approve reject eval trace docs drift-demo agent-report
+.PHONY: dev-up dev-down test-file run test agents agent approve-classify approve-taxonomy review approve reject eval trace docs drift-demo agent-report
 
 run:
 	$(RUN) python -m pipeline.run_pipeline
@@ -25,10 +25,14 @@ test-file:
 	$(PYTEST) -v $(f)
 
 agents:
-	@echo "not yet implemented"
+	$(RUN) python -m agents.cli run
 
+# make agent name=schema|dq|gold [mode=drift drift_file=PATH]  /  make agent name=classify task=category|description|notes|taxonomy
 agent:
-	@if [ "$(name)" = "classify" ]; then $(RUN) python -m agents.classify_agent run $(task); else echo "not yet implemented"; fi
+	$(RUN) python -m agents.cli run --name $(name) $(if $(task),--task $(task)) $(if $(mode),--mode $(mode)) $(if $(drift_file),--drift-file $(drift_file))
+
+approve-taxonomy:
+	$(RUN) python -m agents.classify_agent approve-taxonomy $(id)
 
 approve-classify:
 	$(RUN) python -m agents.classify_agent apply $(file)
@@ -55,4 +59,4 @@ drift-demo:
 	@echo "not yet implemented"
 
 agent-report:
-	@echo "not yet implemented"
+	$(RUN) python -m agents.report

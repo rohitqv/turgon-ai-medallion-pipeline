@@ -1,0 +1,173 @@
+"""Agent CLI: `python -m agents.cli run [--name schema|dq|classify|gold] [--task ...] [--mode ...]`.
+
+Approval is never automatic here: the CLI only proposes. With no `--name` it runs the sequence
+schema -> dq -> classify -> gold and stops right after the first step that leaves something awaiting
+a human, so a re-run resumes where it left off.
+
+"Already approved" (resume rule): the LATEST proposal of that agent (proposals table, ordered by
+created_at) has status `approved`. Such agents are skipped. A later proposed/needs_human/rejected
+proposal makes the agent run again. Classification is resumed per task (kind `classify-<task>`).
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from agents import classify_agent, state_db
+from agents.graph import _cap, run_agent
+from agents.registry import AGENT_SPECS
+from pipeline.settings import Settings, get_settings
+from pipeline.spark import LazySpark
+
+MISSING_KEY = "OPENAI_API_KEY not set — agents need it; the pipeline (make run) does not."
+SEQUENCE = ("schema", "dq", "classify", "gold")
+TASKS = ("category", "description", "notes")
+CONTRACT_FILE = "silver_schema.yml"
+AWAITING = ("proposed", "needs_human")
+
+
+class Stop(Exception):
+    """The sequence must stop here (something awaits a human)."""
+
+
+def _llm(conn):
+    from agents.llm import LLM
+    return LLM("cheap", conn, cost_cap_usd=_cap())
+
+
+def _drift_for(settings: Settings, path: Path):
+    """DriftReport of the candidate file's header against the current contract (as the pipeline does)."""
+    from pyspark.sql.types import StringType, StructField, StructType
+    from pipeline.bronze import _header
+    from pipeline.silver.contracts import load_contract
+    from pipeline.silver.drift import check_drift
+    spark = LazySpark(settings, "agents_cli")
+    cols = _header(Path(path))
+    df = spark.createDataFrame([], StructType([StructField(c, StringType()) for c in cols]))
+    return check_drift(spark, df, load_contract(settings.config_dir / CONTRACT_FILE), None)
+
+
+def _spec(name: str, settings: Settings, args):
+    from agents.approve import _load_registrations
+    _load_registrations()
+    if name == "schema" and getattr(args, "mode", "initial") == "drift":
+        from agents.schema_agent import schema_spec
+        cand = Path(args.drift_file)
+        return schema_spec(settings, "drift", _drift_for(settings, cand), cand)
+    return AGENT_SPECS[name](settings)
+
+
+def _latest(conn, agent: str, kind: str | None = None) -> dict | None:
+    rows = [p for p in state_db.list_proposals(conn) if p["agent"] == agent and (kind is None or p["kind"] == kind)]
+    return rows[-1] if rows else None
+
+
+def _await_msg(pid: str) -> str:
+    return f"Proposal {pid} awaiting review: make review"
+
+
+def _run_graph_agent(name, settings, conn, args) -> None:
+    pid = run_agent(_spec(name, settings, args), settings)
+    status = next(p["status"] for p in state_db.list_proposals(conn) if p["id"] == pid)
+    if status in AWAITING:
+        print(_await_msg(pid))
+        raise Stop
+
+
+def _run_classify_task(task, settings, conn, args) -> None:
+    spark, llm = LazySpark(settings, "agents_cli"), _llm(conn)
+    if task == "taxonomy":
+        pid = classify_agent.propose_taxonomy(spark, llm, conn, settings)
+        print(_await_msg(pid))
+        print(f"  approve it with: python -m agents.classify_agent approve-taxonomy {pid}"
+              " (make approve-taxonomy id=<id>)")
+        raise Stop
+    rep = classify_agent.classify(task, spark, llm, conn, settings)
+    print(f"classify {task}: {rep}")
+    if rep.n_queued:
+        q = classify_agent.queue_path(settings, task)
+        print(f"{rep.n_queued} item(s) queued for human review: fill the decision column in {q}, "
+              f"then: make approve-classify file={q}")
+        raise Stop
+
+
+def _run_classify_sequence(settings, conn, args) -> None:
+    try:
+        classify_agent.load_labels(settings)
+    except classify_agent.LabelsMissing:
+        last = _latest(conn, "classify", "classify-taxonomy")
+        if last and last["status"] in AWAITING:  # do not pay for a second taxonomy while one waits
+            print(_await_msg(last["id"]))
+            raise Stop
+        _run_classify_task("taxonomy", settings, conn, args)
+        return
+    for task in TASKS:
+        last = _latest(conn, "classify", f"classify-{task}")
+        if last and last["status"] == "approved":
+            print(f"skip classify {task}: latest proposal {last['id']} already approved")
+            continue
+        _run_classify_task(task, settings, conn, args)
+
+
+def _sequence(settings, conn, args) -> None:
+    for name in SEQUENCE:
+        if name == "classify":
+            _run_classify_sequence(settings, conn, args)
+            continue
+        last = _latest(conn, name)
+        if last and last["status"] == "approved":
+            print(f"skip {name}: latest proposal {last['id']} already approved")
+            continue
+        _run_graph_agent(name, settings, conn, args)
+    print("all agents have approved proposals")
+
+
+def main(argv: list[str] | None = None, settings: Settings | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="agents.cli")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--name", choices=list(SEQUENCE))
+    r.add_argument("--task", choices=[*TASKS, "taxonomy"])
+    r.add_argument("--mode", choices=["initial", "drift"], default="initial")
+    r.add_argument("--drift-file")
+    args = ap.parse_args(argv)
+
+    def fail(msg: str, code: int = 2) -> int:
+        print(f"error: {msg}", file=sys.stderr)
+        return code
+
+    if args.mode == "drift" and args.name != "schema":
+        return fail("--mode drift applies to --name schema only")
+    if args.mode == "drift" and not args.drift_file:
+        return fail("--mode drift requires --drift-file PATH (the candidate CSV)")
+    if args.drift_file and args.mode != "drift":
+        return fail("--drift-file is only used with --mode drift")
+    if args.name == "classify" and not args.task:
+        return fail("--name classify requires --task category|description|notes|taxonomy")
+    if args.task and args.name != "classify":
+        return fail("--task applies to --name classify only")
+    if not os.environ.get("OPENAI_API_KEY"):  # before any Spark or LLM construction
+        print(MISSING_KEY, file=sys.stderr)
+        return 2
+
+    settings = settings or get_settings()
+    conn = state_db.connect(settings.agent_db)
+    try:
+        if args.name is None:
+            _sequence(settings, conn, args)
+        elif args.name == "classify":
+            _run_classify_task(args.task, settings, conn, args)
+        else:
+            _run_graph_agent(args.name, settings, conn, args)
+    except Stop:
+        return 0
+    except Exception as e:  # the proposal is already recorded as needs_human by the graph
+        print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
