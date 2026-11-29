@@ -183,9 +183,43 @@ def _referenced(params: dict) -> list[str]:
     return [r for r in refs if not r.startswith("_")]
 
 
-def load_rules(path, contract: SchemaContract) -> RuleSet:
+def validate_rule(
+    rule: Rule,
+    contract: SchemaContract | None,
+    available_columns: set[str],
+    later_outputs: set[str] = frozenset(),
+) -> None:
+    """Validate one rule in isolation: known type, params, action, column counts, column references.
+
+    `available_columns` is what the rule may read (load_rules passes contract + enrichment +
+    earlier rule outputs; agent tools pass the live view's columns). `later_outputs` only sharpens
+    the error for a column that a later rule produces. `contract` is reserved for contract-level
+    checks and may be None. Raises ContractError naming the rule id.
+    """
     from pipeline.silver.rule_types import RULE_TYPES  # local: rule_types imports Rule from this module
 
+    rtype = RULE_TYPES.get(rule.type)
+    if rtype is None:
+        raise ContractError(f"rule {rule.id}: unknown rule type {rule.type!r}")
+    try:
+        rtype.params_model.model_validate(rule.params)
+    except ValidationError as e:
+        raise ContractError(f"rule {rule.id}: bad params for {rule.type}: {e}") from e
+    if rule.type in _FLAG_OR_FIX_ONLY and rule.action not in ("flag", "fix"):
+        raise ContractError(f"rule {rule.id}: type {rule.type} only supports action flag or fix, got {rule.action}")
+
+    lo, hi = _COLUMN_COUNTS.get(rule.type, (0, None))
+    if len(rule.columns) < lo or (hi is not None and len(rule.columns) > hi):
+        want = f"exactly {lo}" if lo == hi else f"at least {lo}"
+        raise ContractError(f"rule {rule.id}: type {rule.type} needs {want} column(s) in `columns`, got {len(rule.columns)}")
+
+    for col in list(rule.columns) + _referenced(rule.params):
+        if col not in available_columns:
+            where = "not a contract column" if col not in later_outputs else "used before the rule producing it"
+            raise ContractError(f"rule {rule.id}: column {col!r} is {where}")
+
+
+def load_rules(path, contract: SchemaContract) -> RuleSet:
     data = _read_yaml(path)
     raw = data.get("rules")
     if not isinstance(raw, list):
@@ -198,6 +232,7 @@ def load_rules(path, contract: SchemaContract) -> RuleSet:
     # R14: enrichments are joined before rules; incidents resolve after all rules (output_column unavailable to rules)
     known = {c.name for c in contract.columns} | _enrichment_outputs(contract)
     produced: set[str] = set()
+    later = _all_outputs(raw)
     sanitized: dict[str, str] = {}
     ids: set[str] = set()
     rules: list[Rule] = []
@@ -214,26 +249,7 @@ def load_rules(path, contract: SchemaContract) -> RuleSet:
         if san in sanitized:
             raise ContractError(f"rule {rule.id}: id collides with rule {sanitized[san]} after sanitization ({san})")
         sanitized[san] = rule.id
-        rtype = RULE_TYPES.get(rule.type)
-        if rtype is None:
-            raise ContractError(f"rule {rule.id}: unknown rule type {rule.type!r}")
-        try:
-            rtype.params_model.model_validate(rule.params)
-        except ValidationError as e:
-            raise ContractError(f"rule {rule.id}: bad params for {rule.type}: {e}") from e
-        if rule.type in _FLAG_OR_FIX_ONLY and rule.action not in ("flag", "fix"):
-            raise ContractError(f"rule {rule.id}: type {rule.type} only supports action flag or fix, got {rule.action}")
-
-        lo, hi = _COLUMN_COUNTS.get(rule.type, (0, None))
-        if len(rule.columns) < lo or (hi is not None and len(rule.columns) > hi):
-            want = f"exactly {lo}" if lo == hi else f"at least {lo}"
-            raise ContractError(f"rule {rule.id}: type {rule.type} needs {want} column(s) in `columns`, got {len(rule.columns)}")
-
-        refs = list(rule.columns) + _referenced(rule.params)
-        for col in refs:
-            if col not in known and col not in produced:
-                where = "not a contract column" if col not in _all_outputs(raw) else "used before the rule producing it"
-                raise ContractError(f"rule {rule.id}: column {col!r} is {where}")
+        validate_rule(rule, contract, known | produced, later_outputs=later)
         for key in ("output_column", "flag_column"):
             if isinstance(rule.params.get(key), str):
                 produced.add(rule.params[key])
