@@ -1,6 +1,7 @@
 """Orchestrated pipeline run: bronze -> drift -> silver -> gold -> alerts (no LLM, no API key)."""
 from __future__ import annotations
 
+import csv
 import dataclasses
 import json
 import logging
@@ -13,7 +14,7 @@ from pyspark.sql import functions as F
 from pyspark.sql.types import StructField, StructType, StringType
 
 from pipeline.alerts import Alert, RunStats, evaluate, format_summary, load_thresholds, persist
-from pipeline.bronze import _header, ingest
+from pipeline.bronze import _file_hash, _header, ingest
 from pipeline.gold import run_dbt
 from pipeline.meta import RunLog, ensure_meta_tables, new_run_id, table_version
 from pipeline.settings import Settings, get_settings
@@ -41,29 +42,49 @@ def _versions(spark: SparkSession, tables: list[str]) -> dict[str, int]:
     return out
 
 
-def _check_new_files(spark: SparkSession, settings: Settings, contract: SchemaContract, files: list[str]):
-    """Drift per newly ingested file, from its own header (bronze's merged schema would hide missing columns)."""
-    missing: dict[str, list[str]] = {}
+def _candidates(spark: SparkSession, raw_dir: Path) -> tuple[list[Path], dict[str, str]]:
+    """Raw CSVs whose content hash is not yet in meta.file_manifest, plus files that cannot be hashed."""
+    seen = {r.file_hash for r in spark.table("meta.file_manifest").select("file_hash").collect()}
+    new: list[Path] = []
+    problems: dict[str, str] = {}
+    for p in sorted(Path(raw_dir).glob("*.csv")):
+        try:
+            if _file_hash(p) not in seen:
+                new.append(p)
+        except OSError as e:
+            problems[p.name] = f"unreadable ({type(e).__name__})"
+    return new, problems
+
+
+def _check_candidates(spark: SparkSession, contract: SchemaContract, paths: list[Path]):
+    """Drift per candidate file from its own header, before anything is ingested.
+
+    Returns (clean paths, problems {file name: reason}, extra columns).
+    """
+    clean: list[Path] = []
+    problems: dict[str, str] = {}
     extra: set[str] = set()
-    for name in files:
-        cols = _header(Path(settings.root) / name)
+    for path in paths:
+        try:
+            cols = _header(path)
+            empty = path.stat().st_size == 0
+        except (OSError, UnicodeDecodeError, csv.Error) as e:
+            problems[path.name] = f"unreadable ({type(e).__name__})"
+            continue
         if not cols:
+            if empty:
+                clean.append(path)  # zero-byte file: nothing to check, ingest records it
+            else:
+                problems[path.name] = "first line is blank; cannot determine CSV header"
             continue
         df = spark.createDataFrame([], StructType([StructField(c, StringType()) for c in cols]))
         report = check_drift(spark, df, contract, None)
         if report.missing:
-            missing[name] = report.missing
+            problems[path.name] = f"required columns missing: {report.missing}"
+        else:
+            clean.append(path)
         extra.update(report.extra)
-    return missing, sorted(extra)
-
-
-def _rollback_files(spark: SparkSession, table: str, names: list[str]) -> None:
-    """Un-ingest files that failed the drift gate so the next run sees (and rejects) them again."""
-    for name in names:
-        q = name.replace("'", "''")
-        if spark.catalog.tableExists(table):
-            spark.sql(f"DELETE FROM {table} WHERE _source_file = '{q}'")
-        spark.sql(f"DELETE FROM meta.file_manifest WHERE source_file = '{q}'")
+    return clean, problems, sorted(extra)
 
 
 def _null_rates(spark: SparkSession, table: str) -> dict[str, float]:
@@ -119,32 +140,34 @@ def main(settings: Settings | None = None) -> int:
     bronze_t, silver_t = f"bronze.{contract.source}", f"silver.{contract.source}"
     log.info("run %s starting", run_id)
 
+    extra_cols: list[str] = []
+    problems: dict[str, str] = {}
+    clean: list[Path] = []
+    try:
+        with runlog.stage("drift") as rec:
+            new, problems = _candidates(spark, settings.raw_dir)
+            clean, bad, extra_cols = _check_candidates(spark, contract, new)
+            problems.update(bad)
+            rec.message = "no new files" if not (clean or problems) else (
+                f"extra columns: {extra_cols}" if extra_cols else "no drift"
+            )
+            if problems:
+                detail = "; ".join(f"{n}: {r}" for n, r in problems.items())
+                rec.message = "blocked: " + detail
+                raise _StageFailed(f"blocking schema drift, not ingested: {detail}")
+    except _StageFailed as e:
+        log.error("%s", e)
+
     try:
         with runlog.stage("bronze") as rec:
-            res = ingest(spark, settings.raw_dir, run_id, root=settings.root)
+            res = ingest(spark, settings.raw_dir, run_id, root=settings.root, only=clean)
             rec.rows_out = res.rows
             rec.delta_versions = _versions(spark, [bronze_t, "meta.file_manifest"])
             rec.message = f"ingested {len(res.files_ingested)} file(s), skipped {len(res.files_skipped)}"
     except ValueError as e:
         log.error("bronze failed: %s", " ".join(str(e).split()))
         return 1
-
-    extra_cols: list[str] = []
-    try:
-        with runlog.stage("drift") as rec:
-            if not res.files_ingested:
-                rec.message = "no new files"
-            else:
-                missing, extra_cols = _check_new_files(spark, settings, contract, res.files_ingested)
-                rec.message = f"extra columns: {extra_cols}" if extra_cols else "no drift"
-                if missing:
-                    _rollback_files(spark, bronze_t, list(missing))
-                    raise _StageFailed(
-                        "blocking schema drift, required columns missing: "
-                        + "; ".join(f"{f}: {cols}" for f, cols in missing.items())
-                    )
-    except _StageFailed as e:
-        log.error("%s", e)
+    if problems:
         return 1
 
     if not spark.catalog.tableExists(bronze_t):

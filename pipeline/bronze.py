@@ -80,14 +80,17 @@ def _record(spark: SparkSession, fhash: str, name: str, n: int, run_id: str) -> 
     manifest.write.format("delta").mode("append").saveAsTable("meta.file_manifest")
 
 
-def ingest(spark: SparkSession, raw_dir: Path, run_id: str, root: Path | None = None) -> BronzeResult:
+def ingest(
+    spark: SparkSession, raw_dir: Path, run_id: str, root: Path | None = None, *, only: list[Path] | None = None
+) -> BronzeResult:
     root = Path(root) if root is not None else Path.cwd()
     ensure_meta_tables(spark)
     spark.sql("CREATE SCHEMA IF NOT EXISTS bronze")
     result = BronzeResult()
     seen = {r.file_hash for r in spark.table("meta.file_manifest").select("file_hash").collect()}
 
-    for path in sorted(Path(raw_dir).glob("*.csv")):
+    paths = sorted(Path(p) for p in only) if only is not None else sorted(Path(raw_dir).glob("*.csv"))
+    for path in paths:
         name = _source_name(path, root)
         fhash = _file_hash(path)
         if fhash in seen:

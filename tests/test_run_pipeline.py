@@ -25,14 +25,18 @@ def _project(tmp_path: Path):
     )
 
 
-@pytest.fixture(scope="module")
-def run1(tmp_path_factory, spark):
-    """One full run (and an idempotent rerun) shared by the read-only tests below."""
-    s = _project(tmp_path_factory.mktemp("e2e"))
-    # reuse the session SparkSession (getOrCreate) but point it at this project's meta tables
+def _fresh(tmp_path):
+    s = _project(tmp_path)
     sp = get_spark(s)
     for t in ("meta.pipeline_runs", "meta.file_manifest", "meta.alerts", "meta.run_stats", "bronze.tickets"):
         sp.sql(f"DROP TABLE IF EXISTS {t}")
+    return s, sp
+
+
+@pytest.fixture(scope="module")
+def run1(tmp_path_factory, spark):
+    """One full run (and an idempotent rerun) shared by the read-only tests below."""
+    s, sp = _fresh(tmp_path_factory.mktemp("e2e"))
     code1 = main(s)
 
     def snap():
@@ -55,7 +59,7 @@ def test_end_to_end_success(run1):
     sp = run1["spark"]
     assert run1["code1"] == 0
     first_run = _stages(sp)[:5]
-    assert [r["stage"] for r in first_run] == ["bronze", "drift", "silver", "gold", "alerts"]
+    assert [r["stage"] for r in first_run] == ["drift", "bronze", "silver", "gold", "alerts"]
     assert all(r["status"] == "success" for r in first_run)
     assert len({r["run_id"] for r in first_run}) == 1
     for mart in ("fct_tickets", "fct_incidents", "mart_sla_performance", "mart_vendor_scorecard", "mart_cost_by_site"):
@@ -86,19 +90,8 @@ def test_no_api_key_needed(tmp_path, monkeypatch, spark):
     monkeypatch.setitem(sys.modules, "langchain_openai", None)
     with pytest.raises(ImportError):
         import openai  # noqa: F401
-    s = _project(tmp_path)
-    sp = get_spark(s)
-    for t in ("meta.pipeline_runs", "meta.file_manifest", "meta.alerts", "meta.run_stats", "bronze.tickets"):
-        sp.sql(f"DROP TABLE IF EXISTS {t}")
+    s, _ = _fresh(tmp_path)
     assert main(s) == 0
-
-
-def _fresh(tmp_path):
-    s = _project(tmp_path)
-    sp = get_spark(s)
-    for t in ("meta.pipeline_runs", "meta.file_manifest", "meta.alerts", "meta.run_stats", "bronze.tickets"):
-        sp.sql(f"DROP TABLE IF EXISTS {t}")
-    return s, sp
 
 
 def test_header_only_file_added(tmp_path, spark):
@@ -115,17 +108,39 @@ def test_blocking_drift_fails_cleanly(tmp_path, spark, caplog):
     assert main(s) == 0
     version = sp.sql("DESCRIBE HISTORY silver.tickets").selectExpr("max(version) v").first().v
     before = len(_stages(sp))
-    (s.raw_dir / "bad.csv").write_text("ticket_id,created_at,category,description\nTKT-900,2024-06-01,Plumbing,x\n")
+    good = HEADER + "\nTKT-901,2024-06-01 08:00:00,,Plumbing,High,Open,HQ,new good row,A. Lee,ABC Mechanical,,10,8\n"
+    (s.raw_dir / "good.csv").write_text(good)
+    (s.raw_dir / "bad.csv").write_text("ticket_id,created_at,category,description,state\nTKT-900,2024-06-01,Plumbing,x,Open\n")
     caplog.clear()
     assert main(s) == 1
     assert "blocking schema drift" in caplog.text and "'status'" in caplog.text and "bad.csv" in caplog.text
     assert "Traceback" not in caplog.text
-    last = [r for r in _stages(sp) if r["stage"] == "drift"][-1]
-    assert last["status"] == "failed"
+    stages = _stages(sp)[before:]
+    assert [(r["stage"], r["status"]) for r in stages] == [("drift", "failed"), ("bronze", "success")]
     assert sp.sql("DESCRIBE HISTORY silver.tickets").selectExpr("max(version) v").first().v == version
-    assert [r["stage"] for r in _stages(sp)[before:]] == ["bronze", "drift"]
-    # the rejected file is re-evaluated (not silently accepted) on the next run
+    bronze_files = {r._source_file for r in sp.table("bronze.tickets").select("_source_file").distinct().collect()}
+    assert any(f.endswith("good.csv") for f in bronze_files) and not any(f.endswith("bad.csv") for f in bronze_files)
+    manifest = [r.source_file for r in sp.table("meta.file_manifest").collect()]
+    assert any(f.endswith("good.csv") for f in manifest) and not any(f.endswith("bad.csv") for f in manifest)
+    # rejected file is re-checked (not silently accepted) on the next run
     assert main(s) == 1
+    # fixing the contract (alias) lets it ingest
+    schema = s.config_dir / "silver_schema.yml"
+    schema.write_text(schema.read_text().replace("- name: status\n  type: string", "- name: status\n  aliases: [state]\n  type: string"))
+    assert main(s) == 0
+    assert any(r.source_file.endswith("bad.csv") for r in sp.table("meta.file_manifest").collect())
+
+
+def test_unreadable_candidate_fails_cleanly(tmp_path, spark, caplog):
+    s, sp = _fresh(tmp_path)
+    (s.raw_dir / "garbage.csv").write_bytes(b"ticket_id,created_at\n\xff\xfe\x80,x\n" + HEADER.encode() + b"\xff")
+    caplog.clear()
+    assert main(s) == 1
+    assert "garbage.csv" in caplog.text and "Traceback" not in caplog.text
+    (s.raw_dir / "garbage.csv").write_bytes(b"\n\nticket_id\n")
+    caplog.clear()
+    assert main(s) == 1
+    assert "blank" in caplog.text and "Traceback" not in caplog.text
 
 
 def test_contract_error_exit_1_before_spark(tmp_path, caplog):

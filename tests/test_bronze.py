@@ -105,3 +105,10 @@ def test_leading_blank_line_not_lost(spark, tmp_path):
     with pytest.raises(ValueError, match="leading_blank.csv"):
         ingest(spark, raw, "r1")
     assert spark.table("meta.file_manifest").count() == 0
+
+
+def test_only_limits_ingested_files(spark, tmp_path):
+    raw = _raw(tmp_path, "small.csv", "header_only.csv")
+    res = ingest(spark, raw, "r1", root=tmp_path, only=[raw / "small.csv"])
+    assert [Path(f).name for f in res.files_ingested] == ["small.csv"]
+    assert spark.table("meta.file_manifest").count() == 1
