@@ -36,6 +36,8 @@ class TraceReport:
 
 def _gold_tables(spark: SparkSession, key: str, key_value: str, incident_col: str, incident_id) -> list[str]:
     found: list[str] = []
+    if not spark.catalog.databaseExists("gold"):
+        return found
     for row in spark.sql("SHOW TABLES IN gold").collect():
         name = f"gold.{row['tableName']}"
         df = spark.table(name)
@@ -71,7 +73,9 @@ def trace_ticket(spark: SparkSession, ticket_id: str, settings: Settings | None 
     if not rows:
         return empty()
 
+    # current (latest) Delta version of the silver table at trace time
     silver_version = table_version(spark, silver_t) if spark.catalog.tableExists(silver_t) else -1
+    silver_df = spark.table(silver_t) if silver_version >= 0 else None
     reports: list[TraceReport] = []
     for b in rows:
         h = b["_row_hash"]
@@ -79,7 +83,7 @@ def trace_ticket(spark: SparkSession, ticket_id: str, settings: Settings | None 
         rules: list[str] = []
         reason: str | None = None
         gold: list[str] = []
-        s = spark.table(silver_t).where(F.col("_bronze_row_hash") == F.lit(h)).limit(1).collect() if silver_version >= 0 else []
+        s = silver_df.where(F.col("_bronze_row_hash") == F.lit(h)).limit(1).collect() if silver_df is not None else []
         if s:
             status = "silver"
             rules = list(s[0]["_rules_applied"] or [])
