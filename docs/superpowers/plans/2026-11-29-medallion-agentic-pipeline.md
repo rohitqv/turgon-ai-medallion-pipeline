@@ -8,12 +8,12 @@
 
 **Tech Stack:** Python 3.11, Java 17, PySpark 3.5.3, delta-spark 3.2.1, dbt-core 1.8.x + dbt-spark[session] 1.8.x, LangGraph + langgraph-checkpoint-sqlite, langchain-openai, Pydantic v2, sqlglot, PyYAML, pytest, Docker Compose.
 
-**Spec:** `docs/superpowers/specs/2026-11-29-medallion-agentic-pipeline-design.md` (local, gitignored — executors read it alongside this plan).
+**Spec:** `docs/superpowers/specs/2026-11-29-medallion-agentic-pipeline-design.md` (executors read it alongside this plan).
 
 ## Global Constraints
 
 - `data/raw/raw_tickets.csv` is never modified (sha1 `1a30117990fa52301b23ed1217859ecda01d6135`).
-- `docs/superpowers/` is gitignored and never committed.
+- `docs/superpowers/` (brief, spec, plan) is committed; SDD scratch under `.superpowers/` is gitignored.
 - A normal pipeline run (`docker compose up` / `make run`) makes **zero LLM calls** and needs **no API key**.
 - Python **3.11** in the image (deviation from spec's 3.12: PySpark 3.5 is not reliably supported on 3.12). Pin all dependency versions in `pyproject.toml`; versions above are the starting set — bump only to a verified-compatible set.
 - Spark session settings: `spark.sql.session.timeZone=UTC`, `spark.sql.legacy.timeParserPolicy=CORRECTED`, `spark.sql.ansi.enabled=false`, Delta extensions + `DeltaCatalog`, Hive support with warehouse at `state/warehouse` and Derby home at `state/`.
