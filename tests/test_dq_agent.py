@@ -312,3 +312,15 @@ def test_context_loads_existing_rules_when_incidents_inputs_missing(spark, cfg_s
     finally:
         spark.catalog.dropTempView("bronze_agent")
         spark.sql(f"DROP TABLE IF EXISTS {src}")
+
+
+@pytest.mark.parametrize("raw, regex", [
+    (r'{"regex": "#?(\d+)"}', r"#?(\d+)"),               # single-escaped regex (invalid JSON escape)
+    (r'{"regex": "\bdup\b"}', r"\bdup\b"),               # \b must stay a word boundary, never a backspace
+    (r'{"regex": "#?(\\d+)"}', r"#?(\d+)"),              # correctly double-escaped
+    (r'{"regex": "a\tb\n"}', r"a\tb\n"),                 # no control characters in params
+    (r'{"regex": "say \"hi\" é a\/b"}', 'say "hi" é a/b'),
+])
+def test_params_json_backslashes_are_literal(raw, regex):
+    p = D.from_draft(D.DQDraft(rules=[draft_rule(params_json=raw)], findings=[]))
+    assert p.rules[0].params["regex"] == regex

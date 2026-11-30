@@ -48,6 +48,38 @@ class DQProposal(BaseModel):
 
 
 # -- LLM output (all fields required, no free-form dicts: strict json_schema) -----------------
+_HEX = set("0123456789abcdefABCDEF")
+
+
+def decode_params(raw: str) -> dict:
+    r"""Decode `params_json`. It is JSON nested in a JSON string, so models routinely single-escape
+    regexes (`\d`, which is invalid JSON) or write `\b` (valid JSON: a backspace). Params never need
+    control characters, so a backslash is literal unless it starts `\"`, `\\`, `\/` or `\uXXXX`."""
+    if not raw.strip():
+        return {}
+    out, i = [], 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        nxt = raw[i + 1] if i + 1 < len(raw) else ""
+        if nxt in ('"', "\\", "/"):
+            out.append(ch + nxt)
+            i += 2
+        elif nxt == "u" and len(raw) >= i + 6 and set(raw[i + 2:i + 6]) <= _HEX:
+            out.append(raw[i:i + 6])
+            i += 6
+        else:  # literal backslash
+            out.append("\\\\")
+            i += 1
+    data = json.loads("".join(out))
+    if not isinstance(data, dict):
+        raise ValueError("params_json must encode a JSON object")
+    return data
+
+
 # A `Rule` as the LLM writes it: `params` travels as a JSON-encoded object, because strict structured
 # output cannot describe a free-form dict. `proposed_by`/`approved_by` are set in code. (A comment,
 # not a docstring: docstrings become schema descriptions in the prompt.)
@@ -65,11 +97,9 @@ class RuleDraft(BaseModel):
     @classmethod
     def _params_object(cls, v: str) -> str:  # a parse error here makes the LLM client retry
         try:
-            data = json.loads(v) if v.strip() else {}
+            decode_params(v)
         except json.JSONDecodeError as e:
             raise ValueError(f"params_json is not valid JSON: {e.msg}") from None
-        if not isinstance(data, dict):
-            raise ValueError("params_json must encode a JSON object")
         return v
 
 
@@ -80,7 +110,7 @@ class DQDraft(BaseModel):
 
 def from_draft(d: DQDraft) -> DQProposal:
     rules = [Rule(**r.model_dump(exclude={"params_json"}),
-                  params=json.loads(r.params_json) if r.params_json.strip() else {},
+                  params=decode_params(r.params_json),
                   proposed_by=PROPOSED_BY) for r in d.rules]
     return DQProposal(rules=rules, findings=d.findings)
 
