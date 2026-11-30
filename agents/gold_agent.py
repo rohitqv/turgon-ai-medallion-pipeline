@@ -1,15 +1,17 @@
 """Gold design agent: proposes new dbt models (marts/dims) on top of silver.
 
-LLM-written dbt SQL runs with the pipeline's write permissions, so validation is a security guard
-first: every model must be a single SELECT/WITH body whose only Jinja is `ref()`, `source('silver', ..)`
+LLM-written dbt SQL is executed by Postgres, so validation is a security guard first (see
+agents/gold_sql_guard.py): every model must be a single SELECT/WITH body whose only Jinja is `ref()`, `source('silver', ..)`
 and the project's `dim_key()` macro; no raw `silver.`/`bronze.`/`meta.` table names, no DDL/DML,
 no hooks, no column the silver contract tags `sensitivity: pii` (read from the contract, never
 hard-coded; `submitted_by` is always forbidden too). Only then is the proposal built by dbt in a
-throwaway `pipeline/gold_dbt/models/proposals/` workspace (schema `gold_proposal`), removed in a `finally`.
+throwaway `pipeline/gold_dbt/models/proposals/` workspace, as the least-privilege role `dbt_proposal`
+(reads silver and gold, owns only `gold_proposal`), into a `gold_proposal` schema that is reset
+before the build and again in a `finally`; if that cleanup fails the proposal is rejected.
 
 Error strings are fed back to the LLM and shown to the approver, so they carry model names, check
-names and dbt node names only, never data. Spark is created lazily: building the spec, rendering and
-promoting never start Spark.
+names and dbt node names only, never data. Spark (used only for the masked exploration view and its
+tools) is created lazily: building the spec, rendering, validating and promoting never start Spark.
 
 Promote copies each model into `pipeline/gold_dbt/models/gold/`. A name that already exists there is promoted as
 `agent_<name>` (refs inside the proposal follow the rename); if that also exists the proposal is
@@ -38,12 +40,13 @@ from agents.graph import AgentSpec
 from agents.profiler import masked_bronze, profile, resolve_pii
 from agents.registry import register
 from agents.tools import make_tools
+from pipeline.common.db import columns, read_table, reset_schema
 from pipeline.orchestration.dbt_runner import run_dbt
 from pipeline.common.settings import Settings
 from pipeline.silver.contracts import load_contract
 from pipeline.common.spark import LazySpark
 
-SILVER_TABLE = "silver.tickets"
+SILVER_SCHEMA, SILVER_TABLE = "silver", "tickets"
 CONTRACT_FILE = "silver_schema.yml"
 DOMAIN_FILE = "domain.md"
 PROPOSAL_SCHEMA = "gold_proposal"
@@ -401,29 +404,35 @@ def _output_pii(columns: list[str], pii: list[str]) -> list[str]:
     return [c for c in columns if c.lower() in lowered]
 
 
-def _dbt_errors(spark, p: GoldProposal, settings: Settings, mapping: dict[str, str], pii: list[str]) -> list[str]:
+def _dbt_errors(p: GoldProposal, settings: Settings, mapping: dict[str, str], pii: list[str]) -> list[str]:
     out_errs: list[str] = []
+    cleanup_failed: str | None = None
     try:
-        spark.version  # start the lazy session before dbt's `session` method calls getOrCreate
         with _workspace(settings) as ws:
             _write_new(_plan(p, ws, mapping, None, "schema.yml"))
+            reset_schema(settings, PROPOSAL_SCHEMA)  # no leftovers a ref could pick up
             try:
                 res = run_dbt(settings, ["build", "--select", "path:models/proposals",
-                                           "--vars", "{gold_proposals: true}"], target="proposal")
+                                         "--vars", "{gold_proposals: true}"], target="proposal")
                 if res.success:  # belt and braces: no PII-named column in what was actually built
                     for m in p.models:
-                        bad = _output_pii(spark.table(f"{PROPOSAL_SCHEMA}.{mapping[m.name]}").columns, pii)
+                        built = [c for c, _ in columns(settings, PROPOSAL_SCHEMA, mapping[m.name])]
+                        if not built:
+                            out_errs.append(f"model {m.name}: built table not found in {PROPOSAL_SCHEMA}")
+                        bad = _output_pii(built, pii)
                         if bad:
                             out_errs.append(f"model {m.name}: built output has PII column(s) {bad}")
             finally:
                 try:
-                    spark.sql(f"DROP SCHEMA IF EXISTS {PROPOSAL_SCHEMA} CASCADE")
-                except Exception:
-                    pass
+                    reset_schema(settings, PROPOSAL_SCHEMA)
+                except Exception as e:  # fail closed: trial tables may be left behind
+                    cleanup_failed = f"proposal cleanup failed ({type(e).__name__}); rejected"
     except WorkspaceBusy as e:
         return [str(e)]
     except Exception as e:  # never crash the graph: regenerate with a value-free message
-        return [f"dbt build could not run ({type(e).__name__})"]
+        return [f"dbt build could not run ({type(e).__name__})"] + ([cleanup_failed] if cleanup_failed else [])
+    if cleanup_failed:
+        return [cleanup_failed]
     if res.success:
         return out_errs
     errs, seen = [], set()
@@ -437,7 +446,7 @@ def _dbt_errors(spark, p: GoldProposal, settings: Settings, mapping: dict[str, s
     return errs or ["dbt build failed"]
 
 
-def validate_proposal(spark, p: GoldProposal, settings: Settings) -> list[str]:
+def validate_proposal(p: GoldProposal, settings: Settings) -> list[str]:
     contract = load_contract(settings.config_dir / CONTRACT_FILE)
     known = existing_names(settings)
     errs = static_errors(p, contract, known)
@@ -446,15 +455,15 @@ def validate_proposal(spark, p: GoldProposal, settings: Settings) -> list[str]:
              for n, alt in res.collisions if alt is None]
     if errs:
         return errs
-    return _dbt_errors(spark, p, settings, res.mapping, pii_names(contract))
+    return _dbt_errors(p, settings, res.mapping, pii_names(contract))
 
 
 # ---------------------------------------------------------------- context, render, promote
 
-def _silver_columns(spark, pii: list[str]) -> str:
+def _silver_columns(settings: Settings, pii: list[str]) -> str:
     skip = {n.lower() for n in pii}
-    return "\n".join(f"{f.name}: {f.dataType.simpleString()}" for f in spark.table(SILVER_TABLE).schema.fields
-                     if f.name.lower() not in skip)
+    return "\n".join(f"{name}: {dtype}" for name, dtype in columns(settings, SILVER_SCHEMA, SILVER_TABLE)
+                     if name.lower() not in skip)
 
 
 def _unbrace(text: str) -> str:
@@ -474,13 +483,14 @@ def _context(settings: Settings) -> dict[str, str]:
     spark = LazySpark(settings, "gold_agent")
     cfg = settings.config_dir
     pii, free = resolve_pii(cfg / CONTRACT_FILE, None)
-    masked_bronze(spark, pii, SILVER_TABLE, text_columns=free)
+    read_table(spark, settings, SILVER_SCHEMA, SILVER_TABLE).createOrReplaceTempView("silver_src")
+    masked_bronze(spark, pii, "silver_src", text_columns=free)
     contract = load_contract(cfg / CONTRACT_FILE)
     domain = cfg / DOMAIN_FILE
     return {
         "profile": profile(spark).model_dump_json(indent=2),
         "contract": yaml.safe_dump(contract.model_dump(mode="json", exclude_none=True), sort_keys=False),
-        "silver_columns": _silver_columns(spark, pii_names(contract)),
+        "silver_columns": _silver_columns(settings, pii_names(contract)),
         "existing_models": _existing_models(settings),
         "domain": domain.read_text() if domain.exists() else "",
         "output_schema": json.dumps(GoldProposal.model_json_schema(), indent=2),
@@ -535,7 +545,7 @@ def gold_spec(settings: Settings) -> AgentSpec:
         tools=make_tools(spark, _LazyContract(settings.config_dir / CONTRACT_FILE),
                          names=["profile_column", "run_sql"], seeds_dir=settings.seeds_dir),
         build_context=lambda: _context(settings),
-        validate=lambda p: validate_proposal(spark, p, settings),
+        validate=lambda p: validate_proposal(p, settings),
         render_artifact=lambda p: render_artifact(p, settings),
         promote=lambda p: promote_decided(p, None, settings),
         promote_decided=lambda p, d: promote_decided(p, d, settings),
