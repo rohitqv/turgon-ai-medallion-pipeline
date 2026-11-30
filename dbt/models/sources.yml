@@ -55,6 +55,27 @@ sources:
           - name: status_date_conflict
             meta: {provided_by: rules}
             description: "conditional_presence: active status but resolved_at present, flag_column: status_date_conflict"
+          - name: created_at_flag
+            meta: {provided_by: rules}
+            description: "parse_timestamp on created_at (unparseable / out_of_range)"
+          - name: resolved_at_flag
+            meta: {provided_by: rules}
+            description: "parse_timestamp on resolved_at (unparseable / out_of_range)"
+          - name: priority_flag
+            meta: {provided_by: rules}
+            description: "enum_map on priority (unmapped)"
+          - name: status_flag
+            meta: {provided_by: rules}
+            description: "enum_map on status (unmapped)"
+          - name: cost_flag
+            meta: {provided_by: rules}
+            description: "parse_money / range on cost (unparseable, negative, sentinel)"
+          - name: sla_hours_flag
+            meta: {provided_by: rules}
+            description: "range on sla_hours (negative, sentinel)"
+          - name: resolution_presence_flag
+            meta: {provided_by: rules}
+            description: "conditional_presence: Resolved/Closed status but resolved_at absent, flag_column: resolution_presence_flag"
           - name: notes_status_conflict
             meta: {provided_by: rules}
             description: "conditional_presence: active status but notes_implied_status present, flag_column: notes_status_conflict"

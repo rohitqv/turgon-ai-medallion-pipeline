@@ -1,4 +1,27 @@
 rules:
+# explicit parse rules (same formats/action as the defaults they replace) so created_at_flag and
+# resolved_at_flag are declared providers of gold's interface, as in config/silver_rules.yml
+- id: parse_created_at
+  type: parse_timestamp
+  columns: [created_at]
+  params: {formats: [yyyy-MM-dd HH:mm:ss, "yyyy-MM-dd'T'HH:mm:ss", dd-MMM-yyyy HH:mm, MM/dd/yyyy, yyyy-MM-dd]}
+  action: nullify
+  why: typed creation timestamps
+  proposed_by: fixture
+- id: parse_resolved_at
+  type: parse_timestamp
+  columns: [resolved_at]
+  params: {formats: [yyyy-MM-dd HH:mm:ss, "yyyy-MM-dd'T'HH:mm:ss", dd-MMM-yyyy HH:mm, MM/dd/yyyy, yyyy-MM-dd]}
+  action: nullify
+  why: typed resolution timestamps
+  proposed_by: fixture
+- id: sla_hours_range
+  type: range
+  columns: [sla_hours]
+  params: {min: 0, sentinels: [999]}
+  action: flag
+  why: negative or sentinel SLA targets are not real
+  proposed_by: fixture
 - id: test_building
   type: test_record
   columns: [building]
@@ -41,6 +64,18 @@ rules:
   params: {before: created_at, after: resolved_at, flag_column: date_order_flag, flag_value: resolved_before_created}
   action: flag
   why: resolution cannot precede creation
+  proposed_by: fixture
+- id: terminal_resolution_required
+  type: conditional_presence
+  params:
+    if_column: status
+    in_values: [Resolved, Closed]
+    then_column: resolved_at
+    expect: present
+    flag_column: resolution_presence_flag
+    flag_value: terminal_missing_resolution
+  action: flag
+  why: resolved or closed tickets should have a resolution date
   proposed_by: fixture
 - id: status_date_conflict
   type: conditional_presence

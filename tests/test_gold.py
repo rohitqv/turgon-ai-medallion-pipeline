@@ -22,6 +22,12 @@ SILVER_SCHEMA = T.StructType(
         T.StructField("sla_hours", T.DoubleType()),
         T.StructField("date_order_flag", T.StringType()),
         T.StructField("cost_flag", T.StringType()),
+        T.StructField("created_at_flag", T.StringType()),
+        T.StructField("resolved_at_flag", T.StringType()),
+        T.StructField("priority_flag", T.StringType()),
+        T.StructField("status_flag", T.StringType()),
+        T.StructField("sla_hours_flag", T.StringType()),
+        T.StructField("resolution_presence_flag", T.StringType()),
         T.StructField("status_date_conflict", T.StringType()),
         T.StructField("duplicate_claim_tier", T.StringType()),
         T.StructField("claimed_duplicate_of", T.StringType()),
@@ -69,7 +75,7 @@ ROWS = [
     _row("T11", "Resolved", hours=30, created=dt(2024, 6, 4, 9, 0, 0), sla=24.0),
     _row("T12", "Open", created=dt(2024, 6, 5, 9, 0, 0), vendor="overnight crew"),
     _row("T13", "Pending Vendor", created=dt(2024, 6, 6, 9, 0, 0), prio="Unknown"),
-    _row("T14", "Unknown", created=dt(2024, 6, 7, 9, 0, 0), prio=None),
+    _row("T14", "Unknown", created=dt(2024, 6, 7, 9, 0, 0), prio=None, created_at_flag="unparseable"),  # undated in agent marts
 ]
 
 
@@ -158,3 +164,25 @@ def test_mart_cost_by_site(spark, gold):
     assert r.total_cost == pytest.approx(450.0)
     assert r.avg_cost == pytest.approx(90.0)
     assert r.cost_coverage_pct == pytest.approx(5 / 6)
+
+
+def test_mart_site_incident_service_pressure(spark, gold):
+    from pyspark.sql import functions as F
+    df = spark.table("gold.mart_site_incident_service_pressure")
+    tot = df.agg(F.sum("incident_count"), F.sum("reporting_ticket_count"), F.sum("missing_root_incident_count")).first()
+    # 14 tickets, T7 is a confirmed child of T1 -> 13 incidents, every root present
+    assert tuple(tot) == (13, 14, 0)
+    undated = df.where("is_undated_cohort").collect()
+    # T14's created_at is flagged: an explicit undated cohort (null month), still counted
+    assert [(r.opened_month, r.incident_count) for r in undated] == [(None, 1)]
+    assert df.where("opened_month is null and not is_undated_cohort").count() == 0
+
+
+def test_mart_site_capital_repair_screen(spark, gold):
+    from pyspark.sql import functions as F
+    df = spark.table("gold.mart_site_capital_repair_screen")
+    tot = df.agg(F.sum("ticket_count"), F.sum("known_ticket_cost")).first()
+    # known spend excludes T2 (cost_flag) and the NULL costs of T4/T6: 100*3 + 50 + 100*7
+    assert tot[0] == 14 and tot[1] == pytest.approx(1050.0)
+    undated = df.where("is_undated_bucket").collect()
+    assert [(r.opened_year, r.ticket_count) for r in undated] == [(None, 1)]
