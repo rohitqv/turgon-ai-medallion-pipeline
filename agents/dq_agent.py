@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from agents.graph import AgentSpec
 from agents.profiler import masked_bronze, profile, resolve_pii
@@ -44,6 +44,44 @@ class Finding(BaseModel):
 class DQProposal(BaseModel):
     rules: list[Rule]
     findings: list[Finding]
+
+
+# -- LLM output (all fields required, no free-form dicts: strict json_schema) -----------------
+# A `Rule` as the LLM writes it: `params` travels as a JSON-encoded object, because strict structured
+# output cannot describe a free-form dict. `proposed_by`/`approved_by` are set in code. (A comment,
+# not a docstring: docstrings become schema descriptions in the prompt.)
+class RuleDraft(BaseModel):
+    id: str
+    type: str
+    columns: list[str]
+    params_json: str
+    action: Literal["fix", "nullify", "flag", "quarantine"]
+    flag: str | None
+    observed: int
+    why: str
+
+    @field_validator("params_json")
+    @classmethod
+    def _params_object(cls, v: str) -> str:  # a parse error here makes the LLM client retry
+        try:
+            data = json.loads(v) if v.strip() else {}
+        except json.JSONDecodeError as e:
+            raise ValueError(f"params_json is not valid JSON: {e.msg}") from None
+        if not isinstance(data, dict):
+            raise ValueError("params_json must encode a JSON object")
+        return v
+
+
+class DQDraft(BaseModel):
+    rules: list[RuleDraft]
+    findings: list[Finding]
+
+
+def from_draft(d: DQDraft) -> DQProposal:
+    rules = [Rule(**r.model_dump(exclude={"params_json"}),
+                  params=json.loads(r.params_json) if r.params_json.strip() else {},
+                  proposed_by=PROPOSED_BY) for r in d.rules]
+    return DQProposal(rules=rules, findings=d.findings)
 
 
 def rule_catalog() -> str:
@@ -146,7 +184,7 @@ def _context(settings: Settings) -> dict[str, str]:
         "contract": yaml.safe_dump(contract.model_dump(mode="json", exclude_none=True), sort_keys=False),
         "existing_rules": yaml.safe_dump(RuleSet(rules=existing).model_dump(mode="json", exclude_none=True),
                                          sort_keys=False),
-        "output_schema": json.dumps(DQProposal.model_json_schema(), indent=2),
+        "output_schema": json.dumps(DQDraft.model_json_schema(), indent=2),
         "quarantine_rate_fail": str(load_thresholds(cfg / THRESHOLDS_FILE)["quarantine_rate_fail"]),
     }
 
@@ -192,6 +230,8 @@ def dq_spec(settings: Settings) -> AgentSpec:
     return AgentSpec(
         name="dq",
         output_model=DQProposal,
+        llm_output_model=DQDraft,
+        from_llm=from_draft,
         tools=make_tools(spark, _LazyContract(settings.config_dir / CONTRACT_FILE), seeds_dir=settings.seeds_dir),
         build_context=lambda: _context(settings),
         validate=lambda p: validate_proposal(spark, p, settings),

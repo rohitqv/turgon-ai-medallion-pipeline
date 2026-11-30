@@ -11,7 +11,7 @@ from pyspark.sql import Row
 
 from agents import state_db
 from agents.classify_agent import CategoryBatch, CategoryOut, DescriptionBatch, DescriptionOut
-from agents.dq_agent import DQProposal
+from agents.dq_agent import DQDraft, DQProposal, RuleDraft
 from agents.llm import LLM, LLMCallFailed, load_llm_config
 from evals import run_evals as E
 from evals.judge import JudgeVerdict, judge
@@ -30,6 +30,13 @@ def rule(rid="r1", type_="null_tokens", columns=("resolved_at",), action="flag",
 
 def dq(*rules):
     return DQProposal(rules=list(rules), findings=[])
+
+
+def draft(p: DQProposal) -> DQDraft:
+    """What the LLM returns for proposal `p` (params JSON-encoded; proposer stamped in code)."""
+    return DQDraft(rules=[RuleDraft(**r.model_dump(exclude={"params", "proposed_by", "approved_by"}),
+                                    params_json=json.dumps(r.params)) for r in p.rules],
+                   findings=p.findings)
 
 
 # -- judge ------------------------------------------------------------------------------------
@@ -241,7 +248,7 @@ def test_run_dq_scores_with_fakes(tmp_path, spark, settings):
     good = DQProposal(rules=[rule("sent", "range", ["cost"], "flag", why="sentinel costs", sentinels=[-1, 9999, 99999], observed=5)],
                       findings=[])
     bad = dq(rule("q", "null_tokens", ["resolved_at"], "quarantine"))
-    proposals = [good, bad]
+    proposals = [draft(good), draft(bad)]
     seen = {}
 
     cand, jdg = FakeChat(json=list(proposals)), FakeChat(json=[E_verdict(True, "ok")] * 10)
@@ -269,8 +276,8 @@ from langchain_core.messages import AIMessage
 
 from agents.classify_agent import esc_key
 
-GOOD_DQ = DQProposal(rules=[rule("sent", "range", ["cost"], "flag", why="sentinel costs",
-                                 sentinels=[-1, 9999, 99999], observed=5)], findings=[])
+GOOD_DQ = draft(DQProposal(rules=[rule("sent", "range", ["cost"], "flag", why="sentinel costs",
+                                       sentinels=[-1, 9999, 99999], observed=5)], findings=[]))
 
 
 class ScriptedChat:
@@ -301,7 +308,7 @@ def factory_for(cand):
 
 
 def test_consistency_is_per_fixture_not_pooled(tmp_path, spark, settings):
-    other = dq(rule("b", "null_tokens", ["status"], "flag", observed=1))
+    other = draft(dq(rule("b", "null_tokens", ["status"], "flag", observed=1)))
     cand = FakeChat(json=[GOOD_DQ] * 3 + [other] * 3)  # differs between fixtures, stable within each
     rep = E.run(["dq"], runs=3, chat_factory=factory_for(cand), results_dir=tmp_path, spark=spark,
                 settings=settings, dq_fixtures=["fx01", "fx02"])
@@ -330,7 +337,7 @@ def test_promote_requires_format_compliance_floor():
 
 
 def test_validator_errors_count_against_format_compliance(tmp_path, spark, settings):
-    bad = dq(rule("q", "null_tokens", ["resolved_at"], "quarantine"))  # affects 0 rows, not "defensive"
+    bad = draft(dq(rule("q", "null_tokens", ["resolved_at"], "quarantine")))  # affects 0 rows, not "defensive"
     cand = FakeChat(json=[GOOD_DQ, bad])
     rep = E.run(["dq"], runs=2, chat_factory=factory_for(cand), results_dir=tmp_path, spark=spark,
                 settings=settings, dq_fixtures=["fx01"])

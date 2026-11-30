@@ -225,3 +225,31 @@ def test_artifact_lists_replaced_rules(cfg_settings):
     (rep,) = data["replaces_existing_rules"]
     assert rep["id"] == "cost_sentinel" and rep["old"]["action"] == "flag" and rep["new"]["action"] == "quarantine"
     assert rep["old"]["proposed_by"] == "dq_agent" and rep["new"]["params"] == {"min": 1}
+
+
+# -- LLM draft (strict json_schema) -----------------------------------------------------------
+def draft_rule(**kw):
+    base = dict(id="r1", type="range", columns=["cost"], params_json='{"min": 0, "sentinels": [-1]}',
+                action="flag", flag="bad_cost", observed=2, why="sentinel costs")
+    return D.RuleDraft(**{**base, **kw})
+
+
+def test_from_draft_decodes_params_and_stamps_proposer():
+    p = D.from_draft(D.DQDraft(rules=[draft_rule(), draft_rule(id="r2", params_json="", flag=None)], findings=[]))
+    assert isinstance(p, D.DQProposal)
+    r1, r2 = p.rules
+    assert r1.params == {"min": 0, "sentinels": [-1]} and r1.flag == "bad_cost" and r1.observed == 2
+    assert r1.proposed_by == "dq_agent" and r1.approved_by is None
+    assert r2.params == {}
+
+
+@pytest.mark.parametrize("bad", ["{not json", "[1, 2]", '"x"'])
+def test_rule_draft_rejects_params_that_are_not_a_json_object(bad):
+    with pytest.raises(ValueError, match="params_json"):
+        draft_rule(params_json=bad)
+
+
+def test_dq_spec_asks_the_llm_for_the_draft(cfg_settings):
+    spec = D.dq_spec(cfg_settings)
+    assert spec.llm_output_model is D.DQDraft and spec.from_llm is D.from_draft
+    assert spec.output_model is D.DQProposal
