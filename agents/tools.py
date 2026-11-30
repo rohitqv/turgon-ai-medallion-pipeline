@@ -31,7 +31,7 @@ from agents.profiler import VIEW, profile_one
 from pipeline.silver.contracts import ContractError, Rule, SchemaContract, _check_output_names, _referenced, validate_rule
 from pipeline.silver.engine import resolve_aliases
 from pipeline.silver.enrich import load_seeds
-from pipeline.spark import SUBST_CONF, no_variable_substitution  # noqa: F401
+from pipeline.common.spark import SUBST_CONF, no_variable_substitution  # noqa: F401
 from pipeline.silver.rule_types import RULE_TYPES, RuleContext, is_null_token, reason_name
 
 T = TypeVar("T")
@@ -372,7 +372,7 @@ def _prepare_rule(spark: SparkSession, contract: SchemaContract | None, rule: Ru
         if seeds_dir is not None:
             sdir = seeds_dir
         else:
-            from pipeline.settings import get_settings
+            from pipeline.common.settings import get_settings
 
             sdir = get_settings().seeds_dir
         seeds = load_seeds(spark, sdir)

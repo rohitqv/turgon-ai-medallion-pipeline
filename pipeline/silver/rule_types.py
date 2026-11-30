@@ -12,7 +12,7 @@ from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
 
 from pipeline.silver.contracts import Rule
-from pipeline.text import normalize_python, normalize_text_col
+from pipeline.common.text import normalize_python, normalize_text_col
 
 GLOBAL_NULL_TOKENS = ["null", "n/a", "na", "none", "-", "?", "???", "tbd", "#n/a", "nan", ""]
 

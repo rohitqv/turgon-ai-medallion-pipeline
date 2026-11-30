@@ -21,12 +21,12 @@ from agents.graph import AgentSpec
 from agents.profiler import masked_bronze, profile, resolve_pii
 from agents.registry import register
 from agents.tools import ToolGuardError, _view, cast_stats, make_tools
-from pipeline import bronze
-from pipeline.settings import Settings
+import pipeline.bronze.ingest as bronze
+from pipeline.common.settings import Settings
 from pipeline.silver.contracts import ColumnSpec, SchemaContract, SemanticType, load_contract, save_contract
 from pipeline.silver.interface import RequiredColumn, describe_interface, interface_errors, interface_path, load_gold_interface
 from pipeline.silver.drift import DriftReport, check_drift
-from pipeline.spark import LazySpark
+from pipeline.common.spark import LazySpark
 
 BRONZE_TABLE = "bronze.tickets"
 CONTRACT_FILE = "silver_schema.yml"

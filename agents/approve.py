@@ -8,7 +8,7 @@ import sys
 from agents import state_db
 from agents.graph import resume
 from agents.registry import AGENT_SPECS, register  # noqa: F401  (re-exported)
-from pipeline.settings import Settings, get_settings
+from pipeline.common.settings import Settings, get_settings
 
 # Agent modules (T16 schema, T17 DQ, T19 gold) call registry.register() on import.
 

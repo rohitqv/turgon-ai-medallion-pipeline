@@ -32,5 +32,5 @@ def get_settings(root: Path | None = None) -> Settings:
         config_dir=config,
         seeds_dir=config / "seeds",
         agent_db=state / "agents.db",
-        dbt_dir=root / "dbt",
+        dbt_dir=root / "pipeline" / "gold_dbt",
     )

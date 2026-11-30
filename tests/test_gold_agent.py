@@ -214,7 +214,7 @@ def test_valid_shapes_pass_guard():
 
 def test_existing_gold_models_pass_the_guard():
     from pathlib import Path
-    gold = Path(G.__file__).resolve().parents[1] / "dbt" / "models" / "gold"
+    gold = Path(G.__file__).resolve().parents[1] / "pipeline" / "gold_dbt" / "models" / "gold"
     for f in sorted(gold.glob("*.sql")):
         if f.stem in ("dim_date", "fct_tickets"):  # generator / Jinja loop: deliberately outside the agent allowlist
             continue
@@ -332,8 +332,8 @@ def test_unexpected_guard_exception_becomes_value_free_error(monkeypatch):
 
 def test_substitution_toggle_shares_one_lock():
     import agents.tools as T
-    import pipeline.gold as PG
-    import pipeline.spark as PS
+    import pipeline.orchestration.dbt_runner as PG
+    import pipeline.common.spark as PS
     assert T.no_variable_substitution is PS.no_variable_substitution is PG.no_variable_substitution
 
 
@@ -342,7 +342,7 @@ def test_description_substitution_rejected():
 
 
 def test_run_dbt_disables_spark_variable_substitution_and_restores(spark, cfg_settings, monkeypatch):
-    import pipeline.gold as PG
+    import pipeline.orchestration.dbt_runner as PG
     seen = {}
 
     class FakeRunner:
@@ -359,7 +359,7 @@ def test_run_dbt_disables_spark_variable_substitution_and_restores(spark, cfg_se
 
 
 def test_agent_validation_runs_dbt_with_substitution_off(spark, silver, cfg_settings, monkeypatch):
-    import pipeline.gold as PG
+    import pipeline.orchestration.dbt_runner as PG
     seen = {}
     real = PG.dbtRunner
 
@@ -394,7 +394,7 @@ def test_built_output_columns_checked_for_pii(spark, silver, cfg_settings):
 
 
 def test_proposals_not_built_by_a_plain_dbt_build(spark, silver, cfg_settings):
-    from pipeline.gold import run_dbt
+    from pipeline.orchestration.dbt_runner import run_dbt
     ws = cfg_settings.dbt_dir / "models" / "proposals"
     ws.mkdir(parents=True, exist_ok=True)
     try:
@@ -547,7 +547,7 @@ def test_render_lists_collisions(tmp_dbt):
 # ---- plumbing ----
 
 def test_lazy_spark_not_started_by_spec_promote_render(tmp_dbt, monkeypatch):
-    import pipeline.spark as S
+    import pipeline.common.spark as S
 
     def boom(*a, **k):
         raise AssertionError("Spark started")

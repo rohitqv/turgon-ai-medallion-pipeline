@@ -8,10 +8,10 @@ test-paths: ["tests"]
 macro-paths: ["macros"]
 # Only vendor_type.csv is a dbt seed; the other files in config/seeds are
 # consumed by the silver engine; seeds are allow-listed below.
-seed-paths: ["../config/seeds"]
-target-path: "../state/dbt_target"
-log-path: "../state/dbt_logs"
-clean-targets: ["../state/dbt_target"]
+seed-paths: ["../../config/seeds"]
+target-path: "../../state/dbt_target"
+log-path: "../../state/dbt_logs"
+clean-targets: ["../../state/dbt_target"]
 
 models:
   medallion_gold:

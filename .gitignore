@@ -228,10 +228,10 @@ __marimo__/
 
 # Pipeline runtime
 state/
-dbt/target/
-dbt/logs/
-dbt/models/proposals/
+pipeline/gold_dbt/target/
+pipeline/gold_dbt/logs/
+pipeline/gold_dbt/models/proposals/
 spark-warehouse/
 metastore_db/
 derby.log
-dbt/.user.yml
+pipeline/gold_dbt/.user.yml

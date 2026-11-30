@@ -239,8 +239,8 @@ def test_control_chars_stripped(spark):
 
 @pytest.mark.real_data
 def test_profile_size_budget(spark, tmp_path):
-    from pipeline.bronze import ingest
-    from pipeline.meta import ensure_meta_tables
+    from pipeline.bronze.ingest import ingest
+    from pipeline.common.meta import ensure_meta_tables
 
     raw = Path(__file__).parent.parent / "data" / "raw" / "raw_tickets.csv"
     if not raw.exists():

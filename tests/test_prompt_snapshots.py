@@ -14,7 +14,7 @@ from snapshot import assert_snapshot
 from test_dq_agent import CONTRACT, yaml_dump
 
 FIXTURE = Path(__file__).parent / "fixtures" / "profile_fixture.json"
-REPO_SOURCES = Path(__file__).resolve().parent.parent / "dbt" / "models" / "sources.yml"
+REPO_SOURCES = Path(__file__).resolve().parent.parent / "pipeline" / "gold_dbt" / "models" / "sources.yml"
 
 
 def _profile_json() -> str:

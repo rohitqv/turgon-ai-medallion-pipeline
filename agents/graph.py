@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from agents import state_db
 from agents.llm import LLM
 from agents.render import load_prompt, render
-from pipeline.settings import Settings
+from pipeline.common.settings import Settings
 
 MAX_GENERATE_TOOL_CALLS = 8
 MAX_REVIEW_TOOL_CALLS = 3

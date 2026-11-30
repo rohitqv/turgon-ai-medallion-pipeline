@@ -14,7 +14,7 @@ from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import LongType, Row, StringType, StructField, StructType
 
-from pipeline.meta import ensure_meta_tables
+from pipeline.common.meta import ensure_meta_tables
 
 TABLE = "bronze.tickets"
 _SEP = "\x1f"

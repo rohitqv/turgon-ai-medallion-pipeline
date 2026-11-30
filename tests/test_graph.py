@@ -11,7 +11,7 @@ from agents.approve import AGENT_SPECS, main as approve_main
 from agents.graph import (AgentSpec, ReviewResult, RiskFlag, build_graph, make_checkpointer,
                           resume, run_agent)
 from agents.llm import LLM
-from pipeline.settings import get_settings
+from pipeline.common.settings import get_settings
 from fakes import FakeChat, tool_call_msg
 
 

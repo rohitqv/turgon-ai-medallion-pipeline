@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from pipeline.run_pipeline import main
-from pipeline.settings import get_settings
-from pipeline.spark import get_spark
+from pipeline.orchestration.run_pipeline import main
+from pipeline.common.settings import get_settings
+from pipeline.common.spark import get_spark
 
 FIXTURE = Path(__file__).parent / "fixtures" / "e2e"
 HEADER = "ticket_id,created_at,resolved_at,category,priority,status,building,description,submitted_by,assigned_to,resolution_notes,cost,sla_hours"
@@ -16,7 +16,7 @@ HEADER = "ticket_id,created_at,resolved_at,category,priority,status,building,des
 def _project(tmp_path: Path):
     root = tmp_path / "proj"
     shutil.copytree(FIXTURE, root)
-    base = get_settings()  # dbt_dir stays the repo dbt/
+    base = get_settings()  # dbt_dir stays the repo pipeline/gold_dbt/
     state = tmp_path / "state"
     return dataclasses.replace(
         base, root=root, raw_dir=root / "data" / "raw", config_dir=root / "config",
@@ -153,7 +153,7 @@ def test_contract_error_exit_1_before_spark(tmp_path, caplog):
 # -- gold interface preflight -----------------------------------------------------------------
 import yaml
 
-from pipeline import run_pipeline
+from pipeline.orchestration import run_pipeline
 from pipeline.silver.interface import interface_path, load_gold_interface
 
 

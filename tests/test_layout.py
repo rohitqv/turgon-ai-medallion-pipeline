@@ -1,0 +1,88 @@
+"""Pins the medallion folder layout; fails if any old module or path reference survives."""
+import importlib
+import re
+from pathlib import Path
+
+import pytest
+
+from pipeline.common.settings import get_settings
+
+ROOT = Path(__file__).resolve().parents[1]
+SKIP_DIRS = {"docs", "proposals", "data", "state", "__pycache__", "spark-warehouse", "metastore_db"}
+
+# (regex of an old module path that must no longer appear in code/config, label)
+MOVED = [
+    (r"\bpipeline\.(settings|spark|meta|text|trace)\b", "pipeline.<helper> -> pipeline.common.<helper>"),
+    (r"\bpipeline\.bronze\b(?!\.)", "pipeline.bronze -> pipeline.bronze.ingest"),
+    (r"pipeline/bronze\.py", "pipeline/bronze.py path string"),
+    (r"\bpipeline\.(alerts|run_pipeline)\b", "pipeline.<x> -> pipeline.orchestration.<x>"),
+    (r"\bpipeline\.gold\b", "pipeline.gold -> pipeline.orchestration.dbt_runner"),
+    (r"\bfrom pipeline import .*\b(settings|spark|meta|text|trace|bronze|alerts|run_pipeline|gold)\b",
+     "from pipeline import <moved module>"),
+    (r"(?<![\w/])dbt/(models|target|logs|macros|tests|\.user\.yml|dbt_project|profiles)", "dbt/ -> pipeline/gold_dbt/"),
+]
+
+
+def _code_files(root=ROOT):
+    for p in root.rglob("*"):
+        if p == Path(__file__).resolve():  # this file names the old paths on purpose
+            continue
+        parts = p.relative_to(root).parts[:-1]
+        # dot-dirs (.git, .claude worktrees, .venv, caches) and runtime dirs hold copies, not our code
+        if any(d.startswith(".") for d in parts) or SKIP_DIRS & set(parts):
+            continue
+        if p.is_file() and (
+            p.suffix in {".py", ".yml", ".yaml", ".md", ".toml", ".sql"}
+            or p.name in {"Makefile", "Dockerfile", ".gitignore"}
+        ):
+            yield p
+
+
+@pytest.mark.parametrize("pattern,label", MOVED, ids=[m[1] for m in MOVED])
+def test_old_module_paths_gone(pattern, label):
+    rx = re.compile(pattern)
+    hits = [f"{p.relative_to(ROOT)}:{i}" for p in _code_files()
+            for i, line in enumerate(p.read_text(errors="ignore").splitlines(), 1) if rx.search(line)]
+    assert hits == [], f"{label}: {hits}"
+
+
+@pytest.mark.parametrize("mod", ["settings", "spark", "meta", "text", "trace"])
+def test_common_modules_import(mod):
+    importlib.import_module(f"pipeline.common.{mod}")
+
+
+def test_bronze_ingest_module():
+    m = importlib.import_module("pipeline.bronze.ingest")
+    assert m.TABLE == "bronze.tickets" and callable(m.ingest)
+
+
+@pytest.mark.parametrize("mod", ["run_pipeline", "alerts", "dbt_runner"])
+def test_orchestration_modules_import(mod):
+    importlib.import_module(f"pipeline.orchestration.{mod}")
+
+
+def test_dbt_project_location(tmp_path):
+    assert get_settings(tmp_path).dbt_dir == tmp_path.resolve() / "pipeline" / "gold_dbt"
+    assert (get_settings(ROOT).dbt_dir / "dbt_project.yml").is_file()
+    assert not (ROOT / "dbt").exists()
+
+
+def test_gold_proposals_dir_is_gitignored():
+    # The test container has no git binary, so read the ignore file rather than `git check-ignore`.
+    lines = {ln.strip() for ln in (ROOT / ".gitignore").read_text().splitlines()}
+    assert "pipeline/gold_dbt/models/proposals/" in lines
+
+
+def test_no_dbt_artifacts_in_project_dir():
+    d = ROOT / "pipeline" / "gold_dbt"
+    assert not (d / "target").exists() and not (d / "logs").exists()
+
+
+def test_scan_skips_dot_dirs_and_runtime_dirs(tmp_path):
+    for rel in (".claude/worktrees/x/pipeline/a.py", ".venv/lib/b.py", "spark-warehouse/c.yml",
+                "metastore_db/d.sql", "state/e.py"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("from pipeline.gold import run_dbt\n")
+    (tmp_path / "pipeline").mkdir()
+    (tmp_path / "pipeline" / "kept.py").write_text("")
+    assert [p.relative_to(tmp_path).as_posix() for p in _code_files(tmp_path)] == ["pipeline/kept.py"]

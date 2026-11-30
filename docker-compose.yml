@@ -8,7 +8,7 @@ services:
       PROJECT_ROOT: /app
     volumes:
       - .:/app
-    command: python -m pipeline.run_pipeline
+    command: python -m pipeline.orchestration.run_pipeline
 
   # Long-lived container for fast test cycles (`make dev-up`); only started with --profile dev.
   dev:

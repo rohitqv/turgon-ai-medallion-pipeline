@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Callable
 
 from agents.graph import AgentSpec
-from pipeline.settings import Settings
+from pipeline.common.settings import Settings
 
 AGENT_SPECS: dict[str, Callable[[Settings], AgentSpec]] = {}
 

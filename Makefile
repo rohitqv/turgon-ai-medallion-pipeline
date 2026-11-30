@@ -10,7 +10,7 @@ PYTEST = $(if $(DEV_UP),docker compose exec dev,docker compose run --rm app) pyt
 .PHONY: dev-up dev-down test-file run test agents agent approve-classify approve-taxonomy review approve reject eval eval-promote trace docs drift-demo agent-report
 
 run:
-	$(RUN) python -m pipeline.run_pipeline
+	$(RUN) python -m pipeline.orchestration.run_pipeline
 
 dev-up:
 	docker compose --profile dev up -d dev
@@ -55,10 +55,10 @@ eval-promote:
 	$(RUN) python -m evals.run_evals promote
 
 trace:
-	$(RUN) python -m pipeline.trace $(ticket)
+	$(RUN) python -m pipeline.common.trace $(ticket)
 
 docs:
-	docker compose run --rm -p 8080:8080 app python -m pipeline.gold docs
+	docker compose run --rm -p 8080:8080 app python -m pipeline.orchestration.dbt_runner docs
 
 # Needs config/silver_schema.yml (approve the schema agent's proposal first). Read-only: never writes bronze/meta.
 # The agent step runs in the container (key from .env); exit 2 (no key) is reported as skipped.

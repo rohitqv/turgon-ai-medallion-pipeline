@@ -25,7 +25,7 @@ from pyspark.sql import functions as F
 from pyspark.sql.types import StringType
 
 from pipeline.silver.rule_types import is_null_token
-from pipeline.text import normalize_text_col, normalized_hash_col, template_col
+from pipeline.common.text import normalize_text_col, normalized_hash_col, template_col
 
 VIEW = "bronze_agent"
 TOP_VALUES = 15
@@ -496,8 +496,8 @@ def resolve_pii(config_path, explicit: list[str] | None,
 
 
 def main(argv: list[str] | None = None) -> None:
-    from pipeline.settings import get_settings
-    from pipeline.spark import get_spark
+    from pipeline.common.settings import get_settings
+    from pipeline.common.spark import get_spark
 
     ap = argparse.ArgumentParser(description="Print the deterministic profile of masked bronze.")
     ap.add_argument(

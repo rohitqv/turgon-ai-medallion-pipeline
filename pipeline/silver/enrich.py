@@ -8,7 +8,7 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from pipeline.silver.contracts import EnrichmentSpec, Rule, SchemaContract
-from pipeline.text import normalized_hash_col, template_col
+from pipeline.common.text import normalized_hash_col, template_col
 
 ENRICHMENT_STATUS = "enrichment_status"
 

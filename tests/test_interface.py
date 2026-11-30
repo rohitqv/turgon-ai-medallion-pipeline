@@ -1,4 +1,4 @@
-"""Gold's required silver interface (dbt/models/sources.yml) and the pure checker."""
+"""Gold's required silver interface (pipeline/gold_dbt/models/sources.yml) and the pure checker."""
 from pathlib import Path
 
 import pytest
@@ -8,7 +8,7 @@ from pipeline.silver.interface import (ALL_PROVIDERS as ALL, describe_interface,
                                        load_gold_interface, provided_columns)
 
 REPO = Path(__file__).resolve().parent.parent
-REPO_SOURCES = REPO / "dbt" / "models" / "sources.yml"
+REPO_SOURCES = REPO / "pipeline" / "gold_dbt" / "models" / "sources.yml"
 E2E_CFG = Path(__file__).parent / "fixtures" / "e2e" / "config"
 E2E_CONTRACT = load_contract(E2E_CFG / "silver_schema.yml")
 E2E_RULES = load_rules(E2E_CFG / "silver_rules.yml", E2E_CONTRACT).rules

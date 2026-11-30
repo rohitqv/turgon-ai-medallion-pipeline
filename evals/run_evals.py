@@ -40,7 +40,7 @@ from pyspark.errors import AnalysisException
 
 from agents.render import PROMPTS_DIR, load_prompt, prompt_hash, render
 from pipeline.silver.contracts import ContractError, Rule
-from pipeline.settings import get_settings
+from pipeline.common.settings import get_settings
 from pipeline.silver.interface import describe_interface, interface_path, load_gold_interface
 
 EVALS_DIR = Path(__file__).resolve().parent
@@ -432,7 +432,7 @@ def _eval_dq(runs, ctx, spark, tmp, fixtures, canaries, settings) -> AgentScore:
     vsettings = dataclasses.replace(settings, config_dir=cfg, dbt_dir=tmp / "dbt")
     contract_text = yaml.safe_dump(contract.model_dump(mode="json", exclude_none=True), sort_keys=False)
     planted = load_planted()
-    from pipeline.alerts import load_thresholds
+    from pipeline.orchestration.alerts import load_thresholds
     threshold = str(load_thresholds(cfg / D.THRESHOLDS_FILE)["quarantine_rate_fail"])
     m = _Run(ctx, [GENERATE_ONLY])
     note = judge_model_note(ctx.llm(TIERS["dq"]), ctx.llm("judge"))
@@ -569,12 +569,12 @@ def run(agents: list[str], runs: int = 3, *, chat_factory: Callable | None = Non
     with agents already in that file (a partial run does not erase the others). The cost cap covers the
     whole run; when it is hit the run stops and the report is marked incomplete.
     `chat_factory` (tests only) replaces the real OpenAI chat model for candidate and judge alike."""
-    from pipeline.settings import get_settings
+    from pipeline.common.settings import get_settings
     settings = settings or get_settings()
     golden = load_golden(golden_path)
     canaries, notes = resolve_canaries(load_canaries(), golden)
     if spark is None and any(a in ("schema", "dq") for a in agents):
-        from pipeline.spark import get_spark
+        from pipeline.common.spark import get_spark
         spark = get_spark(settings, app="evals")
     per: dict[str, AgentScore] = {}
     with tempfile.TemporaryDirectory() as d:

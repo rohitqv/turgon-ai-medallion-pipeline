@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--db", default=None, help="agent state db (default: state/agents.db)")
     args = ap.parse_args(argv)
     if args.db is None:
-        from pipeline.settings import get_settings
+        from pipeline.common.settings import get_settings
         args.db = get_settings().agent_db
     print(render(collect(Path(args.db))))
     return 0

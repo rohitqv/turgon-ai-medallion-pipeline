@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from delta import configure_spark_with_delta_pip
 from pyspark.sql import SparkSession
 
-from pipeline.settings import Settings
+from pipeline.common.settings import Settings
 
 SCHEMAS = ("bronze", "silver", "gold", "meta")
 SUBST_CONF = "spark.sql.variable.substitute"
