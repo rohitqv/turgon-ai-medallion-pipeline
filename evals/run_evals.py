@@ -40,6 +40,8 @@ from pyspark.errors import AnalysisException
 
 from agents.render import PROMPTS_DIR, load_prompt, prompt_hash, render
 from pipeline.silver.contracts import ContractError, Rule
+from pipeline.settings import get_settings
+from pipeline.silver.interface import describe_interface, interface_path, load_gold_interface
 
 EVALS_DIR = Path(__file__).resolve().parent
 FIXTURES = EVALS_DIR / "fixtures"
@@ -478,7 +480,8 @@ def _eval_schema(runs, ctx, spark, canaries) -> AgentScore:
     df = _csv_view(spark, FIXTURES / expected["fixture"])
     prompt = render(load_prompt("schema", "generate"), profile=profile(spark).model_dump_json(indent=2),
                     semantic_types=", ".join(get_args(SemanticType)),
-                    output_schema=json.dumps(S.SchemaProposal.model_json_schema(), indent=2))
+                    output_schema=json.dumps(S.SchemaProposal.model_json_schema(), indent=2),
+                    gold_interface=describe_interface(load_gold_interface(interface_path(get_settings())), {"contract"}))
     spark.catalog.dropTempView(VIEW)
     m = _Run(ctx, [GENERATE_ONLY])
     for _ in range(runs):

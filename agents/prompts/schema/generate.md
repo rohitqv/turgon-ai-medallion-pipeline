@@ -1,5 +1,5 @@
 ---
-tokens: [profile, semantic_types, output_schema]
+tokens: [profile, semantic_types, output_schema, gold_interface]
 ---
 You are a data engineer defining the silver schema contract for a raw support-ticket extract. All columns arrive as strings; PII columns are masked and must be treated as opaque tokens.
 
@@ -16,6 +16,11 @@ Rules:
 
 ## Bronze profile
 {{profile}}
+
+## Downstream requirements
+Downstream gold models require these columns with these names and types:
+{{gold_interface}}
+Leave `incidents` and `enrichments` empty: they are human-owned pipeline wiring and are kept from the current contract.
 
 ## Output
 Return ONLY a JSON object (no prose, no code fences) matching this JSON schema:

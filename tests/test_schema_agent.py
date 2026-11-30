@@ -12,11 +12,27 @@ from pipeline.silver.contracts import ColumnSpec, SchemaContract, load_contract,
 from pipeline.silver.drift import DriftReport
 
 
+MINI_INTERFACE = """version: 2
+sources:
+  - name: silver
+    tables:
+      - name: tickets
+        columns:
+          - {name: ticket_id, data_type: string, meta: {provided_by: contract}}
+          - {name: created_at, data_type: timestamp, meta: {provided_by: contract}}
+          - {name: cost, data_type: double, meta: {provided_by: contract}}
+          - {name: date_order_flag, meta: {provided_by: rules}, description: "field_order flag"}
+"""
+
+
 @pytest.fixture
 def cfg_settings(settings, tmp_path):
     cfg = tmp_path / "config"
     cfg.mkdir()
-    return dataclasses.replace(settings, root=tmp_path, config_dir=cfg)
+    dbt = tmp_path / "dbt"
+    (dbt / "models").mkdir(parents=True)
+    (dbt / "models" / "sources.yml").write_text(MINI_INTERFACE)
+    return dataclasses.replace(settings, root=tmp_path, config_dir=cfg, dbt_dir=dbt)
 
 
 @pytest.fixture
@@ -272,3 +288,80 @@ def test_drift_context_drops_raw_candidate_view_but_keeps_masked_view(spark, cfg
     assert not spark.catalog.tableExists("bronze_candidate")  # raw, unmasked view must not linger
     assert spark.table("bronze_agent").count() == 1  # the masked view still works
     spark.catalog.dropTempView("bronze_agent")
+
+
+# -- gold interface + human-owned wiring ------------------------------------------------------
+from pipeline.silver.contracts import EnrichmentSpec, IncidentSpec
+from pipeline.silver.interface import interface_path, load_gold_interface
+
+WIRING_ENRICHMENTS = [EnrichmentSpec(seed="description_enrichment", source_column="status", key_kind="normalized_hash",
+                                     seed_key="description_hash", columns=["inferred_category"])]
+WIRING_INCIDENTS = IncidentSpec(reference_column="ticket_id", tier_column="status")
+
+
+def contract_with_wiring():
+    return contract().model_copy(update={"enrichments": WIRING_ENRICHMENTS, "incidents": WIRING_INCIDENTS})
+
+
+def contract_with_other_wiring():
+    other = [WIRING_ENRICHMENTS[0].model_copy(update={"columns": ["llm_invented"]})]
+    return contract().model_copy(update={"enrichments": other, "incidents": None})
+
+
+def test_with_wiring_takes_current_wiring_and_drops_llm_wiring():
+    cur, prop = contract_with_wiring(), contract_with_other_wiring()
+    merged = S.with_wiring(prop, cur)
+    assert merged.enrichments == cur.enrichments and merged.incidents == cur.incidents
+    assert merged.columns == prop.columns
+    none = S.with_wiring(prop, None)
+    assert none.enrichments == [] and none.incidents is None
+
+
+def test_initial_promote_keeps_wiring(cfg_settings, spec):
+    path = cfg_settings.config_dir / "silver_schema.yml"
+    save_contract(contract_with_wiring(), path)
+    spec.promote(proposal(contract_with_other_wiring()))
+    saved = load_contract(path)
+    assert saved.enrichments == WIRING_ENRICHMENTS and saved.incidents == WIRING_INCIDENTS
+
+
+def test_drift_promote_keeps_wiring(spark, view, cfg_settings, candidate):
+    spec = drift_spec(cfg_settings, candidate)
+    path = cfg_settings.config_dir / "silver_schema.yml"
+    save_contract(old_contract().model_copy(update={"enrichments": WIRING_ENRICHMENTS, "incidents": WIRING_INCIDENTS}), path)
+    spec.promote(proposal(migrated()))
+    saved = load_contract(path)
+    assert saved.version == 2 and saved.enrichments == WIRING_ENRICHMENTS and saved.incidents == WIRING_INCIDENTS
+
+
+def test_validate_reports_missing_gold_contract_column(spark, view, cfg_settings):
+    req = load_gold_interface(interface_path(cfg_settings))
+    c = contract(cols=[x for x in contract().columns if x.name != "cost"])
+    errs = S.validate_proposal(spark, proposal(c), "initial", None, required=req)
+    assert "gold needs silver column 'cost' (provided by contract): not a contract column" in errs
+
+
+def test_spec_validate_checks_gold_interface(spark, view, spec):
+    c = contract(cols=[x if x.name != "created_at" else col("created_at", "string", "free_text")
+                       for x in contract().columns])
+    assert "gold needs silver column 'created_at' as timestamp, contract declares string" in spec.validate(proposal(c))
+
+
+def test_render_shows_merged_wiring(cfg_settings, spec):
+    save_contract(contract_with_wiring(), cfg_settings.config_dir / "silver_schema.yml")
+    assert "description_enrichment" in spec.render_artifact(proposal(contract_with_other_wiring()))[1]
+    assert "llm_invented" not in spec.render_artifact(proposal(contract_with_other_wiring()))[1]
+
+
+def test_context_lists_contract_interface(spark, cfg_settings, monkeypatch):
+    src = "bronze.schema_agent_iface_fixture"
+    spark.createDataFrame([Row(ticket_id="T1", created_at="01/20/2024", submitted_by="Ann Lee", _run_id="r")]
+                          ).write.mode("overwrite").saveAsTable(src)
+    monkeypatch.setattr(S, "BRONZE_TABLE", src)
+    try:
+        ctx = S.schema_spec(cfg_settings, "initial").build_context()
+        assert "- ticket_id (string, provided by contract):" in ctx["gold_interface"]
+        assert "date_order_flag" not in ctx["gold_interface"]
+    finally:
+        spark.catalog.dropTempView("bronze_agent")
+        spark.sql(f"DROP TABLE IF EXISTS {src}")
