@@ -7,7 +7,8 @@ from agents import state_db as db
 
 def test_state_db_proposal_lifecycle(tmp_path):
     conn = db.connect(tmp_path / "a.db")
-    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    # rollback journal, not WAL: WAL shared memory is not shared across the Docker Desktop bind mount
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
     assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     pid = db.create_proposal(conn, "classifier", "category_map")
     assert re.fullmatch(r"classifier-\d{8}-[0-9a-f]{4}", pid)

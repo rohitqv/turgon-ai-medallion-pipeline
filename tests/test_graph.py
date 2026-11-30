@@ -265,3 +265,39 @@ def test_llm_output_model_is_converted_by_from_llm(env):
     r = row(conn, pid)
     assert r["status"] == "proposed"
     assert (env.root / r["artifact_path"]).read_text() == "value: GOOD\n"
+
+
+def test_rerun_after_rejection_carries_the_reason(env):
+    """A human's rejection reason reaches the agent's next run (otherwise a re-run repeats itself)."""
+    spec = make_spec([], [])
+    a, b, conn = llms(env, FakeChat(json=[Out(value="first")]), FakeChat(json=[OK_REVIEW]))
+    pid1 = run_agent(spec, env, llm_mid=a, llm_review=b)
+    resume(spec, pid1, {"action": "reject", "by": "me", "reason": "flag, do not nullify"}, env)
+
+    mid2 = FakeChat(json=[Out(value="second")])
+    a2, b2, _ = llms(env, mid2, FakeChat(json=[OK_REVIEW]))
+    pid2 = run_agent(spec, env, llm_mid=a2, llm_review=b2)
+    text = " ".join(str(m.content) for m in mid2.json_seen[0])
+    assert "flag, do not nullify" in text and pid1 in text and "value: first" in text
+    assert "flag, do not nullify" in (env.root / row(conn, pid2)["summary_path"]).read_text()
+
+
+def test_no_feedback_when_previous_was_approved(env):
+    spec = make_spec([], [])
+    a, b, conn = llms(env, FakeChat(json=[Out(value="first")]), FakeChat(json=[OK_REVIEW]))
+    pid1 = run_agent(spec, env, llm_mid=a, llm_review=b)
+    resume(spec, pid1, {"action": "approve", "by": "me", "reason": None}, env)
+    state_db._x(conn, "DELETE FROM llm_cache")  # identical prompt would be a cache hit, not a call
+    mid2 = FakeChat(json=[Out(value="second")])
+    a2, b2, _ = llms(env, mid2, FakeChat(json=[OK_REVIEW]))
+    run_agent(spec, env, llm_mid=a2, llm_review=b2)
+    assert "rejected" not in " ".join(str(m.content) for m in mid2.json_seen[0])
+
+
+def test_agent_db_stays_in_rollback_journal_mode(env):
+    """SqliteSaver.setup() switches its file to WAL; the shared agent DB must stay in DELETE mode
+    (WAL over a host/VM bind mount corrupted the DB once)."""
+    import sqlite3
+    a, b, _ = llms(env, FakeChat(json=[Out(value="good")]), FakeChat(json=[OK_REVIEW]))
+    run_agent(make_spec([], []), env, llm_mid=a, llm_review=b)
+    assert sqlite3.connect(env.agent_db).execute("PRAGMA journal_mode").fetchone()[0] == "delete"

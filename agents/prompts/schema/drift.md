@@ -1,5 +1,5 @@
 ---
-tokens: [profile, semantic_types, output_schema, current_contract, drift_report]
+tokens: [profile, semantic_types, output_schema, current_contract, drift_report, gold_interface]
 ---
 You are a data engineer migrating an existing silver schema contract after the source extract changed shape (schema drift).
 
@@ -23,6 +23,11 @@ Propose an updated contract. Keep every existing column and its meaning; do not 
 
 ## Bronze profile
 {{profile}}
+
+## Downstream requirements
+Downstream gold models require these columns with these names and types:
+{{gold_interface}}
+Leave `incidents` and `enrichments` empty: they are human-owned pipeline wiring and are kept from the current contract.
 
 ## Output
 Return ONLY a JSON object (no prose, no code fences) matching this JSON schema:

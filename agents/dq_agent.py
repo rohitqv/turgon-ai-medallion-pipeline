@@ -24,6 +24,7 @@ from agents.tools import CannotDryRun, ToolGuardError, _view, make_tools, rule_s
 from pipeline.alerts import load_thresholds
 from pipeline.settings import Settings
 from pipeline.silver.contracts import ContractError, Rule, RuleSet, _referenced, load_contract, load_rules, save_rules
+from pipeline.silver.interface import ALL_PROVIDERS, describe_interface, interface_errors, interface_path, load_gold_interface
 from pipeline.silver.rule_types import RULE_TYPES
 from pipeline.spark import LazySpark
 
@@ -47,6 +48,38 @@ class DQProposal(BaseModel):
 
 
 # -- LLM output (all fields required, no free-form dicts: strict json_schema) -----------------
+_HEX = set("0123456789abcdefABCDEF")
+
+
+def decode_params(raw: str) -> dict:
+    r"""Decode `params_json`. It is JSON nested in a JSON string, so models routinely single-escape
+    regexes (`\d`, which is invalid JSON) or write `\b` (valid JSON: a backspace). Params never need
+    control characters, so a backslash is literal unless it starts `\"`, `\\`, `\/` or `\uXXXX`."""
+    if not raw.strip():
+        return {}
+    out, i = [], 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        nxt = raw[i + 1] if i + 1 < len(raw) else ""
+        if nxt in ('"', "\\", "/"):
+            out.append(ch + nxt)
+            i += 2
+        elif nxt == "u" and len(raw) >= i + 6 and set(raw[i + 2:i + 6]) <= _HEX:
+            out.append(raw[i:i + 6])
+            i += 6
+        else:  # literal backslash
+            out.append("\\\\")
+            i += 1
+    data = json.loads("".join(out))
+    if not isinstance(data, dict):
+        raise ValueError("params_json must encode a JSON object")
+    return data
+
+
 # A `Rule` as the LLM writes it: `params` travels as a JSON-encoded object, because strict structured
 # output cannot describe a free-form dict. `proposed_by`/`approved_by` are set in code. (A comment,
 # not a docstring: docstrings become schema descriptions in the prompt.)
@@ -64,11 +97,9 @@ class RuleDraft(BaseModel):
     @classmethod
     def _params_object(cls, v: str) -> str:  # a parse error here makes the LLM client retry
         try:
-            data = json.loads(v) if v.strip() else {}
+            decode_params(v)
         except json.JSONDecodeError as e:
             raise ValueError(f"params_json is not valid JSON: {e.msg}") from None
-        if not isinstance(data, dict):
-            raise ValueError("params_json must encode a JSON object")
         return v
 
 
@@ -79,7 +110,7 @@ class DQDraft(BaseModel):
 
 def from_draft(d: DQDraft) -> DQProposal:
     rules = [Rule(**r.model_dump(exclude={"params_json"}),
-                  params=json.loads(r.params_json) if r.params_json.strip() else {},
+                  params=decode_params(r.params_json),
                   proposed_by=PROPOSED_BY) for r in d.rules]
     return DQProposal(rules=rules, findings=d.findings)
 
@@ -104,7 +135,9 @@ def merge_rules(existing: list[Rule], new: list[Rule], approved_by: str | None =
 
 
 def _load_existing(path: Path, contract) -> list[Rule]:
-    return load_rules(path, contract).rules if path.exists() else []
+    """The approved rules. Incidents inputs are checked after ALL rules, on the merged set
+    (validate_proposal), so wiring that names a column no rule produces yet must not block reading."""
+    return load_rules(path, contract.model_copy(update={"incidents": None})).rules if path.exists() else []
 
 
 def _short(e: Exception) -> str:
@@ -135,6 +168,7 @@ def validate_proposal(spark, proposal: DQProposal, settings: Settings) -> list[s
             load_rules(Path(d) / RULES_FILE, contract)
     except ContractError as e:
         return errs + [f"contract check failed: {_short(e)}"]
+    errs += interface_errors(load_gold_interface(interface_path(settings), contract.source), contract, merged, ALL_PROVIDERS)
 
     base = {c.name for c in contract.columns}
     proposed = {r.id for r in proposal.rules}
@@ -186,6 +220,7 @@ def _context(settings: Settings) -> dict[str, str]:
                                          sort_keys=False),
         "output_schema": json.dumps(DQDraft.model_json_schema(), indent=2),
         "quarantine_rate_fail": str(load_thresholds(cfg / THRESHOLDS_FILE)["quarantine_rate_fail"]),
+        "gold_interface": describe_interface(load_gold_interface(interface_path(settings), contract.source), {"rules"}),
     }
 
 

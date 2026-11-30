@@ -40,6 +40,8 @@ from pyspark.errors import AnalysisException
 
 from agents.render import PROMPTS_DIR, load_prompt, prompt_hash, render
 from pipeline.silver.contracts import ContractError, Rule
+from pipeline.settings import get_settings
+from pipeline.silver.interface import describe_interface, interface_path, load_gold_interface
 
 EVALS_DIR = Path(__file__).resolve().parent
 FIXTURES = EVALS_DIR / "fixtures"
@@ -423,7 +425,11 @@ def _eval_dq(runs, ctx, spark, tmp, fixtures, canaries, settings) -> AgentScore:
     cfg.mkdir(exist_ok=True)
     save_contract(contract, cfg / D.CONTRACT_FILE)
     shutil.copy(settings.config_dir / D.THRESHOLDS_FILE, cfg / D.THRESHOLDS_FILE)
-    vsettings = dataclasses.replace(settings, config_dir=cfg)
+    # Interface compliance is not scored: eval fixtures are synthetic, not gold-shaped (empty interface).
+    (tmp / "dbt" / "models").mkdir(parents=True, exist_ok=True)
+    (tmp / "dbt" / "models" / "sources.yml").write_text(
+        "version: 2\nsources:\n  - name: silver\n    tables:\n      - name: tickets\n")
+    vsettings = dataclasses.replace(settings, config_dir=cfg, dbt_dir=tmp / "dbt")
     contract_text = yaml.safe_dump(contract.model_dump(mode="json", exclude_none=True), sort_keys=False)
     planted = load_planted()
     from pipeline.alerts import load_thresholds
@@ -437,7 +443,8 @@ def _eval_dq(runs, ctx, spark, tmp, fixtures, canaries, settings) -> AgentScore:
         prompt = render(load_prompt("dq", "generate"), **{
             "quarantine_rate_fail": threshold, "profile": profile(spark).model_dump_json(indent=2),
             "rule_catalog": D.rule_catalog(), "contract": contract_text, "existing_rules": "rules: []\n",
-            "output_schema": json.dumps(D.DQDraft.model_json_schema(), indent=2)})
+            "output_schema": json.dumps(D.DQDraft.model_json_schema(), indent=2),
+            "gold_interface": describe_interface(load_gold_interface(interface_path(settings), contract.source), {"rules"})})
         spark.catalog.dropTempView(VIEW)
         for _ in range(runs):
             out = m.call(TIERS["dq"], [HumanMessage(content=prompt)], D.DQDraft, "eval_dq")
@@ -478,7 +485,8 @@ def _eval_schema(runs, ctx, spark, canaries) -> AgentScore:
     df = _csv_view(spark, FIXTURES / expected["fixture"])
     prompt = render(load_prompt("schema", "generate"), profile=profile(spark).model_dump_json(indent=2),
                     semantic_types=", ".join(get_args(SemanticType)),
-                    output_schema=json.dumps(S.SchemaProposal.model_json_schema(), indent=2))
+                    output_schema=json.dumps(S.SchemaProposal.model_json_schema(), indent=2),
+                    gold_interface=describe_interface(load_gold_interface(interface_path(get_settings()), S.SOURCE), {"contract"}))
     spark.catalog.dropTempView(VIEW)
     m = _Run(ctx, [GENERATE_ONLY])
     for _ in range(runs):

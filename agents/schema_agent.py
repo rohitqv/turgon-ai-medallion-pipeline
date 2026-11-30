@@ -24,6 +24,7 @@ from agents.tools import ToolGuardError, _view, cast_stats, make_tools
 from pipeline import bronze
 from pipeline.settings import Settings
 from pipeline.silver.contracts import ColumnSpec, SchemaContract, SemanticType, load_contract, save_contract
+from pipeline.silver.interface import RequiredColumn, describe_interface, interface_errors, interface_path, load_gold_interface
 from pipeline.silver.drift import DriftReport, check_drift
 from pipeline.spark import LazySpark
 
@@ -47,6 +48,13 @@ class ColumnEvidence(BaseModel):
 class SchemaProposal(BaseModel):
     contract: SchemaContract
     evidence: list[ColumnEvidence]
+
+
+def with_wiring(proposed: SchemaContract, current: SchemaContract | None) -> SchemaContract:
+    """`proposed` with the human-owned pipeline wiring (`enrichments`, `incidents`) of `current`.
+    The LLM's own wiring is never kept: it cannot see the seeds or the incident design."""
+    return proposed.model_copy(update={"enrichments": list(current.enrichments) if current else [],
+                                       "incidents": current.incidents if current else None})
 
 
 def unknown_headers(candidate: Path, contract: SchemaContract) -> set[str]:
@@ -88,10 +96,13 @@ def _check_parse(df, c: ColumnSpec, src: str) -> list[str]:
 
 
 def validate_proposal(spark, proposal: SchemaProposal, mode: str, current: SchemaContract | None,
-                      candidate: Path | None = None) -> list[str]:
-    """All checks are code. Semantic types are enforced by the pydantic model (Literal set)."""
+                      candidate: Path | None = None, required: list[RequiredColumn] | None = None) -> list[str]:
+    """All checks are code. Semantic types are enforced by the pydantic model (Literal set).
+    `required` (gold's silver interface) adds the checks for columns the contract must provide."""
     c = proposal.contract
     errs: list[str] = []
+    if required is not None:
+        errs += interface_errors(required, c, [], {"contract"})
     if c.source != SOURCE:
         errs.append(f"source must be {SOURCE!r}, got {c.source!r}")
     names = [n for col in c.columns for n in [col.name, *col.aliases]]
@@ -157,6 +168,7 @@ def _context(settings: Settings, mode: str, drift: DriftReport | None, candidate
         "profile": profile(spark).model_dump_json(indent=2),
         "semantic_types": ", ".join(get_args(SemanticType)),
         "output_schema": json.dumps(SchemaProposal.model_json_schema(), indent=2),
+        "gold_interface": describe_interface(load_gold_interface(interface_path(settings), SOURCE), {"contract"}),
     }
     if mode == "drift":
         ctx["current_contract"] = yaml.safe_dump(load_contract(cfg).model_dump(mode="json", exclude_none=True),
@@ -173,18 +185,27 @@ def schema_spec(settings: Settings, mode: Literal["initial", "drift"] = "initial
     path = settings.config_dir / CONTRACT_FILE
     spark = LazySpark(settings, "schema_agent")
 
+    def _current() -> SchemaContract | None:
+        return load_contract(path) if path.exists() else None
+
+    def merged(p: SchemaProposal) -> SchemaProposal:
+        """What promote will write: the proposal with the current file's human-owned wiring."""
+        return p.model_copy(update={"contract": with_wiring(p.contract, _current())})
+
     def validate(p: SchemaProposal) -> list[str]:
         current = load_contract(path) if mode == "drift" else None
-        return validate_proposal(spark, p, mode, current, candidate)
+        return validate_proposal(spark, merged(p), mode, current, candidate,
+                                 required=load_gold_interface(interface_path(settings), SOURCE))
 
     def promote(p: SchemaProposal):
+        contract = merged(p).contract
         path.parent.mkdir(parents=True, exist_ok=True)
-        save_contract(p.contract, path)
+        save_contract(contract, path)
         return [path]
 
     def render(p: SchemaProposal) -> tuple[str, str]:
         head = f"# mode: {mode}\n" + (f"# candidate: {candidate}\n" if candidate else "")
-        return "yml", head + yaml.safe_dump(p.contract.model_dump(mode="json", exclude_none=True), sort_keys=False)
+        return "yml", head + yaml.safe_dump(merged(p).contract.model_dump(mode="json", exclude_none=True), sort_keys=False)
 
     return AgentSpec(
         name="schema",

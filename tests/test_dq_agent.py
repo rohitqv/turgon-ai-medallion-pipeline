@@ -8,7 +8,8 @@ from pyspark.sql import Row
 from agents import dq_agent as D
 from agents.registry import AGENT_SPECS
 from agents.render import load_prompt, prompt_tokens, render
-from pipeline.silver.contracts import ColumnSpec, Rule, RuleSet, SchemaContract, load_rules, save_contract, save_rules
+from pipeline.silver.contracts import (ColumnSpec, IncidentSpec, Rule, RuleSet, SchemaContract, load_rules,
+                                       save_contract, save_rules)
 
 
 def col(name, type_="string", sem="identifier", **kw):
@@ -37,7 +38,24 @@ def cfg_settings(settings, tmp_path):
     save_contract(CONTRACT, cfg / "silver_schema.yml")
     (cfg / "thresholds.yml").write_text(("quarantine_rate_fail: 0.05\nrow_count_change_warn: 0.5\nnull_rate_delta_warn: 0.1\n"
                                               "unmapped_enum_warn: 0.02\nparse_rate_warn: 0.95\ndbt_test_failure: fail\n"))
-    return dataclasses.replace(settings, root=tmp_path, config_dir=cfg, seeds_dir=cfg / "seeds")
+    return dataclasses.replace(settings, root=tmp_path, config_dir=cfg, seeds_dir=cfg / "seeds",
+                               dbt_dir=_interface(tmp_path, BASE_IFACE))
+
+
+def _interface(tmp_path, columns: str):
+    dbt = tmp_path / "dbt"
+    (dbt / "models").mkdir(parents=True, exist_ok=True)
+    (dbt / "models" / "sources.yml").write_text(
+        "version: 2\nsources:\n  - name: silver\n    tables:\n      - name: tickets\n        columns:\n" + columns)
+    return dbt
+
+
+BASE_IFACE = ("          - {name: ticket_id, data_type: string, meta: {provided_by: contract}}\n"
+              "          - {name: _run_id, meta: {provided_by: engine}}\n")
+RICH_IFACE = BASE_IFACE + (
+    "          - {name: date_order_flag, meta: {provided_by: rules}, description: field_order flag}\n"
+    "          - {name: status_flag, meta: {provided_by: rules}}\n"
+    "          - {name: inferred_category, meta: {provided_by: enrichment}}\n")
 
 
 @pytest.fixture
@@ -253,3 +271,56 @@ def test_dq_spec_asks_the_llm_for_the_draft(cfg_settings):
     spec = D.dq_spec(cfg_settings)
     assert spec.llm_output_model is D.DQDraft and spec.from_llm is D.from_draft
     assert spec.output_model is D.DQProposal
+
+
+# -- gold interface ---------------------------------------------------------------------------
+@pytest.fixture
+def rich_spec(cfg_settings, tmp_path):
+    return D.dq_spec(dataclasses.replace(cfg_settings, dbt_dir=_interface(tmp_path, RICH_IFACE)))
+
+
+def test_validator_reports_missing_rule_column(spark, view, rich_spec):
+    errs = rich_spec.validate(prop(rule("nulls_status")))
+    assert "gold needs silver column 'date_order_flag' (provided by rules): no rule produces it" in errs
+    assert not any("'status_flag'" in e for e in errs)  # produced by the null_tokens rule on status
+
+
+def test_validator_reports_missing_wiring_as_human_owned(spark, view, rich_spec):
+    errs = rich_spec.validate(prop(rule("nulls_status")))
+    assert any("'inferred_category' (provided by enrichment): human-owned wiring" in e for e in errs)
+
+
+def test_validator_default_interface_is_satisfied(spark, view, spec):
+    assert spec.validate(prop(rule("nulls_status"))) == []
+
+
+def test_context_loads_existing_rules_when_incidents_inputs_missing(spark, cfg_settings, tmp_path, monkeypatch):
+    s = dataclasses.replace(cfg_settings, dbt_dir=_interface(tmp_path, RICH_IFACE))
+    wired = CONTRACT.model_copy(update={"incidents": IncidentSpec(reference_column="claimed_duplicate_of",
+                                                                  tier_column="duplicate_claim_tier")})
+    save_contract(wired, s.config_dir / "silver_schema.yml")
+    save_rules(RuleSet(rules=[rule("nulls_status")]), s.config_dir / "silver_rules.yml")
+    src = "bronze.dq_agent_iface_fixture"
+    spark.createDataFrame([Row(ticket_id="T1", status="Open", cost="5", description="d", submitted_by="Ann Lee", _run_id="r")]
+                          ).write.mode("overwrite").saveAsTable(src)
+    monkeypatch.setattr(D, "BRONZE_TABLE", src)
+    try:
+        ctx = D.dq_spec(s).build_context()  # must not raise on the not-yet-produced incidents inputs
+        assert "- date_order_flag (provided by rules): field_order flag" in ctx["gold_interface"]
+        assert "inferred_category" not in ctx["gold_interface"]  # human-owned: not the LLM's job
+        assert "nulls_status" in ctx["existing_rules"]
+    finally:
+        spark.catalog.dropTempView("bronze_agent")
+        spark.sql(f"DROP TABLE IF EXISTS {src}")
+
+
+@pytest.mark.parametrize("raw, regex", [
+    (r'{"regex": "#?(\d+)"}', r"#?(\d+)"),               # single-escaped regex (invalid JSON escape)
+    (r'{"regex": "\bdup\b"}', r"\bdup\b"),               # \b must stay a word boundary, never a backspace
+    (r'{"regex": "#?(\\d+)"}', r"#?(\d+)"),              # correctly double-escaped
+    (r'{"regex": "a\tb\n"}', r"a\tb\n"),                 # no control characters in params
+    (r'{"regex": "say \"hi\" é a\/b"}', 'say "hi" é a/b'),
+])
+def test_params_json_backslashes_are_literal(raw, regex):
+    p = D.from_draft(D.DQDraft(rules=[draft_rule(params_json=raw)], findings=[]))
+    assert p.rules[0].params["regex"] == regex
