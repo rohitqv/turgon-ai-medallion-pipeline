@@ -10,8 +10,8 @@ from test_run_pipeline import FIXTURE, _fresh
 
 
 @pytest.fixture(scope="module")
-def traced(tmp_path_factory, spark):
-    s, sp = _fresh(tmp_path_factory.mktemp("trace"))
+def traced(tmp_path_factory, spark, settings):
+    s, sp = _fresh(tmp_path_factory.mktemp("trace"), settings)
     assert main(s) == 0
     with open(FIXTURE / "data" / "raw" / "tickets.csv", newline="") as f:
         ordinal = {r["ticket_id"]: i for i, r in enumerate(csv.DictReader(f), start=1)}
