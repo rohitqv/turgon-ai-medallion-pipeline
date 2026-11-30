@@ -3,7 +3,7 @@ import csv
 import pytest
 
 from pipeline.run_pipeline import main
-from pipeline.trace import format_trace, trace_ticket
+from pipeline.common.trace import format_trace, trace_ticket
 from test_run_pipeline import FIXTURE, _fresh
 
 
@@ -67,7 +67,7 @@ def test_trace_duplicate_bronze_rows(spark, tmp_path):
         "_bronze_row_hash STRING, _rule_id STRING, _reason STRING, _run_id STRING",
     ).write.format("delta").saveAsTable("silver.dupsrc_quarantine")
     import dataclasses
-    from pipeline.settings import get_settings
+    from pipeline.common.settings import get_settings
     s = dataclasses.replace(get_settings(), config_dir=cfg)
     try:
         r = trace_ticket(spark, "A1", settings=s)
@@ -109,7 +109,7 @@ def test_trace_identical_duplicates_by_record_not_hash(spark, tmp_path):
         "_bronze_row_hash STRING, _source_file STRING, _source_row STRING, _rule_id STRING, _reason STRING, _run_id STRING",
     ).write.format("delta").saveAsTable("silver.idsrc_quarantine")
     import dataclasses
-    from pipeline.settings import get_settings
+    from pipeline.common.settings import get_settings
     s = dataclasses.replace(get_settings(), config_dir=cfg)
     try:
         r = trace_ticket(spark, "A1", settings=s)

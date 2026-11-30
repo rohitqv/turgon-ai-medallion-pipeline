@@ -5,7 +5,7 @@ import pytest
 from pyspark.sql.types import StringType
 
 from pipeline.bronze import ingest
-from pipeline.meta import ensure_meta_tables
+from pipeline.common.meta import ensure_meta_tables
 
 FIX = Path(__file__).parent / "fixtures" / "bronze"
 

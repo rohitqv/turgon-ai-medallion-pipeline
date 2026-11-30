@@ -333,7 +333,7 @@ def test_unexpected_guard_exception_becomes_value_free_error(monkeypatch):
 def test_substitution_toggle_shares_one_lock():
     import agents.tools as T
     import pipeline.gold as PG
-    import pipeline.spark as PS
+    import pipeline.common.spark as PS
     assert T.no_variable_substitution is PS.no_variable_substitution is PG.no_variable_substitution
 
 
@@ -547,7 +547,7 @@ def test_render_lists_collisions(tmp_dbt):
 # ---- plumbing ----
 
 def test_lazy_spark_not_started_by_spec_promote_render(tmp_dbt, monkeypatch):
-    import pipeline.spark as S
+    import pipeline.common.spark as S
 
     def boom(*a, **k):
         raise AssertionError("Spark started")

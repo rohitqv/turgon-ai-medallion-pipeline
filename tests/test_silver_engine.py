@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from pipeline.meta import table_version
+from pipeline.common.meta import table_version
 from pipeline.silver.contracts import RuleSet, load_contract, load_rules
 from pipeline.silver.engine import CircuitBreakerTripped, RowConservationError, build_silver, effective_rules
 from pipeline.silver.enrich import SeedMissingError, entity_values

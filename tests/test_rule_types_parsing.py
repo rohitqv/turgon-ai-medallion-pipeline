@@ -13,7 +13,7 @@ from pipeline.silver.rule_types import (
     NullTokensParams,
     RuleContext,
 )
-from pipeline.text import normalized_hash_col, template_col
+from pipeline.common.text import normalized_hash_col, template_col
 
 FIXTURE = Path(__file__).parent / "fixtures" / "adversarial.csv"
 CTX = RuleContext(run_date=date(2026, 11, 29))

@@ -159,7 +159,7 @@ def test_promote_creates_missing_file(cfg_settings):
 
 
 def test_lazy_spark_not_started_by_spec_or_promote(cfg_settings, monkeypatch):
-    import pipeline.spark as ps
+    import pipeline.common.spark as ps
 
     def boom(*a, **k):
         raise AssertionError("Spark started")

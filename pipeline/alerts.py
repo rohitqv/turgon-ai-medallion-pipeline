@@ -120,7 +120,7 @@ def evaluate(current: RunStats, previous: RunStats | None, thresholds: dict) -> 
 def persist(spark: SparkSession, run_id: str, alerts: list[Alert]) -> None:
     if not alerts:
         return
-    from pipeline.meta import ensure_meta_tables
+    from pipeline.common.meta import ensure_meta_tables
 
     ensure_meta_tables(spark)
     rows = [

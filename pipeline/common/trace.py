@@ -8,10 +8,10 @@ from typing import Literal
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
-from pipeline.meta import table_version
-from pipeline.settings import Settings, get_settings
+from pipeline.common.meta import table_version
+from pipeline.common.settings import Settings, get_settings
 from pipeline.silver.contracts import ContractError, load_contract
-from pipeline.spark import get_spark
+from pipeline.common.spark import get_spark
 
 Status = Literal["silver", "quarantined", "not_found"]
 
@@ -144,7 +144,7 @@ def format_trace(r: TraceReport) -> str:
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 1:
-        print("usage: python -m pipeline.trace <key value>", file=sys.stderr)
+        print("usage: python -m pipeline.common.trace <key value>", file=sys.stderr)
         return 2
     settings = get_settings()
     try:

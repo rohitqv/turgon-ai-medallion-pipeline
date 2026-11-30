@@ -194,7 +194,7 @@ def test_validator_reads_view_fail_closed(spark, cfg_settings, spec):
 
 
 def test_lazy_spark_not_started_by_spec_or_promote(cfg_settings, monkeypatch):
-    import pipeline.spark as ps
+    import pipeline.common.spark as ps
 
     def boom(*a, **k):
         raise AssertionError("Spark started")

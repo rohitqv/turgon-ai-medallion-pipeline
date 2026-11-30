@@ -3,7 +3,7 @@ import uuid
 
 import pytest
 
-from pipeline.meta import (
+from pipeline.common.meta import (
     RunLog,
     ensure_meta_tables,
     last_run_stats,

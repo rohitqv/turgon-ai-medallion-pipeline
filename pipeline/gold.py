@@ -6,8 +6,8 @@ from dataclasses import dataclass, field
 from dbt.cli.main import dbtRunner
 from pyspark.sql import SparkSession
 
-from pipeline.settings import Settings
-from pipeline.spark import no_variable_substitution
+from pipeline.common.settings import Settings
+from pipeline.common.spark import no_variable_substitution
 
 
 @dataclass
@@ -43,8 +43,8 @@ def run_dbt(spark: SparkSession, settings: Settings, args: list[str]) -> DbtRunR
 if __name__ == "__main__":  # `make docs`: generate then serve dbt docs on :8080
     import sys
 
-    from pipeline.settings import get_settings
-    from pipeline.spark import get_spark
+    from pipeline.common.settings import get_settings
+    from pipeline.common.spark import get_spark
 
     if sys.argv[1:] != ["docs"]:
         raise SystemExit("usage: python -m pipeline.gold docs")

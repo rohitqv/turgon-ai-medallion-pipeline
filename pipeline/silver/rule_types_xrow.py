@@ -9,7 +9,7 @@ from pyspark.sql import functions as F
 
 from pipeline.silver.contracts import Rule
 from pipeline.silver.rule_types import RuleContext, RuleOutput, StrictParams, emit, register
-from pipeline.text import normalize_text_col
+from pipeline.common.text import normalize_text_col
 
 
 class DedupParams(StrictParams):

@@ -3,7 +3,7 @@ import uuid
 import pytest
 
 from pipeline.alerts import Alert, RunStats, evaluate, format_summary, load_thresholds, persist
-from pipeline.meta import ensure_meta_tables
+from pipeline.common.meta import ensure_meta_tables
 
 TH = {
     "quarantine_rate_fail": 0.05,

@@ -30,7 +30,7 @@ class _FakeBuilder:
 
 
 def _conf_for(monkeypatch, settings, **kw):
-    import pipeline.spark as ps
+    import pipeline.common.spark as ps
 
     fake = _FakeBuilder()
     monkeypatch.setattr(ps.SparkSession, "builder", fake, raising=False)

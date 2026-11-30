@@ -41,7 +41,7 @@ from agents.render import load_prompt, render
 from pipeline.silver.contracts import SchemaContract, load_contract
 from pipeline.silver.engine import resolve_aliases
 from pipeline.silver.enrich import entity_values
-from pipeline.text import normalize_text_col, normalized_hash_col, template_col
+from pipeline.common.text import normalize_text_col, normalized_hash_col, template_col
 
 log = logging.getLogger(__name__)
 
@@ -539,8 +539,8 @@ def export_seeds(conn, seeds_dir: Path) -> None:
 # -- minimal CLI (Task 20 builds the unified agents CLI) ------------------------------------
 def main(argv: list[str] | None = None) -> int:
     from agents.llm import LLM
-    from pipeline.settings import get_settings
-    from pipeline.spark import LazySpark
+    from pipeline.common.settings import get_settings
+    from pipeline.common.spark import LazySpark
 
     ap = argparse.ArgumentParser(prog="agents.classify_agent")
     sub = ap.add_subparsers(dest="cmd", required=True)

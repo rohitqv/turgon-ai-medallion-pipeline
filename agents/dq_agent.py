@@ -22,11 +22,11 @@ from agents.profiler import masked_bronze, profile, resolve_pii
 from agents.registry import register
 from agents.tools import CannotDryRun, ToolGuardError, _view, make_tools, rule_stats
 from pipeline.alerts import load_thresholds
-from pipeline.settings import Settings
+from pipeline.common.settings import Settings
 from pipeline.silver.contracts import ContractError, Rule, RuleSet, _referenced, load_contract, load_rules, save_rules
 from pipeline.silver.interface import ALL_PROVIDERS, describe_interface, interface_errors, interface_path, load_gold_interface
 from pipeline.silver.rule_types import RULE_TYPES
-from pipeline.spark import LazySpark
+from pipeline.common.spark import LazySpark
 
 BRONZE_TABLE = "bronze.tickets"
 CONTRACT_FILE = "silver_schema.yml"

@@ -9,7 +9,7 @@ from pathlib import Path
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from pipeline.meta import ensure_meta_tables
+from pipeline.common.meta import ensure_meta_tables
 from pipeline.silver.contracts import Rule, RuleSet, SchemaContract
 from pipeline.silver.defaults import DEFAULT_RULES_BY_SEMANTIC_TYPE, rule_targets
 from pipeline.silver.enrich import check_seeds, entity_values, join_enrichments, load_seeds

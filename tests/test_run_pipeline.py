@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 
 from pipeline.run_pipeline import main
-from pipeline.settings import get_settings
-from pipeline.spark import get_spark
+from pipeline.common.settings import get_settings
+from pipeline.common.spark import get_spark
 
 FIXTURE = Path(__file__).parent / "fixtures" / "e2e"
 HEADER = "ticket_id,created_at,resolved_at,category,priority,status,building,description,submitted_by,assigned_to,resolution_notes,cost,sla_hours"

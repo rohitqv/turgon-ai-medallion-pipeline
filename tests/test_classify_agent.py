@@ -13,7 +13,7 @@ from agents import classify_agent as C
 from agents import state_db
 from agents.llm import LLM
 from pipeline.silver.contracts import ColumnSpec, EnrichmentSpec, SchemaContract, save_contract
-from pipeline.text import normalize_python
+from pipeline.common.text import normalize_python
 from snapshot import assert_snapshot
 
 SRC = "bronze.tickets"

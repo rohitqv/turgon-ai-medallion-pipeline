@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from pipeline.settings import Settings, get_settings
-from pipeline.spark import get_spark
+from pipeline.common.settings import Settings, get_settings
+from pipeline.common.spark import get_spark
 
 
 @pytest.fixture(scope="session")

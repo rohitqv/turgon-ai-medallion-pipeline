@@ -20,8 +20,8 @@ from pathlib import Path
 from agents import classify_agent, state_db
 from agents.graph import _cap, run_agent
 from agents.registry import AGENT_SPECS
-from pipeline.settings import Settings, get_settings
-from pipeline.spark import LazySpark
+from pipeline.common.settings import Settings, get_settings
+from pipeline.common.spark import LazySpark
 
 MISSING_KEY = "OPENAI_API_KEY not set — agents need it; the pipeline (make run) does not."
 SEQUENCE = ("schema", "dq", "classify", "gold")
