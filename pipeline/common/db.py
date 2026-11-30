@@ -8,6 +8,8 @@ from __future__ import annotations
 import psycopg2
 from psycopg2 import sql
 
+from pyspark.sql import DataFrame, SparkSession
+
 from pipeline.common.settings import Settings
 
 ROLES = ("pipeline", "dbt_gold", "dbt_proposal")
@@ -82,3 +84,112 @@ def reset_schema(settings: Settings, schema: str) -> None:
             _apply_grants(cur)
     finally:
         conn.close()
+
+
+def jdbc_url(settings: Settings) -> str:
+    pg = settings.pg
+    return f"jdbc:postgresql://{pg.host}:{pg.port}/{pg.db}"
+
+
+def _jdbc_props(settings: Settings, role: str) -> dict[str, str]:
+    return {"user": role, "password": settings.pg.passwords[role], "driver": "org.postgresql.Driver"}
+
+
+def write_tables_atomic(
+    spark: SparkSession,
+    settings: Settings,
+    schema: str,
+    frames: dict[str, DataFrame],
+    comments: dict[str, dict[str, str]] | None = None,
+) -> None:
+    """Write each frame to `<schema>.<t>__staging` over JDBC as `pipeline`, then swap all of them
+    into place (drop + rename + column comments) in one transaction. On failure the staging
+    tables are dropped and the live tables are untouched."""
+    comments = comments or {}
+    props = _jdbc_props(settings, "pipeline")
+    staged: list[str] = []
+    conn = None
+    try:
+        for name, df in frames.items():
+            staged.append(name)
+            df.write.mode("overwrite").jdbc(jdbc_url(settings), f"{schema}.{name}__staging", properties=props)
+        conn = connect(settings, "pipeline")
+        with conn, conn.cursor() as cur:
+            for name in frames:
+                live = sql.Identifier(schema, name)
+                cur.execute(sql.SQL("drop table if exists {}").format(live))
+                cur.execute(
+                    sql.SQL("alter table {} rename to {}").format(
+                        sql.Identifier(schema, f"{name}__staging"), sql.Identifier(name)
+                    )
+                )
+                for col, text in comments.get(name, {}).items():
+                    cur.execute(
+                        sql.SQL("comment on column {}.{} is {}").format(
+                            live, sql.Identifier(col), sql.Literal(text)
+                        )
+                    )
+        staged = []
+    finally:
+        if conn is not None:
+            conn.close()
+        if staged:
+            _drop_staging(settings, schema, staged)
+
+
+def _drop_staging(settings: Settings, schema: str, names: list[str]) -> None:
+    conn = connect(settings, "pipeline")
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
+            for name in names:
+                cur.execute(
+                    sql.SQL("drop table if exists {}").format(sql.Identifier(schema, f"{name}__staging"))
+                )
+    finally:
+        conn.close()
+
+
+def read_table(
+    spark: SparkSession, settings: Settings, schema: str, table: str, role: str = "pipeline"
+) -> DataFrame:
+    return spark.read.jdbc(jdbc_url(settings), f"{schema}.{table}", properties=_jdbc_props(settings, role))
+
+
+def _query(settings: Settings, query: sql.Composable, params: tuple) -> list[tuple]:
+    conn = connect(settings)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(query, params)
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def list_tables(settings: Settings, schema: str) -> list[str]:
+    rows = _query(
+        settings,
+        sql.SQL("select table_name from information_schema.tables "
+                "where table_schema = %s and table_type = 'BASE TABLE' order by table_name"),
+        (schema,),
+    )
+    return [r[0] for r in rows]
+
+
+def columns(settings: Settings, schema: str, table: str) -> list[tuple[str, str]]:
+    rows = _query(
+        settings,
+        sql.SQL("select column_name, data_type from information_schema.columns "
+                "where table_schema = %s and table_name = %s order by ordinal_position"),
+        (schema, table),
+    )
+    return [(r[0], r[1]) for r in rows]
+
+
+def table_oid(settings: Settings, schema: str, table: str) -> int | None:
+    rows = _query(
+        settings,
+        sql.SQL("select to_regclass(format('%%I.%%I', %s::text, %s::text))::oid"),
+        (schema, table),
+    )
+    return rows[0][0]

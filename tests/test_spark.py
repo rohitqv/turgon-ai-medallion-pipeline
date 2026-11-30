@@ -34,7 +34,7 @@ def _conf_for(monkeypatch, settings, **kw):
 
     fake = _FakeBuilder()
     monkeypatch.setattr(ps.SparkSession, "builder", fake, raising=False)
-    monkeypatch.setattr(ps, "configure_spark_with_delta_pip", lambda b: b)
+    monkeypatch.setattr(ps, "configure_spark_with_delta_pip", lambda b, **kw: b)
     ps.get_spark(settings, **kw)
     return fake.conf
 
