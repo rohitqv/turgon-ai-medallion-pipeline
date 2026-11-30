@@ -45,11 +45,36 @@ def test_dbt_gold_cannot_write_silver(settings):
         run(settings, "dbt_gold", "create table silver.x (a int)")
 
 
-def test_dbt_roles_read_silver_tables_created_later(settings):
+def test_dbt_gold_reads_silver_tables_created_later(settings):
     run(settings, "pipeline", "create table silver.later (a int)")
     run(settings, "pipeline", "insert into silver.later values (1)")
-    for role in ("dbt_gold", "dbt_proposal"):
-        assert run(settings, role, "select count(*) from silver.later", fetch=True) == [(1,)]
+    assert run(settings, "dbt_gold", "select count(*) from silver.later", fetch=True) == [(1,)]
+
+
+def test_dbt_proposal_gets_no_table_level_silver_select(settings):
+    """dbt_proposal reads silver only through column grants applied by the swap (non-PII columns)."""
+    run(settings, "pipeline", "create table silver.later_p (a int)")
+    with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+        run(settings, "dbt_proposal", "select count(*) from silver.later_p")
+
+
+def test_bootstrap_revokes_old_table_level_silver_select(settings):
+    """A database bootstrapped by an earlier version (table-level grant + default privilege) converges."""
+    run(settings, "pipeline", "create table silver.old_grant (a int, b int)")
+    run(settings, "admin", "grant select on silver.old_grant to dbt_proposal")
+    run(settings, "pipeline", "create table silver.col_grant (a int, b int)")
+    run(settings, "admin", "grant select (a) on silver.col_grant to dbt_proposal")
+    run(settings, "admin", "alter default privileges for role pipeline in schema silver "
+                           "grant select on tables to dbt_proposal")
+    bootstrap(settings)
+    bootstrap(settings)
+    with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+        run(settings, "dbt_proposal", "select count(*) from silver.old_grant")
+    assert run(settings, "dbt_proposal", "select a from silver.col_grant", fetch=True) == []  # column grant kept
+    run(settings, "pipeline", "create table silver.after_default (a int)")
+    with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+        run(settings, "dbt_proposal", "select count(*) from silver.after_default")
+    assert run(settings, "dbt_gold", "select count(*) from silver.old_grant", fetch=True) == [(0,)]
 
 
 def test_dbt_proposal_reads_gold(settings):

@@ -238,9 +238,17 @@ def build_silver(
         spark, settings, "silver",
         {contract.source: silver_df, f"{contract.source}_quarantine": q_df},
         comments={contract.source: comments},
+        column_grants={contract.source: {"dbt_proposal": proposal_columns(contract, silver_df.columns)}},
     )
     _write_tags(spark, contract, silver_t)
     return result
+
+
+def proposal_columns(contract: SchemaContract, columns: list[str]) -> list[str]:
+    """The silver columns the gold-proposal role may read: all but the contract's `sensitivity: pii`
+    columns (and their aliases). Quarantine gets no grant at all."""
+    pii = {n.lower() for c in contract.columns if c.sensitivity == "pii" for n in [c.name, *c.aliases]}
+    return [c for c in columns if c.lower() not in pii]
 
 
 def _write_tags(spark: SparkSession, contract: SchemaContract, table: str) -> None:

@@ -290,3 +290,25 @@ def test_alias_and_canonical_both_present_coalesce_per_row(spark, settings, cont
     df = spark.createDataFrame([("old", None), (None, "new")], f"`{spec.name}` STRING, `{alias}` STRING")
     out = [r[spec.name] for r in resolve_aliases(df, contract).collect()]
     assert out == ["old", "new"]
+
+
+def test_dbt_proposal_reads_only_non_pii_silver_columns(spark, settings, contract, ruleset):
+    import psycopg2.errors
+
+    cols = [c.model_copy(update={"sensitivity": "pii"}) if c.name == "description" else c for c in contract.columns]
+    tagged = contract.model_copy(update={"columns": cols})
+    _build(spark, settings, tagged, ruleset)
+
+    def as_proposal(stmt):
+        conn = connect(settings, "dbt_proposal")
+        try:
+            with conn.cursor() as cur:
+                cur.execute(stmt)
+                return cur.fetchall()
+        finally:
+            conn.close()
+
+    assert as_proposal(f"select ticket_id, cost, _run_id from {SILVER} where ticket_id = 'T-1'")
+    for stmt in (f"select description from {SILVER}", f"select t from {SILVER} t", f"select count(*) from {QUAR}"):
+        with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+            as_proposal(stmt)

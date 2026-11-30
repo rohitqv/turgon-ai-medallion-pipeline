@@ -1,7 +1,8 @@
 """Postgres access and least-privilege role bootstrap.
 
-Roles: `pipeline` owns silver; `dbt_gold` reads silver and owns gold; `dbt_proposal` reads
-silver and gold and owns gold_proposal (it cannot write gold). None is superuser.
+Roles: `pipeline` owns silver; `dbt_gold` reads silver and owns gold; `dbt_proposal` reads gold,
+only the non-PII silver columns (column grants re-applied by every silver swap, never a table-level
+grant, nothing in quarantine), and owns gold_proposal (it cannot write gold). None is superuser.
 """
 from __future__ import annotations
 
@@ -37,15 +38,27 @@ def _apply_grants(cur) -> None:
         )
     for stmt in (
         "grant usage on schema silver to dbt_gold, dbt_proposal",
-        "grant select on all tables in schema silver to dbt_gold, dbt_proposal",
-        "alter default privileges for role pipeline in schema silver "
-        "grant select on tables to dbt_gold, dbt_proposal",
+        "grant select on all tables in schema silver to dbt_gold",
+        "alter default privileges for role pipeline in schema silver grant select on tables to dbt_gold",
+        # dbt_proposal reads silver through column grants only (write_tables_atomic `column_grants`):
+        # whole-row tricks (`t`, `t.jsonb_agg`, any_value(t)) need every column, PII included.
+        # These revokes converge databases bootstrapped by earlier versions.
+        "alter default privileges for role pipeline in schema silver revoke select on tables from dbt_proposal",
         "grant usage on schema gold to dbt_proposal",
         "grant select on all tables in schema gold to dbt_proposal",
         "alter default privileges for role dbt_gold in schema gold "
         "grant select on tables to dbt_proposal",
     ):
         cur.execute(stmt)
+    # Revoke only TABLE-level grants (pg_class.relacl): a table-level revoke also drops the column
+    # grants, and the current ones must survive a re-bootstrap without a silver rebuild.
+    cur.execute(
+        "select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace "
+        "where n.nspname = 'silver' and exists (select 1 from aclexplode(c.relacl) a "
+        "where a.grantee = 'dbt_proposal'::regrole and a.privilege_type = 'SELECT')"
+    )
+    for (table,) in cur.fetchall():
+        cur.execute(sql.SQL("revoke select on {} from dbt_proposal").format(sql.Identifier("silver", table)))
 
 
 def bootstrap(settings: Settings) -> None:
@@ -101,11 +114,13 @@ def write_tables_atomic(
     schema: str,
     frames: dict[str, DataFrame],
     comments: dict[str, dict[str, str]] | None = None,
+    column_grants: dict[str, dict[str, list[str]]] | None = None,
 ) -> None:
     """Write each frame to `<schema>.<t>__staging` over JDBC as `pipeline`, then swap all of them
-    into place (drop + rename + column comments) in one transaction. On failure the staging
-    tables are dropped and the live tables are untouched."""
+    into place (drop + rename + column comments + column grants, table -> role -> columns) in one
+    transaction. On failure the staging tables are dropped and the live tables are untouched."""
     comments = comments or {}
+    column_grants = column_grants or {}
     props = _jdbc_props(settings, "pipeline")
     staged: list[str] = []
     conn = None
@@ -129,6 +144,13 @@ def write_tables_atomic(
                             live, sql.Identifier(col), sql.Literal(text)
                         )
                     )
+                for role, cols in column_grants.get(name, {}).items():
+                    if cols:
+                        cur.execute(
+                            sql.SQL("grant select ({}) on {} to {}").format(
+                                sql.SQL(", ").join(sql.Identifier(c) for c in cols), live, sql.Identifier(role)
+                            )
+                        )
         staged = []
     finally:
         if conn is not None:

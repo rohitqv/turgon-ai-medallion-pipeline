@@ -16,6 +16,6 @@ pipeline/
 
 **Storage:** bronze and run metadata (`meta.*`) live in Delta; silver and gold live in Postgres. dbt also runs standalone: `dbt build --project-dir pipeline/gold_dbt --profiles-dir pipeline/gold_dbt`.
 
-**Database roles:** `pipeline` owns silver; `dbt_gold` reads silver and owns gold; `dbt_proposal` reads silver and gold and owns `gold_proposal` (it cannot write gold); the gold agent uses it to validate proposals.
+**Database roles:** `pipeline` owns silver; `dbt_gold` reads silver and owns gold; `dbt_proposal` reads gold and only the non-PII columns of `silver.tickets` (column grants re-applied on every silver swap; nothing in quarantine) and owns `gold_proposal` (it cannot write gold); the gold agent uses it to validate proposals.
 
 Run the whole pipeline with `make run`, and the tests with `make test`.

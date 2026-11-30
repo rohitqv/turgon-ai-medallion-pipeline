@@ -11,8 +11,9 @@ PostgreSQL allow-list, checked both on the parsed node and on the name as writte
 parenthesis), never a server/file/config function, only plain cast types, no PII identifier. The
 AST is the authority; a few cheap text checks stay because they only ever add rejections.
 
-The validation build then runs as the least-privilege role `dbt_proposal` (reads silver and gold,
-owns only gold_proposal), so this guard is not the only line of defence, but it is the main one.
+The validation build then runs as the least-privilege role `dbt_proposal` (reads gold and only the
+non-PII silver columns, so any whole-row reference fails in the database; owns only gold_proposal),
+so this guard is not the only line of defence, but it is the main one.
 
 Messages carry names only (model, function, table placeholders), never data.
 """
@@ -46,6 +47,18 @@ _DENIED_FUNC = re.compile(
     r"(pg_|dblink|lo_|query_to_xml)\w*|current_setting|set_config"
     r"|row|row_to_json|to_jsonb?|jsonb?_build_\w+|hstore\w*|record_\w+|hash_record\w*|quote_\w+"
     r"|num_nonnulls|num_nulls|\w+_out")
+# `rel.name` where `name` is not a column is Postgres attribute notation for `name(rel)`, and that
+# includes aggregates (`t.jsonb_agg` = jsonb_agg(t)): the whole row, PII included, as one value.
+# The guard is handed no column list (only PII names), so it cannot tell a real column from a
+# function by lookup; it rejects every name that is a function taking a whole row: the allow-list,
+# the deny list, these families, and every PostgreSQL 16 catalog function callable with one
+# record/anyelement/"any" argument (enumerated from pg_proc). The database is the second barrier:
+# dbt_proposal holds SELECT only on the non-PII silver columns, so any whole-row use fails there.
+_ATTR_FUNC = re.compile(
+    r"jsonb?\w*|xml\w*|array_\w+|row_to_json|to_json\w*|string_agg|array_agg|hstore\w*|any_value"
+    r"|\w+_(out|send)|count|concat|cume_dist|dense_rank|first_value|last_value|lag|lead|mode"
+    r"|num_nonnulls|num_nulls|percent_rank|rank|hash_record\w*|record_\w+|quote_literal|quote_nullable"
+    r"|pg_\w+")
 # Operators sqlglot models as Func subclasses (`a ~ 'x'`, `a ^ b`): not calls, nothing to look up.
 _OPERATOR_FUNC_CLASSES = (exp.RegexpLike, exp.Pow)
 # Words written before `(` that are syntax, not function calls (`group by (`, `within group (`).
@@ -276,7 +289,8 @@ def _relation_names(root: exp.Expression) -> set[str]:
 
 def _whole_row_errors(root: exp.Expression) -> set[str]:
     """Postgres lets a relation name stand for its whole row (`t`, `cast(t as text)`, `(t).col`) and
-    calls single-argument functions in attribute notation (`t.to_jsonb` = `to_jsonb(t)`): both expose
+    calls single-argument functions and aggregates in attribute notation (`t.to_jsonb` = `to_jsonb(t)`,
+    `t.jsonb_agg` = `jsonb_agg(t)`): both expose
     every column, PII included, without naming it."""
     errs: set[str] = set()
     rels = _relation_names(root)
@@ -285,7 +299,7 @@ def _whole_row_errors(root: exp.Expression) -> set[str]:
             name = node.name.lower()
             if not node.table and name in rels:
                 errs.add("whole-row references are not allowed (name columns explicitly)")
-            if node.table and (name in GOLD_FUNCS or _DENIED_FUNC.fullmatch(name)):
+            if node.table and (name in GOLD_FUNCS or _DENIED_FUNC.fullmatch(name) or _ATTR_FUNC.fullmatch(name)):
                 errs.add("attribute-notation function calls on a row (t.func) are not allowed")
         if isinstance(node, exp.Dot) and not isinstance(node.this, (exp.Identifier, exp.Column, exp.Dot)):
             errs.add("field selection on a composite value ((x).field) is not allowed")

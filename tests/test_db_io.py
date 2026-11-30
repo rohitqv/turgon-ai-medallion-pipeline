@@ -80,3 +80,30 @@ def test_introspection(spark, settings):
     first = db.table_oid(settings, "silver", "intro")
     db.write_tables_atomic(spark, settings, "silver", {"intro": spark.range(1)})
     assert db.table_oid(settings, "silver", "intro") != first
+
+
+def _as(settings, role, stmt):
+    conn = db.connect(settings, role)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(stmt)
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def test_column_grants_limit_dbt_proposal_to_non_pii_columns(spark, settings):
+    import psycopg2.errors
+
+    df = spark.createDataFrame([("Open", "Jane")], "status string, submitted_by string")
+    for _ in range(2):  # the grant must survive (be re-applied by) every swap
+        db.write_tables_atomic(
+            spark, settings, "silver", {"cg": df, "cg_quarantine": df},
+            column_grants={"cg": {"dbt_proposal": ["status"]}},
+        )
+        assert _as(settings, "dbt_proposal", "select status from silver.cg") == [("Open",)]
+        for stmt in ("select submitted_by from silver.cg", "select t from silver.cg t",
+                     "select t.jsonb_agg from silver.cg t", "select count(*) from silver.cg_quarantine"):
+            with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+                _as(settings, "dbt_proposal", stmt)
+        assert _as(settings, "dbt_gold", "select submitted_by from silver.cg") == [("Jane",)]

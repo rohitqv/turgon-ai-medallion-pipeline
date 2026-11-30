@@ -309,6 +309,31 @@ def test_row_serialisers_denied_even_if_allow_listed(monkeypatch, name):
     assert any("is not allowed" in e for e in GG.sql_errors("m", f"select {name}(status) as v from {S}", [])), name
 
 
+ATTR_AGG = [  # Postgres reads `t.f` as `f(t)`, aggregates included: the whole row (PII too) as one value
+    f"select t.jsonb_agg as x from {S} t",
+    f"select t.json_agg as x from {S} t",
+    f"select t.json_agg_strict as x from {S} t",
+    f"select tickets.jsonb_agg from {S}",
+    f"select site, t.jsonb_agg as x from {S} t group by site",
+    f"select t.jsonb_agg_strict as x from {S} t",
+    f"select t.any_value as x from {S} t",  # PG16 any_value(anyelement) returns the row itself
+    f"select t.record_send as x from {S} t",  # binary row
+    f"select t.xmlagg as x from {S} t",
+    f"select t.array_to_json as x from {S} t",
+    f"with q as (select status, cost from {S}) select q.jsonb_agg as x from q",
+]
+
+
+@pytest.mark.parametrize("sql", ATTR_AGG)
+def test_guard_rejects_attribute_notation_aggregates(sql):
+    errs = GG.sql_errors("m", sql, G.pii_names(CONTRACT))
+    assert any("attribute-notation" in e for e in errs), (sql, errs)
+
+
+def test_guard_accepts_qualified_real_column():
+    assert GG.sql_errors("m", f"select t.status from {S} t", G.pii_names(CONTRACT)) == []
+
+
 def test_whole_row_check_does_not_reject_plain_columns():
     for sql in (f"select status, t.cost, lower(building) as building from {S} t",
                 f"with q as (select status from {S}) select q.status, count(*) as n from q group by q.status"):
@@ -759,3 +784,25 @@ def test_domain_md_has_headings_only():
     from pathlib import Path
     text = (Path(G.__file__).resolve().parents[1] / "config" / "domain.md").read_text()
     assert "## Users" in text and "## Decisions" in text
+
+
+def test_database_blocks_whole_row_proposal_even_if_guard_misses(silver, cfg_settings, monkeypatch):
+    """Defence in depth: with the static guard switched off, the F1 payload (every silver column,
+    PII included, as JSON under an innocent name) still fails, because dbt_proposal holds SELECT
+    only on the non-PII silver columns."""
+    monkeypatch.setattr(G, "sql_errors", lambda *a, **k: [])
+    seen = []
+    real = G.run_dbt
+
+    def spy(*a, **k):
+        res = real(*a, **k)
+        seen.append(res)
+        return res
+    monkeypatch.setattr(G, "run_dbt", spy)
+    sneaky = model("mart_row_dump", "select t.jsonb_agg as x from {{ source('silver','tickets') }} t")
+    assert G.static_errors(prop(sneaky), CONTRACT) == []  # the guard is really bypassed
+    errs = G.validate_proposal(prop(sneaky), cfg_settings)
+    assert any("mart_row_dump" in e for e in errs), errs
+    assert seen and not seen[-1].success
+    assert any("permission denied" in f.lower() for f in seen[-1].failures), seen[-1].failures
+    assert list_tables(cfg_settings, "gold_proposal") == []

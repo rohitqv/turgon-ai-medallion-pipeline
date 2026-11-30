@@ -41,6 +41,8 @@ SILVER_SCHEMA = T.StructType(
     ]
 )
 
+FIXTURE_PII = ("assigned_to", "submitted_by")  # tagged `sensitivity: pii` in config/silver_schema.yml
+
 C0 = dt(2024, 3, 1, 8, 0, 0)
 
 
@@ -83,4 +85,7 @@ def write_fixture_silver(spark, settings) -> None:
 
     df = spark.createDataFrame([[r.get(f.name) for f in SILVER_SCHEMA] for r in ROWS], SILVER_SCHEMA)
     empty = spark.createDataFrame([], SILVER_SCHEMA)
-    write_tables_atomic(spark, settings, "silver", {"tickets": df, "tickets_quarantine": empty})
+    # as build_silver does: dbt_proposal reads every column but the contract's pii ones
+    granted = [c for c in df.columns if c not in FIXTURE_PII]
+    write_tables_atomic(spark, settings, "silver", {"tickets": df, "tickets_quarantine": empty},
+                        column_grants={"tickets": {"dbt_proposal": granted}})
