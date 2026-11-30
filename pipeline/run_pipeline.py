@@ -22,6 +22,7 @@ from pipeline.silver.contracts import ContractError, SchemaContract, load_contra
 from pipeline.silver.drift import check_drift
 from pipeline.silver.engine import CircuitBreakerTripped, RowConservationError, SilverResult, build_silver
 from pipeline.silver.enrich import SeedMissingError
+from pipeline.silver.interface import ALL_PROVIDERS, interface_errors, interface_path, load_gold_interface
 from pipeline.spark import get_spark
 
 log = logging.getLogger("pipeline")
@@ -129,8 +130,13 @@ def main(settings: Settings | None = None) -> int:
         contract = load_contract(cfg / "silver_schema.yml")
         rules = load_rules(cfg / "silver_rules.yml", contract)
         thresholds = load_thresholds(cfg / "thresholds.yml")
+        # gold's declared silver interface: fail here, not in dbt after silver was rewritten
+        interface = interface_errors(load_gold_interface(interface_path(settings)), contract, rules.rules, ALL_PROVIDERS)
     except (ContractError, ValueError, OSError) as e:
         log.error("config error: %s", " ".join(str(e).split()))
+        return 1
+    if interface:
+        log.error("config error: %s", "; ".join(interface))
         return 1
 
     spark = get_spark(settings)

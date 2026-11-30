@@ -148,3 +148,29 @@ def test_contract_error_exit_1_before_spark(tmp_path, caplog):
     (s.config_dir / "silver_schema.yml").write_text("version: 1\n")
     assert main(s) == 1
     assert "config error" in caplog.text
+
+
+# -- gold interface preflight -----------------------------------------------------------------
+import yaml
+
+from pipeline import run_pipeline
+from pipeline.silver.interface import interface_path, load_gold_interface
+
+
+def drop_rule(path: Path, rule_id: str) -> None:
+    data = yaml.safe_load(path.read_text())
+    data["rules"] = [r for r in data["rules"] if r["id"] != rule_id]
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+
+
+def test_interface_violation_exit_1_before_spark(tmp_path, caplog, monkeypatch):
+    s = _project(tmp_path)
+    drop_rule(s.config_dir / "silver_rules.yml", "resolved_order")
+    monkeypatch.setattr(run_pipeline, "get_spark", lambda *a, **k: pytest.fail("spark started"))
+    assert main(s) == 1
+    assert "config error: gold needs silver column 'date_order_flag'" in caplog.text
+
+
+def test_silver_has_every_interface_column(run1):  # proves the static model matches the engine
+    cols = set(run1["spark"].table("silver.tickets").columns)
+    assert {r.name for r in load_gold_interface(interface_path(run1["settings"]))} <= cols
