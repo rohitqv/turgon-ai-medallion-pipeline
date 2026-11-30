@@ -1,0 +1,209 @@
+rules:
+- id: required_ticket_id
+  type: key
+  columns:
+  - ticket_id
+  params:
+    column: ticket_id
+  action: quarantine
+  observed: 22
+  why: 'The dry run affected 22 rows: 8 SQL NULLs and 14 profiled null-token occurrences
+    in ticket_id. These rows lack the required key. This rule does not impose a format
+    on non-null identifiers. Together with parse_created_at, the summed quarantine
+    impact is 40 of 10,280 rows (0.39%), below the 5% breaker. Proposed by dq_agent.'
+  proposed_by: dq_agent
+- id: parse_created_at
+  type: parse_timestamp
+  columns:
+  - created_at
+  params:
+    formats:
+    - yyyy-MM-dd'T'HH:mm:ss
+    - yyyy-MM-dd HH:mm:ss
+    - yyyy-MM-dd
+    - MM/dd/yyyy hh:mm a
+    - MM/dd/yyyy
+    - dd-MMM-yyyy HH:mm
+    - MM-dd-yyyy HH:mm:ss
+    epoch: true
+    excel_serial: true
+  action: quarantine
+  observed: 18
+  why: The dry run affected 18 rows with invalid created_at values. A valid opening
+    timestamp is required by the contract. The dry run does not establish coverage
+    of the 7 SQL NULLs, so required-field enforcement remains incomplete. The two
+    tested quarantine rules sum to 40 of 10,280 rows (0.39%). Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: validate_sla_hours
+  type: range
+  columns:
+  - sla_hours
+  params:
+    min: 0
+    sentinels:
+    - 999
+  action: flag
+  flag: sla_hours_review
+  observed: 566
+  why: The dry run affected 566 rows, matching 557 occurrences of a suspected sentinel
+    and 9 negative durations in sla_hours. Flag rather than overwrite until the sentinel
+    meaning is confirmed; the rule preserves zero-hour values. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: parse_ticket_cost
+  type: parse_money
+  columns:
+  - cost
+  params:
+    allow_negative: false
+  action: nullify
+  observed: 3513
+  why: The dry run reported 3,513 affected rows for cost, but its examples include
+    parseable values with no error reason, so this is not a verified count of values
+    to nullify. The profile shows 195 negative sentinel-like entries and 12 malformed
+    entries outside the listed null tokens. Before approval, verify that valid parsed
+    amounts, including zero, are retained and that negative costs cannot represent
+    legitimate adjustments. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: test_building_record
+  type: test_record
+  columns:
+  - building
+  params:
+    columns:
+    - building
+  action: flag
+  flag: building_flag
+  observed: 0
+  why: This defensive guard matched 0 rows in the dry run. It flags future building
+    values that match the catalog's test-record patterns rather than excluding tickets
+    automatically. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: terminal_resolution_required
+  type: conditional_presence
+  columns:
+  - status
+  - resolved_at
+  params:
+    if_column: status
+    in_values:
+    - Closed
+    - Resolved
+    then_column: resolved_at
+    expect: present
+    flag_column: resolution_presence_flag
+    flag_value: terminal_missing_resolution
+  action: flag
+  flag: resolution_presence_flag
+  observed: 100
+  why: Both the dry run and the SQL presence check identified 100 rows with terminal
+    status and missing or placeholder resolved_at. Flag for review rather than inventing
+    a timestamp or changing status. This test establishes presence, not parse validity.
+    Proposed by dq_agent.
+  proposed_by: dq_agent
+findings:
+- title: Missing ticket identifiers
+  level: column
+  evidence: The ticket_id key dry run found 22 affected rows, consistent with 8 SQL
+    NULLs and 14 profiled null-token occurrences.
+  observed: 22
+- title: Ticket identifiers outside the dominant format
+  level: column
+  evidence: SQL found 4 numeric-only ticket_id values. The supplied contract does
+    not establish that the dominant prefixed format is mandatory.
+  observed: 4
+- title: Invalid creation timestamps
+  level: column
+  evidence: The created_at parser dry run affected 18 rows. The profile shows 8 occurrences
+    of a date-shaped sentinel within the malformed input population.
+  observed: 18
+- title: Missing creation timestamps
+  level: column
+  evidence: SQL found 7 actual NULLs in required created_at. The profile separately
+    estimates 5 null-token occurrences from its rounded rate. The timestamp parser
+    dry run did not establish required-field coverage for these rows.
+  observed: 7
+- title: Resolution timestamp placeholders
+  level: column
+  evidence: The resolved_at profile shows 16 occurrences of a placeholder. Other non-date
+    shapes also appear, but no parser dry run established the total invalid count.
+  observed: 16
+- title: Cost null tokens
+  level: column
+  evidence: The displayed cost frequencies account for 984 null-token occurrences,
+    separate from actual NULLs.
+  observed: 984
+- title: Negative cost entries
+  level: column
+  evidence: The cost profile shows 195 rows across two negative sentinel-like values.
+    Confirm whether either can represent a legitimate accounting adjustment before
+    approving nullification.
+  observed: 195
+- title: Malformed cost entries
+  level: column
+  evidence: The cost profile shows 12 occurrences of a nonnumeric error marker distinct
+    from the listed null-token entries.
+  observed: 12
+- title: SLA null tokens
+  level: column
+  evidence: Two displayed null-token frequencies in sla_hours account for 1,046 rows.
+  observed: 1046
+- title: SLA sentinel and negative duration
+  level: column
+  evidence: 'The sla_hours range dry run confirmed 566 affected rows: 557 suspected
+    sentinel occurrences and 9 negative durations. The 484 zero-duration rows are
+    not flagged by this rule.'
+  observed: 566
+- title: Priority abbreviation and case variants
+  level: column
+  evidence: SQL matched 2,668 rows across four normalized abbreviations in priority.
+    The profile also shows case variants. The full vocabulary and alias mapping were
+    not validated.
+  observed: 2668
+- title: Category case variants
+  level: column
+  evidence: Three visible pairs of category labels that differ only in letter case
+    account for 1,308 rows. This counts all members of those pairs, not just rows
+    that would change. Punctuation variants and possible synonyms need taxonomy review.
+  observed: 1308
+- title: Status null tokens
+  level: column
+  evidence: The status profile accounts for 14 null-token occurrences, separate from
+    actual NULLs.
+  observed: 14
+- title: Building test-pattern check
+  level: column
+  evidence: The defensive building test-record matcher affected 0 rows in the dry
+    run. This does not establish the absence of test records in other columns.
+  observed: 0
+- title: Terminal tickets missing a resolution timestamp
+  level: cross_column
+  evidence: SQL and the conditional-presence dry run each found 100 rows with terminal
+    status and missing or placeholder resolved_at.
+  observed: 100
+- title: Active tickets with populated resolution timestamps
+  level: cross_column
+  evidence: SQL found 2,127 rows with active status and populated resolved_at after
+    excluding checked placeholders. Reopened tickets may legitimately retain this
+    timestamp. The query that included the resolved_at versus created_at ordering
+    check failed, so no reversal count was established.
+  observed: 2127
+- title: Duplicate-ticket references need verification
+  level: cross_row
+  evidence: The masked resolution_notes SQL scan found an estimated 823 reference
+    candidates; the narrower profile template counted 821. The self-join query failed,
+    so target existence, self-references, and corroboration by building, category,
+    or created_at were not measured. Do not treat these references as confirmed duplicates.
+  observed: 823
+- title: Completion notes on active tickets
+  level: cross_row
+  evidence: 'SQL found an estimated 2,644 rows with active status and completion-like
+    opening language in masked resolution_notes. These are review candidates, not
+    proven contradictions: notes may describe earlier or partial work.'
+  observed: 2644
+- title: No repeated ticket keys after null-token handling
+  level: cross_row
+  evidence: The profile reports 0 duplicate ticket_id rows after null-token handling
+    and separately reports 198 near-duplicate groups without a member-row count. Repeated
+    templates and candidate groups do not justify dropping records.
+  observed: 0
+replaces_existing_rules: []

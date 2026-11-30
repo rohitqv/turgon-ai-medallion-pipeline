@@ -1,0 +1,125 @@
+# mode: initial
+version: 1
+source: tickets
+key: ticket_id
+columns:
+- name: ticket_id
+  aliases: []
+  type: string
+  semantic_type: identifier
+  formats: []
+  sensitivity: none
+  required: true
+  description: Support-ticket key. Reject rows with a missing key after null-token
+    normalization.
+- name: created_at
+  aliases: []
+  type: timestamp
+  semantic_type: timestamp
+  formats:
+  - yyyy-MM-dd'T'HH:mm:ss
+  - yyyy-MM-dd HH:mm:ss
+  - yyyy-MM-dd
+  - MM/dd/yyyy hh:mm a
+  - MM/dd/yyyy
+  - dd-MMM-yyyy HH:mm
+  - MM-dd-yyyy HH:mm:ss
+  sensitivity: none
+  required: true
+  description: When the ticket was opened. Reject rows without a valid creation timestamp.
+- name: resolved_at
+  aliases: []
+  type: timestamp
+  semantic_type: timestamp
+  formats:
+  - yyyy-MM-dd'T'HH:mm:ss
+  - yyyy-MM-dd HH:mm:ss
+  - yyyy-MM-dd
+  - MM/dd/yyyy hh:mm a
+  - MM/dd/yyyy
+  - dd-MMM-yyyy HH:mm
+  - MM-dd-yyyy HH:mm:ss
+  sensitivity: none
+  required: false
+  description: When the ticket was resolved, if recorded.
+- name: category
+  aliases: []
+  type: string
+  semantic_type: enum
+  formats: []
+  sensitivity: none
+  required: false
+  description: Source issue-category label.
+- name: priority
+  aliases: []
+  type: string
+  semantic_type: enum
+  formats: []
+  sensitivity: none
+  required: false
+  description: Source urgency label.
+- name: status
+  aliases: []
+  type: string
+  semantic_type: enum
+  formats: []
+  sensitivity: none
+  required: false
+  description: Ticket workflow state.
+- name: building
+  aliases: []
+  type: string
+  semantic_type: location
+  formats: []
+  sensitivity: none
+  required: false
+  description: Facility, site, or floor associated with the ticket.
+- name: description
+  aliases: []
+  type: string
+  semantic_type: free_text
+  formats: []
+  sensitivity: may_contain_pii
+  required: false
+  description: Narrative describing the reported issue.
+- name: submitted_by
+  aliases: []
+  type: string
+  semantic_type: identifier
+  formats: []
+  sensitivity: pii
+  required: false
+  description: Opaque masked token identifying the submitter.
+- name: assigned_to
+  aliases: []
+  type: string
+  semantic_type: identifier
+  formats: []
+  sensitivity: pii
+  required: false
+  description: Opaque assignee value that may identify a person, team, or vendor.
+- name: resolution_notes
+  aliases: []
+  type: string
+  semantic_type: free_text
+  formats: []
+  sensitivity: may_contain_pii
+  required: false
+  description: Narrative describing the work performed or the ticket outcome.
+- name: cost
+  aliases: []
+  type: double
+  semantic_type: money
+  formats: []
+  sensitivity: financial
+  required: false
+  description: Recorded monetary cost, if available.
+- name: sla_hours
+  aliases: []
+  type: int
+  semantic_type: duration_hours
+  formats: []
+  sensitivity: none
+  required: false
+  description: Service-level target in whole hours, if recorded.
+enrichments: []
