@@ -1,0 +1,2 @@
+task,key,text,proposed,confidence,current,reason,decision
+description,1178db88f7e1b1a8a6e7ef332b590d39696411ee1a95190d07ea9e791a9699dd,alarm going off HQ Floor 2 no apparent reason,"{""inferred_category"": ""Fire And Life Safety"", ""location_area"": ""HQ"", ""location_floor"": ""2"", ""urgency_signal"": ""high""}",0.78,,confidence below 0.9,approve
