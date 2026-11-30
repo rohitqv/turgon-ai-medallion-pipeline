@@ -57,9 +57,16 @@ def test_dbt_proposal_reads_gold(settings):
     assert run(settings, "dbt_proposal", "select count(*) from gold.g", fetch=True) == [(0,)]
 
 
-def test_dbt_roles_can_create_schema_if_not_exists(settings):
-    run(settings, "dbt_gold", "create schema if not exists gold")
-    run(settings, "dbt_proposal", "create schema if not exists gold_proposal")
+@pytest.mark.parametrize("role", ["dbt_gold", "dbt_proposal"])
+def test_dbt_roles_cannot_create_schemas(settings, role):
+    with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+        run(settings, role, f"create schema x_{role}")
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_roles_search_path_pinned(settings, role):
+    rows = run(settings, "admin", "select rolconfig from pg_roles where rolname=%s", (role,), fetch=True)
+    assert "search_path=public" in rows[0][0]
 
 
 def test_reset_schema_empties_and_keeps_owner(settings):

@@ -8,7 +8,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${PG_ADMIN_USER:-postgres}"]
+      test: ["CMD-SHELL", "pg_isready -h localhost -U ${PG_ADMIN_USER:-postgres}"]
       interval: 2s
       retries: 30
 

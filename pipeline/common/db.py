@@ -56,11 +56,12 @@ def bootstrap(settings: Settings) -> None:
                 cur.execute("select 1 from pg_roles where rolname = %s", (role,))
                 verb = "alter role {} password %s" if cur.fetchone() else "create role {} login password %s"
                 cur.execute(sql.SQL(verb).format(sql.Identifier(role)), (settings.pg.passwords[role],))
+                cur.execute(sql.SQL("alter role {} set search_path = public").format(sql.Identifier(role)))
             cur.execute("revoke create on schema public from public")
-            # dbt runs `create schema if not exists`, which needs CREATE on the database even
-            # when the schema exists. Roles can only create schemas, owned by themselves.
+            # No CREATE on the database for dbt roles (a role-named schema would hijack another
+            # role's search_path). Revoke converges databases bootstrapped by earlier versions.
             cur.execute(
-                sql.SQL("grant create on database {} to dbt_gold, dbt_proposal").format(
+                sql.SQL("revoke create on database {} from dbt_gold, dbt_proposal").format(
                     sql.Identifier(settings.pg.db)
                 )
             )
