@@ -214,7 +214,7 @@ def test_valid_shapes_pass_guard():
 
 def test_existing_gold_models_pass_the_guard():
     from pathlib import Path
-    gold = Path(G.__file__).resolve().parents[1] / "dbt" / "models" / "gold"
+    gold = Path(G.__file__).resolve().parents[1] / "pipeline" / "gold_dbt" / "models" / "gold"
     for f in sorted(gold.glob("*.sql")):
         if f.stem in ("dim_date", "fct_tickets"):  # generator / Jinja loop: deliberately outside the agent allowlist
             continue

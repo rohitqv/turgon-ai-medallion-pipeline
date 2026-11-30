@@ -5,13 +5,13 @@ first: every model must be a single SELECT/WITH body whose only Jinja is `ref()`
 and the project's `dim_key()` macro; no raw `silver.`/`bronze.`/`meta.` table names, no DDL/DML,
 no hooks, no column the silver contract tags `sensitivity: pii` (read from the contract, never
 hard-coded; `submitted_by` is always forbidden too). Only then is the proposal built by dbt in a
-throwaway `dbt/models/proposals/` workspace (schema `gold_proposal`), removed in a `finally`.
+throwaway `pipeline/gold_dbt/models/proposals/` workspace (schema `gold_proposal`), removed in a `finally`.
 
 Error strings are fed back to the LLM and shown to the approver, so they carry model names, check
 names and dbt node names only, never data. Spark is created lazily: building the spec, rendering and
 promoting never start Spark.
 
-Promote copies each model into `dbt/models/gold/`. A name that already exists there is promoted as
+Promote copies each model into `pipeline/gold_dbt/models/gold/`. A name that already exists there is promoted as
 `agent_<name>` (refs inside the proposal follow the rename); if that also exists the proposal is
 rejected. Files are created exclusively, so nothing is ever overwritten. The proposal YAML is NOT
 merged into `gold/schema.yml` (rewriting a hand-curated file would drop its comments and could
@@ -366,7 +366,7 @@ def _plan(p: GoldProposal, target: Path, mapping: dict[str, str], approved_by: s
 
 @contextmanager
 def _workspace(settings: Settings, wait: float = 600.0):
-    """Exclusive validation workspace `dbt/models/proposals/`: a cross-process lock serialises
+    """Exclusive validation workspace `pipeline/gold_dbt/models/proposals/`: a cross-process lock serialises
     validations; the directory is created empty and always removed on exit."""
     settings.state_dir.mkdir(parents=True, exist_ok=True)
     proposals = _models_dir(settings) / "proposals"
@@ -515,7 +515,7 @@ def render_artifact(p: GoldProposal, settings: Settings) -> tuple[str, str]:
 
 
 def promote_decided(p: GoldProposal, decision: dict | None, settings: Settings) -> list[Path]:
-    """Copy the approved models into dbt/models/gold/; never overwrites; raises ValueError if the
+    """Copy the approved models into pipeline/gold_dbt/models/gold/; never overwrites; raises ValueError if the
     proposal is unsafe or a name cannot be resolved (nothing is written then)."""
     errs = static_errors(p, load_contract(settings.config_dir / CONTRACT_FILE), existing_names(settings))
     res = resolve_names(p.models, existing_names(settings))

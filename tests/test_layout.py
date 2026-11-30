@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from pipeline.common.settings import get_settings
+
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_DIRS = {".git", "docs", "proposals", "data", "state", ".superpowers", "__pycache__"}
 
@@ -17,6 +19,7 @@ MOVED = [
     (r"\bpipeline\.gold\b", "pipeline.gold -> pipeline.orchestration.dbt_runner"),
     (r"\bfrom pipeline import .*\b(settings|spark|meta|text|trace|bronze|alerts|run_pipeline|gold)\b",
      "from pipeline import <moved module>"),
+    (r"(?<![\w/])dbt/(models|target|logs|macros|tests|\.user\.yml|dbt_project|profiles)", "dbt/ -> pipeline/gold_dbt/"),
 ]
 
 
@@ -52,3 +55,20 @@ def test_bronze_ingest_module():
 @pytest.mark.parametrize("mod", ["run_pipeline", "alerts", "dbt_runner"])
 def test_orchestration_modules_import(mod):
     importlib.import_module(f"pipeline.orchestration.{mod}")
+
+
+def test_dbt_project_location(tmp_path):
+    assert get_settings(tmp_path).dbt_dir == tmp_path.resolve() / "pipeline" / "gold_dbt"
+    assert (get_settings(ROOT).dbt_dir / "dbt_project.yml").is_file()
+    assert not (ROOT / "dbt").exists()
+
+
+def test_gold_proposals_dir_is_gitignored():
+    # The test container has no git binary, so read the ignore file rather than `git check-ignore`.
+    lines = {ln.strip() for ln in (ROOT / ".gitignore").read_text().splitlines()}
+    assert "pipeline/gold_dbt/models/proposals/" in lines
+
+
+def test_no_dbt_artifacts_in_project_dir():
+    d = ROOT / "pipeline" / "gold_dbt"
+    assert not (d / "target").exists() and not (d / "logs").exists()

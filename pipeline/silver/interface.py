@@ -1,6 +1,6 @@
 """Gold's required silver interface: the consumer-driven contract between silver and gold.
 
-`dbt/models/sources.yml` declares, on the silver source table (named like `contract.source`), every
+`pipeline/gold_dbt/models/sources.yml` declares, on the silver source table (named like `contract.source`), every
 column the gold models read, with the provider responsible for it (`meta.provided_by`) and, for contract columns, a `data_type`. This module
 loads that declaration and checks a contract + rule set against it statically (no Spark), so schema
 and dq proposals, the pipeline preflight and CI all fail on the same rule before dbt would.

@@ -16,7 +16,7 @@ HEADER = "ticket_id,created_at,resolved_at,category,priority,status,building,des
 def _project(tmp_path: Path):
     root = tmp_path / "proj"
     shutil.copytree(FIXTURE, root)
-    base = get_settings()  # dbt_dir stays the repo dbt/
+    base = get_settings()  # dbt_dir stays the repo pipeline/gold_dbt/
     state = tmp_path / "state"
     return dataclasses.replace(
         base, root=root, raw_dir=root / "data" / "raw", config_dir=root / "config",
