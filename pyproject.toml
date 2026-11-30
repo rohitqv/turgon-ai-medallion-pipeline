@@ -27,8 +27,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest==8.3.4"]
 
-[tool.setuptools]
-packages = ["pipeline", "agents", "evals"]
+[tool.setuptools.packages.find]
+include = ["pipeline*", "agents*", "evals*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
