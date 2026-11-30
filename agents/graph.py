@@ -64,6 +64,7 @@ class AgentState(TypedDict):
     errors: list[str]
     attempt: int
     review: dict | None
+    feedback: str | None  # the last human rejection of this agent's previous proposal, if any
     decision: dict | None
 
 
@@ -115,6 +116,8 @@ def build_graph(spec: AgentSpec, llm_mid: LLM | None, llm_review: LLM | None, ch
     def generate(state: AgentState) -> dict:
         prompt = render(load_prompt(agent, spec.prompt), **state["context"])
         messages: list[BaseMessage] = [HumanMessage(content=prompt)]
+        if state.get("feedback"):
+            messages.append(HumanMessage(content=state["feedback"]))
         attempt = state["attempt"]
         if state["errors"]:  # regeneration: original context + last proposal + errors only
             attempt += 1
@@ -207,10 +210,13 @@ def _inline(text, limit: int = 500) -> str:
 
 
 def _summary_md(proposal_id: str, spec: AgentSpec, state: dict, status: str,
-                error: str | None = None) -> str:
+                error: str | None = None, rejected: dict | None = None) -> str:
     """Fixed layout; structured fields come from validated models, free text goes via _inline."""
     lines = [f"# Proposal {proposal_id}", "", f"- agent: {spec.name}", f"- status: {status}",
              f"- regenerations: {state['attempt']}", ""]
+    if rejected:
+        lines += ["## Addresses human rejection", "",
+                  f"- {_inline(rejected['id'])}: {_inline(rejected['reason'], 300)}", ""]
     if error:
         lines += ["## Error", "", f"- {_inline(error, 300)}", ""]
     if state.get("proposal") is not None:
@@ -229,11 +235,34 @@ def _summary_md(proposal_id: str, spec: AgentSpec, state: dict, status: str,
     return "\n".join(lines) + "\n"
 
 
+def last_rejection(conn, agent: str, kind: str) -> dict | None:
+    """The agent's latest proposal of `kind`, if a human rejected it with a reason."""
+    rows = [p for p in state_db.list_proposals(conn) if p["agent"] == agent and p["kind"] == kind]
+    last = rows[-1] if rows else None
+    if not last or last["status"] != "rejected" or not (last.get("reason") or "").strip():
+        return None
+    return last
+
+
+def rejection_feedback(last: dict, settings: Settings) -> str:
+    """Message for the next run: the reason and the rejected artifact, so it addresses the reason
+    instead of repeating itself (an identical prompt would even be an LLM cache hit)."""
+    artifact = ""
+    if last.get("artifact_path") and (settings.root / last["artifact_path"]).exists():
+        artifact = (settings.root / last["artifact_path"]).read_text()
+    return (f"A human reviewer rejected your previous proposal {last['id']} for this reason:\n"
+            f"{last['reason'].strip()}\n\n"
+            + (f"The rejected proposal was:\n{artifact}\n\n" if artifact else "")
+            + "Address the reason in this proposal; keep what was not objected to.")
+
+
 def run_agent(spec: AgentSpec, settings: Settings, *, llm_mid: LLM | None = None,
               llm_review: LLM | None = None, kind: str = "proposal") -> str:
     conn = state_db.connect(settings.agent_db)
     llm_mid = llm_mid or LLM("mid", conn, _cap())
     llm_review = llm_review or LLM("judge", conn, _cap())
+    rejected = last_rejection(conn, spec.name, kind)
+    feedback = rejection_feedback(rejected, settings) if rejected else None
     pid = state_db.create_proposal(conn, spec.name, kind)
     graph = build_graph(spec, llm_mid, llm_review, make_checkpointer(settings))
     out_dir = settings.root / "proposals" / spec.name
@@ -241,13 +270,14 @@ def run_agent(spec: AgentSpec, settings: Settings, *, llm_mid: LLM | None = None
     summary = out_dir / f"{pid}.md"
     try:
         graph.invoke({"proposal_id": pid, "context": spec.build_context(), "proposal": None,
-                      "errors": [], "attempt": 0, "review": None, "decision": None}, _config(pid))
+                      "errors": [], "attempt": 0, "review": None, "decision": None,
+                      "feedback": feedback}, _config(pid))
     except Exception as e:
         vals = graph.get_state(_config(pid)).values or {}
         state = {"attempt": vals.get("attempt", 0), "errors": vals.get("errors", []),
                  "proposal": vals.get("proposal"), "review": vals.get("review")}
         summary.write_text(_summary_md(pid, spec, state, "needs_human",
-                                       error=f"{type(e).__name__}: {e}"))
+                                       error=f"{type(e).__name__}: {e}", rejected=rejected))
         state_db.set_proposal(conn, pid, status="needs_human",
                               summary_path=str(summary.relative_to(settings.root)))
         raise
@@ -257,7 +287,7 @@ def run_agent(spec: AgentSpec, settings: Settings, *, llm_mid: LLM | None = None
     suffix, content = spec.render_artifact(model)
     artifact = out_dir / f"{pid}.{suffix.lstrip('.')}"
     artifact.write_text(content)
-    summary.write_text(_summary_md(pid, spec, state, status))
+    summary.write_text(_summary_md(pid, spec, state, status, rejected=rejected))
     flags = (state.get("review") or {}).get("risk_flags", [])
     state_db.set_proposal(conn, pid, status=status,
                           artifact_path=str(artifact.relative_to(settings.root)),
