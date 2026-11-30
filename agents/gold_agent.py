@@ -408,8 +408,8 @@ def _dbt_errors(spark, p: GoldProposal, settings: Settings, mapping: dict[str, s
         with _workspace(settings) as ws:
             _write_new(_plan(p, ws, mapping, None, "schema.yml"))
             try:
-                res = run_dbt(spark, settings, ["build", "--select", "path:models/proposals",
-                                                "--vars", "{gold_proposals: true}"])
+                res = run_dbt(settings, ["build", "--select", "path:models/proposals",
+                                           "--vars", "{gold_proposals: true}"], target="proposal")
                 if res.success:  # belt and braces: no PII-named column in what was actually built
                     for m in p.models:
                         bad = _output_pii(spark.table(f"{PROPOSAL_SCHEMA}.{mapping[m.name]}").columns, pii)

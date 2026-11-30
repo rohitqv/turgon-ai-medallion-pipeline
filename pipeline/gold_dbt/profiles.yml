@@ -1,8 +1,17 @@
 medallion:
-  target: dev
+  target: prod
   outputs:
-    dev:
-      type: spark
-      method: session
-      host: NA
+    prod: &base
+      type: postgres
+      threads: 4
+      host: "{{ env_var('DBT_PG_HOST', 'postgres') }}"
+      port: "{{ env_var('DBT_PG_PORT', '5432') | as_number }}"
+      dbname: "{{ env_var('DBT_PG_DB', 'warehouse') }}"
+      user: dbt_gold
+      password: "{{ env_var('DBT_PG_GOLD_PASSWORD', 'dbt_gold') }}"
       schema: gold
+    proposal:
+      <<: *base
+      user: dbt_proposal
+      password: "{{ env_var('DBT_PG_PROPOSAL_PASSWORD', 'dbt_proposal') }}"
+      schema: gold_proposal

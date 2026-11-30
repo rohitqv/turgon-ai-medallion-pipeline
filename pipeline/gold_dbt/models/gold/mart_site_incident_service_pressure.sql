@@ -26,20 +26,20 @@ with ranked as (
            case when t.resolved_at_flag is null and t.date_order_flag is null
                      and t.resolution_presence_flag is null then t.resolved_at end as ended_at,
            case when t.sla_hours_flag is null and t.sla_hours > 0 then t.sla_hours end as valid_sla_hours,
-           t.status_date_conflict, current_timestamp() as snapshot_at
+           t.status_date_conflict, current_timestamp as snapshot_at
     from incident_groups g
     left join tickets t on t.ticket_id = g.incident_group and t.incident_group = g.incident_group
 ), measured as (
     select {{ dim_key('building') }} as building_key,
            {{ dim_key('category_canonical') }} as category_key,
-           priority_label, to_date(date_trunc('month', opened_at)) as opened_month,
+           priority_label, cast(date_trunc('month', opened_at) as date) as opened_month,
            snapshot_at, ticket_count, root_ticket_id, opened_at, valid_sla_hours, status_date_conflict,
            case
                when workflow_status in ('open', 'in progress', 'pending vendor', 'escalated') then true
                when workflow_status in ('resolved', 'closed') then false
            end as is_active,
            case when workflow_status in ('resolved', 'closed') and ended_at >= opened_at
-                then (unix_timestamp(ended_at) - unix_timestamp(opened_at)) / 3600.0 end as resolution_hours
+                then extract(epoch from (ended_at - opened_at)) / 3600.0 end as resolution_hours
     from roots
 ), eligible as (
     select building_key, category_key, priority_label, opened_month, snapshot_at, ticket_count,
@@ -47,33 +47,33 @@ with ranked as (
            case when valid_sla_hours is not null and resolution_hours is not null
                 then resolution_hours <= valid_sla_hours end as sla_met,
            case when is_active and opened_at <= snapshot_at
-                then (unix_timestamp(snapshot_at) - unix_timestamp(opened_at)) / 86400.0 end as active_age_days
+                then extract(epoch from (snapshot_at - opened_at)) / 86400.0 end as active_age_days
     from measured
 )
-select sha2(concat(
-           coalesce(concat(cast(length(cast(building_key as string)) as string), ':', cast(building_key as string)), '-:'),
-           coalesce(concat(cast(length(cast(category_key as string)) as string), ':', cast(category_key as string)), '-:'),
-           coalesce(concat(cast(length(priority_label) as string), ':', priority_label), '-:'),
-           coalesce(concat(cast(length(cast(opened_month as string)) as string), ':', cast(opened_month as string)), '-:')
-       ), 256) as service_slice_key,
+select encode(sha256(convert_to(concat(
+           coalesce(cast(length(cast(building_key as text)) as text) || ':' || cast(building_key as text), '-:'),
+           coalesce(cast(length(cast(category_key as text)) as text) || ':' || cast(category_key as text), '-:'),
+           coalesce(cast(length(priority_label) as text) || ':' || priority_label, '-:'),
+           coalesce(cast(length(cast(opened_month as text)) as text) || ':' || cast(opened_month as text), '-:')
+       ), 'UTF8')), 'hex') as service_slice_key,
        building_key, category_key, priority_label, opened_month,
        opened_month is null as is_undated_cohort, snapshot_at,
        count(*) as incident_count,
        sum(ticket_count) as reporting_ticket_count,
-       count_if(root_ticket_id is null) as missing_root_incident_count,
-       count_if(status_date_conflict is not null) as status_date_conflict_incident_count,
+       count(*) filter (where root_ticket_id is null) as missing_root_incident_count,
+       count(*) filter (where status_date_conflict is not null) as status_date_conflict_incident_count,
        count(sla_met) as sla_evaluable_incident_count,
-       count_if(sla_met = false) as sla_breach_incident_count,
-       100.0 * count_if(sla_met = false) / nullif(count(sla_met), 0) as sla_breach_pct,
+       count(*) filter (where sla_met = false) as sla_breach_incident_count,
+       100.0 * count(*) filter (where sla_met = false) / nullif(count(sla_met), 0) as sla_breach_pct,
        100.0 * count(sla_met) / count(*) as sla_coverage_pct,
-       percentile_approx(resolution_hours, 0.5) as median_resolution_hours,
-       percentile_approx(resolution_hours, 0.9) as p90_resolution_hours,
+       percentile_disc(0.5) within group (order by resolution_hours) as median_resolution_hours,
+       percentile_disc(0.9) within group (order by resolution_hours) as p90_resolution_hours,
        100.0 * count(resolution_hours) / count(*) as resolution_timing_coverage_pct,
        100.0 * count(opened_at) / count(*) as opened_date_coverage_pct,
-       count_if(is_active) as active_incident_count,
-       count_if(is_active is null) as unclassified_workflow_incident_count,
+       count(*) filter (where is_active) as active_incident_count,
+       count(*) filter (where is_active is null) as unclassified_workflow_incident_count,
        100.0 * count(is_active) / count(*) as workflow_coverage_pct,
-       count_if(active_age_days >= 30) as active_at_least_30_days_count,
-       100.0 * count(active_age_days) / nullif(count_if(is_active), 0) as active_age_coverage_pct
+       count(*) filter (where active_age_days >= 30) as active_at_least_30_days_count,
+       100.0 * count(active_age_days) / nullif(count(*) filter (where is_active), 0) as active_age_coverage_pct
 from eligible
 group by building_key, category_key, priority_label, opened_month, snapshot_at

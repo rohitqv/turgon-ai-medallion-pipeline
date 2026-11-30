@@ -16,7 +16,6 @@ clean-targets: ["../../state/dbt_target"]
 models:
   medallion_gold:
     +materialized: table
-    +file_format: delta
     +schema: gold
     # Validation workspace of the gold agent (agents/gold_agent.py): written and removed per
     # validation, never committed. With the generate_schema_name override this lands in exactly
@@ -29,7 +28,6 @@ models:
 
 seeds:
   medallion_gold:
-    +file_format: delta
     +schema: gold
     # Allow-list: every seed is disabled unless enabled explicitly below.
     +enabled: false

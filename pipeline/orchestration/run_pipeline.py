@@ -9,6 +9,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import psycopg2.sql as sql
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import StructField, StructType, StringType
@@ -16,6 +17,7 @@ from pyspark.sql.types import StructField, StructType, StringType
 from pipeline.orchestration.alerts import Alert, RunStats, evaluate, format_summary, load_thresholds, persist
 from pipeline.bronze.ingest import _file_hash, _header, ingest
 from pipeline.orchestration.dbt_runner import run_dbt
+from pipeline.common.db import connect, list_tables
 from pipeline.common.meta import RunLog, ensure_meta_tables, new_run_id, table_version
 from pipeline.common.settings import Settings, get_settings
 from pipeline.silver.contracts import ContractError, SchemaContract, load_contract, load_rules
@@ -210,9 +212,8 @@ def main(settings: Settings | None = None) -> int:
     try:
         with runlog.stage("gold") as rec:
             for args in (["seed"], ["build"]):
-                dbt_failures += run_dbt(spark, settings, args).failures
-            names = [r["tableName"] for r in spark.sql("SHOW TABLES IN gold").collect()]
-            rec.delta_versions = _versions(spark, [f"gold.{n}" for n in names])
+                dbt_failures += run_dbt(settings, args).failures
+            rec.rows_out = _gold_row_count(settings)
             if dbt_failures:
                 raise _StageFailed(f"dbt failures: {dbt_failures}")
     except _StageFailed as e:
@@ -234,6 +235,20 @@ def main(settings: Settings | None = None) -> int:
     ]
     alerts = _alerts_stage(spark, runlog, run_id, thresholds, stats, extra_alerts)
     return 1 if any(a.severity == "fail" for a in alerts) else 0
+
+
+def _gold_row_count(settings: Settings) -> int:
+    """Total rows across the gold tables, one count query per table as `dbt_gold`."""
+    conn = connect(settings, "dbt_gold")
+    try:
+        total = 0
+        with conn.cursor() as cur:
+            for name in list_tables(settings, "gold"):
+                cur.execute(sql.SQL("select count(*) from {}").format(sql.Identifier("gold", name)))
+                total += cur.fetchone()[0]
+        return total
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":

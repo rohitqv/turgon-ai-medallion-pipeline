@@ -1,13 +1,6 @@
 version: 2
 
 sources:
-  - name: bronze
-    schema: bronze
-    tables:
-      - name: tickets
-        meta:
-          produced_by: "pipeline/bronze/ingest.py"
-          rules: "config/silver_rules.yml"
   - name: silver
     schema: silver
     tables:
