@@ -15,6 +15,67 @@ sources:
         meta:
           produced_by: "pipeline/silver/engine.py"
           rules: "config/silver_rules.yml"
+        # Gold's required silver interface — checked by pipeline/silver/interface.py
+        columns:
+          - name: ticket_id
+            data_type: string
+            meta: {provided_by: contract}
+          - name: building
+            data_type: string
+            meta: {provided_by: contract}
+          - name: assigned_to
+            data_type: string
+            meta: {provided_by: contract}
+          - name: priority
+            data_type: string
+            meta: {provided_by: contract}
+          - name: status
+            data_type: string
+            meta: {provided_by: contract}
+          - name: created_at
+            data_type: timestamp
+            meta: {provided_by: contract}
+          - name: resolved_at
+            data_type: timestamp
+            meta: {provided_by: contract}
+          - name: cost
+            data_type: double
+            meta: {provided_by: contract}
+          - name: sla_hours
+            data_type: double
+            meta: {provided_by: contract}
+          - name: category_canonical
+            meta: {provided_by: rules}
+            description: "enum_map on category with seed: category_map, output_column: category_canonical"
+          - name: date_order_flag
+            meta: {provided_by: rules}
+            description: "field_order created_at before resolved_at, flag_column: date_order_flag"
+          - name: status_date_conflict
+            meta: {provided_by: rules}
+            description: "conditional_presence: active status but resolved_at present, flag_column: status_date_conflict"
+          - name: notes_status_conflict
+            meta: {provided_by: rules}
+            description: "conditional_presence: active status but notes_implied_status present, flag_column: notes_status_conflict"
+          - name: claimed_duplicate_of
+            meta: {provided_by: rules}
+            description: "reference_extract on resolution_notes (duplicate of ticket N), output_column: claimed_duplicate_of"
+          - name: duplicate_claim_tier
+            meta: {provided_by: rules}
+            description: "corroborate claimed_duplicate_of against building/category, output_column: duplicate_claim_tier"
+          - name: inferred_category
+            meta: {provided_by: enrichment}
+          - name: urgency_signal
+            meta: {provided_by: enrichment}
+          - name: notes_implied_status
+            meta: {provided_by: enrichment}
+          - name: enrichment_status
+            meta: {provided_by: enrichment}
+          - name: incident_id
+            meta: {provided_by: incidents}
+          - name: _bronze_row_hash
+            meta: {provided_by: engine}
+          - name: _run_id
+            meta: {provided_by: engine}
       - name: tickets_quarantine
         meta:
           produced_by: "pipeline/silver/engine.py"
