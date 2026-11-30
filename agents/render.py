@@ -36,16 +36,26 @@ def prompt_tokens(agent: str, name: str) -> list[str]:
 
 
 def render(template: str, **tokens: str) -> str:
-    """Replace `{{name}}`; fail on leftover placeholders or unused tokens."""
+    """Replace `{{name}}`; fail on leftover placeholders or unused tokens.
+
+    One pass over the template: only the template is checked for unfilled placeholders, and
+    substituted values are never re-scanned, so a value may itself contain `{{ ... }}` (e.g. dbt Jinja).
+    """
     unused = [k for k in tokens if "{{" + k + "}}" not in template]
     if unused:
         raise PromptRenderError(f"unused tokens: {sorted(unused)}")
-    out = template
-    for k, v in tokens.items():
-        out = out.replace("{{" + k + "}}", str(v))
-    left = _PLACEHOLDER.findall(out)
+    left: set[str] = set()
+
+    def fill(m: re.Match) -> str:
+        name = m.group(0)[2:-2]
+        if name in tokens:
+            return str(tokens[name])
+        left.add(m.group(0))
+        return m.group(0)
+
+    out = _PLACEHOLDER.sub(fill, template)
     if left:
-        raise PromptRenderError(f"unfilled placeholders: {sorted(set(left))}")
+        raise PromptRenderError(f"unfilled placeholders: {sorted(left)}")
     return out
 
 
