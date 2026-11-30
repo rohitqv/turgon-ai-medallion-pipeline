@@ -47,6 +47,7 @@ def bronze(spark):
     df = (
         df.withColumn("_row_hash", F.sha2(F.concat_ws("|", F.col("ticket_id"), F.col("description")), 256))
         .withColumn("_source_file", F.lit("fx.csv"))
+        .withColumn("_source_row", F.monotonically_increasing_id())
         .withColumn("_run_id", F.lit("bronze-run"))
         .withColumn("_ingested_at", F.current_timestamp())
     )
@@ -220,3 +221,13 @@ def test_engine_has_no_ticket_literals():
         if bad.search(line)
     ]
     assert not hits, hits
+
+
+def test_alias_and_canonical_both_present_coalesce_per_row(spark, contract):
+    """mergeSchema over old (canonical) and new (alias) files yields both columns."""
+    from pipeline.silver.engine import resolve_aliases
+    spec = next(c for c in contract.columns if c.aliases)
+    alias = spec.aliases[0]
+    df = spark.createDataFrame([("old", None), (None, "new")], f"`{spec.name}` STRING, `{alias}` STRING")
+    out = [r[spec.name] for r in resolve_aliases(df, contract).collect()]
+    assert out == ["old", "new"]

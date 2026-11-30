@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS proposals(
 CREATE TABLE IF NOT EXISTS category_map(
   raw_value TEXT PRIMARY KEY, canonical TEXT, confidence REAL, approved_by TEXT, task TEXT);
 CREATE TABLE IF NOT EXISTS enrichment(
-  key TEXT PRIMARY KEY, task TEXT, payload_json TEXT, confidence REAL, approved_by TEXT);
+  key TEXT NOT NULL, task TEXT NOT NULL, payload_json TEXT, confidence REAL, approved_by TEXT,
+  PRIMARY KEY(task, key));
 """
 
 _CALL_FIELDS = ("agent", "proposal_id", "model", "prompt_hash", "input_json", "output_json",
@@ -68,7 +69,28 @@ def connect(path: Path) -> sqlite3.Connection:
     _x(conn, "PRAGMA foreign_keys=ON")
     with _LOCK:
         conn.executescript(_SCHEMA)
+        _migrate_enrichment_pk(conn)
     return conn
+
+
+def _migrate_enrichment_pk(conn: sqlite3.Connection) -> None:
+    """Older dbs keyed `enrichment` on `key` alone, so storing a notes row could replace a description
+    row with the same hash. Rebuild such a table with the composite (task, key) primary key."""
+    cols = sorted((r for r in conn.execute("PRAGMA table_info(enrichment)").fetchall() if r["pk"]),
+                  key=lambda r: r["pk"])
+    if [r["name"] for r in cols] == ["task", "key"]:
+        return
+    conn.executescript("""
+BEGIN;
+ALTER TABLE enrichment RENAME TO enrichment_old;
+CREATE TABLE enrichment(
+  key TEXT NOT NULL, task TEXT NOT NULL, payload_json TEXT, confidence REAL, approved_by TEXT,
+  PRIMARY KEY(task, key));
+INSERT INTO enrichment SELECT key, task, payload_json, confidence, approved_by FROM enrichment_old
+  WHERE task IS NOT NULL;
+DROP TABLE enrichment_old;
+COMMIT;
+""")
 
 
 def cache_get(conn: sqlite3.Connection, key: str) -> dict | None:

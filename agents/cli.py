@@ -92,6 +92,9 @@ def _run_classify_task(task, settings, conn, args) -> None:
         raise Stop
     rep = classify_agent.classify(task, spark, llm, conn, settings)
     print(f"classify {task}: {rep}")
+    if rep.n_omitted or rep.n_rejected_label:
+        print(f"classify {task}: {rep.n_omitted + rep.n_rejected_label} item(s) unanswered; "
+              "the next `make agents` asks for them again")
     if rep.n_queued:
         q = classify_agent.queue_path(settings, task)
         print(f"{rep.n_queued} item(s) queued for human review: fill the decision column in {q}, "

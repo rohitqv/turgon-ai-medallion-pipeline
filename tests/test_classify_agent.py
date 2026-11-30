@@ -370,6 +370,28 @@ def test_omitted_and_duplicate_items(spark, env):
     llm = LLM("cheap", conn, 5.0, chat_factory=lambda m: chat)
     rep = C.classify("category", spark, llm, conn, st)
     assert (rep.n_auto, rep.n_omitted) == (1, 1)
+    p = state_db.list_proposals(conn)[-1]  # incomplete: must stay eligible for the next run
+    assert p["status"] == "proposed" and "incomplete" in p["reason"]
+
+
+def test_auto_approval_exports_seeds(spark, env):
+    st, conn = env
+    make_bronze(spark, [("Plumbing", "d", "n", "x")])
+    rep, _ = run("category", spark, st, conn, cat_answer(conf=0.95))
+    assert rep.n_auto == 1
+    rows = list(csv.DictReader((st.seeds_dir / "category_map.csv").open()))
+    assert [(r["raw_value"], r["canonical"], r["approved_by"]) for r in rows] == [("plumbing", "Plumbing", "auto")]
+    assert state_db.list_proposals(conn)[-1]["status"] == "approved"
+
+
+def test_unknown_bronze_column_masked_for_agents(spark, env):
+    st, conn = env
+    data = [Row(ticket_id="T0", category="Plumbing", description="d", notes="n", submitted_by="x",
+                ssn="123-45-6789", _source_file="f.csv", _source_row=0)]
+    spark.createDataFrame(data).write.mode("overwrite").saveAsTable(SRC)
+    C.distinct_items(spark, st, "category")
+    vals = [r["ssn"] for r in spark.table("bronze_agent").select("ssn").collect()]
+    assert vals and "123-45-6789" not in vals
 
 
 def test_seeds_actually_join_in_silver(spark, env):

@@ -135,7 +135,7 @@ def validate_proposal(spark, proposal: DQProposal, settings: Settings) -> list[s
 def _context(settings: Settings) -> dict[str, str]:
     spark = LazySpark(settings, "dq_agent")
     cfg = settings.config_dir
-    pii, free = resolve_pii(cfg / CONTRACT_FILE, None)
+    pii, free = resolve_pii(cfg / CONTRACT_FILE, None, spark.table(BRONZE_TABLE).columns)
     masked_bronze(spark, pii, BRONZE_TABLE, text_columns=free)
     contract = load_contract(cfg / CONTRACT_FILE)
     rules_path = cfg / RULES_FILE

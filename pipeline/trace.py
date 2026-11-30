@@ -51,6 +51,16 @@ def _gold_tables(spark: SparkSession, key: str, key_value: str, incident_col: st
     return sorted(found)
 
 
+def _match(df, b):
+    """Rows of `df` for bronze record `b`. Match on (file, row): identical duplicate records share a
+    content hash, and dedup may keep one and quarantine the other. Tables written before silver
+    carried `_source_file`/`_source_row` fall back to the hash."""
+    if {"_source_file", "_source_row"} <= set(df.columns):
+        return df.where((F.col("_source_file") == F.lit(b["_source_file"]))
+                        & (F.col("_source_row").cast("long") == F.lit(int(b["_source_row"]))))
+    return df.where(F.col("_bronze_row_hash") == F.lit(b["_row_hash"]))
+
+
 def trace_ticket(spark: SparkSession, ticket_id: str, settings: Settings | None = None) -> TraceReport:
     settings = settings or get_settings()
     contract = load_contract(settings.config_dir / "silver_schema.yml")
@@ -76,6 +86,7 @@ def trace_ticket(spark: SparkSession, ticket_id: str, settings: Settings | None 
     # current (latest) Delta version of the silver table at trace time
     silver_version = table_version(spark, silver_t) if spark.catalog.tableExists(silver_t) else -1
     silver_df = spark.table(silver_t) if silver_version >= 0 else None
+    quarantine_df = spark.table(quarantine_t) if spark.catalog.tableExists(quarantine_t) else None
     reports: list[TraceReport] = []
     for b in rows:
         h = b["_row_hash"]
@@ -83,14 +94,14 @@ def trace_ticket(spark: SparkSession, ticket_id: str, settings: Settings | None 
         rules: list[str] = []
         reason: str | None = None
         gold: list[str] = []
-        s = silver_df.where(F.col("_bronze_row_hash") == F.lit(h)).limit(1).collect() if silver_df is not None else []
+        s = _match(silver_df, b).limit(1).collect() if silver_df is not None else []
         if s:
             status = "silver"
             rules = list(s[0]["_rules_applied"] or [])
             incident_id = s[0][incident_col] if incident_col in s[0].asDict() else None
             gold = _gold_tables(spark, key, ticket_id, incident_col, incident_id)
-        elif spark.catalog.tableExists(quarantine_t):
-            q = spark.table(quarantine_t).where(F.col("_bronze_row_hash") == F.lit(h)).limit(1).collect()
+        elif quarantine_df is not None:
+            q = _match(quarantine_df, b).limit(1).collect()
             if q:
                 status = "quarantined"
                 reason = f"{q[0]['_rule_id']}: {q[0]['_reason']}"

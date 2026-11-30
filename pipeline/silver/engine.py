@@ -58,15 +58,18 @@ def effective_rules(contract: SchemaContract, ruleset: RuleSet) -> list[Rule]:
 
 
 def resolve_aliases(df: DataFrame, contract: SchemaContract) -> DataFrame:
-    renames, keep = {}, []
+    """Project onto contract column names. When files merged with mergeSchema carry both the
+    canonical name and an alias (older files `status`, newer `state`), each row takes the first
+    non-null of canonical, then aliases in contract order, so no file's values are lost."""
+    resolved, keep = {}, []
     for spec in contract.columns:
-        if spec.name not in df.columns:
-            alias = next((a for a in spec.aliases if a in df.columns), None)
-            if alias:
-                renames[alias] = spec.name
+        present = [n for n in [spec.name, *spec.aliases] if n in df.columns]
+        if present and present != [spec.name]:
+            cols = [F.col(f"`{n}`") for n in present]
+            resolved[spec.name] = cols[0] if len(cols) == 1 else F.coalesce(*cols)
         keep.append(spec.name)
-    for old, new in renames.items():
-        df = df.withColumnRenamed(old, new)
+    if resolved:
+        df = df.withColumns(resolved)
     known = set(keep)
     df = df.select(*[c for c in df.columns if c in known or c.startswith("_")])
     missing = {n: F.lit(None).cast("string") for n in keep if n not in df.columns}
@@ -94,7 +97,8 @@ def _stringify(df: DataFrame, run_id: str) -> DataFrame:
 
 def _lineage(df: DataFrame, run_id: str, keep: list[str]) -> DataFrame:
     df = df.withColumn("_bronze_row_hash", F.col("_row_hash")).withColumn("_run_id", F.lit(run_id))
-    return df.select(*keep, "_rules_applied", "_bronze_row_hash", "_run_id")
+    # file + row identify one record; the content hash alone is shared by identical duplicates
+    return df.select(*keep, "_rules_applied", "_bronze_row_hash", "_source_file", "_source_row", "_run_id")
 
 
 def _stat_columns(df: DataFrame, rule: Rule, ctx: RuleContext) -> dict:

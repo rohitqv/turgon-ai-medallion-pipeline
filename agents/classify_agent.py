@@ -212,7 +212,7 @@ def distinct_items(spark, settings, task: Task) -> list[Item]:
     cfg = Path(settings.config_dir)
     contract = load_contract(cfg / CONTRACT_FILE)
     column, kind = _source_column(contract, task)
-    pii, free = resolve_pii(cfg / CONTRACT_FILE, None)
+    pii, free = resolve_pii(cfg / CONTRACT_FILE, None, spark.table(BRONZE_TABLE).columns)
     raw = resolve_aliases(spark.table(BRONZE_TABLE), contract)
     ev = entity_values(raw, contract)
     masked_bronze_df = masked_bronze(spark, pii, BRONZE_TABLE, text_columns=free, keep_lineage=LINEAGE)
@@ -457,12 +457,19 @@ def classify(task: Task, spark, llm, conn, settings, batch_size: int = 50, max_w
     stored = set(_existing(conn, task)) if not refresh else set()
     _write_queue(queue_path(settings, task), queued, stored)
     rep.cost_usd = state_db.run_cost(conn, pid)
+    if rep.n_auto:  # silver reads the seed CSVs, not the db: publish auto-approvals now
+        export_seeds(conn, settings.seeds_dir)
     if error:
         state_db.set_proposal(conn, pid, status="needs_human", reason=f"batch failed: {type(error).__name__}")
         raise error
-    state_db.set_proposal(conn, pid, status="needs_human" if rep.n_queued else "approved",
-                          approved_by=None if rep.n_queued else "auto",
-                          summary_path=str(queue_path(settings, task)) if rep.n_queued else None)
+    unanswered = rep.n_omitted + rep.n_rejected_label  # neither stored nor queued
+    if rep.n_queued:
+        state_db.set_proposal(conn, pid, status="needs_human", summary_path=str(queue_path(settings, task)))
+    elif unanswered:  # not approved, so the next `make agents` asks for these keys again
+        state_db.set_proposal(conn, pid, status="proposed",
+                              reason=f"incomplete: {unanswered} item(s) unanswered or rejected; re-run to retry")
+    else:
+        state_db.set_proposal(conn, pid, status="approved", approved_by="auto")
     return rep
 
 

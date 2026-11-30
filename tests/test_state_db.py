@@ -46,3 +46,28 @@ def test_concurrent_log_call_from_threads(tmp_path):
         list(ex.map(work, range(4)))
     assert conn.execute("SELECT COUNT(*) FROM llm_calls").fetchone()[0] == 100
     assert db.run_cost(conn, "p") == pytest.approx(1.0)
+
+
+_ENRICH = "INSERT OR REPLACE INTO enrichment(key, task, payload_json, confidence, approved_by) VALUES (?,?,?,?,?)"
+
+
+def test_enrichment_same_key_different_tasks(tmp_path):
+    conn = db.connect(tmp_path / "a.db")
+    conn.execute(_ENRICH, ("h", "description", '{"d": 1}', 0.9, "auto"))
+    conn.execute(_ENRICH, ("h", "notes", '{"n": 1}', 0.9, "auto"))
+    assert sorted(r[0] for r in conn.execute("SELECT task FROM enrichment")) == ["description", "notes"]
+
+
+def test_enrichment_pk_migrated(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE enrichment(key TEXT PRIMARY KEY, task TEXT, payload_json TEXT, "
+                "confidence REAL, approved_by TEXT)")
+    old.execute("INSERT INTO enrichment VALUES ('h', 'description', '{}', 0.9, 'auto')")
+    old.commit()
+    old.close()
+    conn = db.connect(path)
+    conn.execute(_ENRICH, ("h", "notes", "{}", 0.9, "auto"))
+    assert conn.execute("SELECT count(*) FROM enrichment").fetchone()[0] == 2
+    db.connect(path)  # idempotent on an already-migrated db

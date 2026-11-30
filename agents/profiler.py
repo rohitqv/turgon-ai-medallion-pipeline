@@ -462,13 +462,17 @@ def profile(
     )
 
 
-def resolve_pii(config_path, explicit: list[str] | None) -> tuple[list, list | None]:
+def resolve_pii(config_path, explicit: list[str] | None,
+                source_columns: list[str] | None = None) -> tuple[list, list | None]:
     """(pii items, free-text items) from the schema contract plus explicit PII names.
 
     The contract is read with `load_contract` (malformed -> ContractError, fail closed).
     PII groups are [name, *aliases] of sensitivity == "pii" columns; free text = columns with
     semantic_type free_text or sensitivity may_contain_pii (None = auto-detect, no contract).
     Default ["submitted_by"] only if there is no contract and no explicit names.
+    With `source_columns` and a contract, every non-lineage source column matching no contract
+    name/alias (case-insensitive) is also PII: bronze accepts extra columns with only a warning,
+    and nobody has classified them yet, so their values must not reach a profile or an LLM.
     """
     from pathlib import Path
 
@@ -478,6 +482,9 @@ def resolve_pii(config_path, explicit: list[str] | None) -> tuple[list, list | N
         return (list(explicit) if explicit else ["submitted_by"]), None
     contract = load_contract(config_path)
     groups = [[c.name, *c.aliases] for c in contract.columns if c.sensitivity == "pii"]
+    if source_columns is not None:
+        known = {n.lower() for c in contract.columns for n in [c.name, *c.aliases]}
+        groups += [n for n in sorted(source_columns) if not n.startswith("_") and n.lower() not in known]
     if not groups and not explicit:
         raise ValueError(f"{config_path} declares no pii columns; pass --pii explicitly")
     free = [
@@ -501,8 +508,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--key", default=None)
     args = ap.parse_args(argv)
     settings = get_settings()
-    items, free_text = resolve_pii(settings.config_dir / "silver_schema.yml", args.pii)
     spark = get_spark(settings, app="profiler")
+    items, free_text = resolve_pii(settings.config_dir / "silver_schema.yml", args.pii,
+                                   spark.table(args.source_table).columns)
     masked_bronze(spark, items, args.source_table, text_columns=free_text)
     print(f"masked PII columns: {sorted(_MASKED[VIEW])}", file=sys.stderr)
     print(profile(spark, key=args.key).model_dump_json(indent=2))
