@@ -4,7 +4,7 @@ import pytest
 from pyspark.sql import functions as F
 
 from gold_fixture import C0, ROWS, SILVER_SCHEMA, write_fixture_silver  # noqa: F401  (test_gold_agent imports ROWS, SILVER_SCHEMA from here)
-from pipeline.common.db import connect, list_tables, read_table
+from pipeline.common.db import columns, connect, list_tables, read_table
 from pipeline.orchestration.dbt_runner import run_dbt
 
 
@@ -135,3 +135,21 @@ def test_dbt_roles_cannot_create_on_database(settings, gold_build):
             assert cur.fetchone() == (False, False)
     finally:
         conn.close()
+
+
+def test_gold_output_types(settings, gold_build):
+    assert gold_build[1].success, gold_build[1].failures
+
+    def typ(table, col):
+        return dict(columns(settings, "gold", table))[col]
+
+    assert typ("dim_date", "month_start") == "timestamp without time zone"
+    assert typ("dim_date", "quarter_start") == "timestamp without time zone"
+    for table, col in (
+        ("fct_tickets", "resolution_hours"),
+        ("fct_incidents", "resolution_hours"),
+        ("mart_sla_performance", "median_resolution_hours"),
+        ("mart_sla_performance", "p90_resolution_hours"),
+        ("mart_vendor_scorecard", "median_resolution_hours"),
+    ):
+        assert typ(table, col) == "double precision", (table, col)

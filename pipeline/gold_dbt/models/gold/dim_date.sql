@@ -11,7 +11,7 @@ select
     cast(extract(year from d) as int) as year,
     cast(extract(quarter from d) as int) as quarter,
     cast(extract(month from d) as int) as month,
-    date_trunc('month', d) as month_start,
-    date_trunc('quarter', d) as quarter_start,
+    date_trunc('month', d::timestamp) as month_start,
+    date_trunc('quarter', d::timestamp) as quarter_start,
     trim(to_char(d, 'FMDay')) as day_name
 from days

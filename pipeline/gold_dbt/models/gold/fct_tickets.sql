@@ -13,7 +13,7 @@ m as (
                  and date_order_flag is null
                  and created_at is not null
                  and resolved_at is not null
-            then extract(epoch from (resolved_at - created_at)) / 3600
+            then cast(extract(epoch from (resolved_at - created_at)) as double precision) / 3600
         end as resolution_hours
     from t
 )
