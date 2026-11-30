@@ -1,0 +1,87 @@
+import psycopg2.errors
+import pytest
+
+from pipeline.common.db import ROLES, SCHEMA_OWNERS, bootstrap, connect, reset_schema
+from pipeline.common.settings import get_settings
+
+OWNERS_SQL = (
+    "select n.nspname, r.rolname from pg_namespace n join pg_roles r on r.oid = n.nspowner "
+    "where n.nspname = any(%s)"
+)
+
+
+def run(settings, role, stmt, params=None, fetch=False):
+    conn = connect(settings, role)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(stmt, params)
+            rows = cur.fetchall() if fetch else None
+        conn.commit()
+        return rows
+    finally:
+        conn.close()
+
+
+def test_bootstrap_is_idempotent(settings):
+    bootstrap(settings)
+    bootstrap(settings)
+    rows = run(settings, "admin", OWNERS_SQL, (list(SCHEMA_OWNERS),), fetch=True)
+    assert dict(rows) == SCHEMA_OWNERS
+
+
+def test_no_role_is_superuser(settings):
+    rows = run(settings, "admin", "select rolname from pg_roles where rolsuper and rolname = any(%s)",
+               (list(ROLES),), fetch=True)
+    assert rows == []
+
+
+def test_dbt_proposal_cannot_write_gold(settings):
+    with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+        run(settings, "dbt_proposal", "create table gold.x (a int)")
+
+
+def test_dbt_gold_cannot_write_silver(settings):
+    with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+        run(settings, "dbt_gold", "create table silver.x (a int)")
+
+
+def test_dbt_roles_read_silver_tables_created_later(settings):
+    run(settings, "pipeline", "create table silver.later (a int)")
+    run(settings, "pipeline", "insert into silver.later values (1)")
+    for role in ("dbt_gold", "dbt_proposal"):
+        assert run(settings, role, "select count(*) from silver.later", fetch=True) == [(1,)]
+
+
+def test_dbt_proposal_reads_gold(settings):
+    run(settings, "dbt_gold", "create table gold.g (a int)")
+    assert run(settings, "dbt_proposal", "select count(*) from gold.g", fetch=True) == [(0,)]
+
+
+def test_dbt_roles_can_create_schema_if_not_exists(settings):
+    run(settings, "dbt_gold", "create schema if not exists gold")
+    run(settings, "dbt_proposal", "create schema if not exists gold_proposal")
+
+
+def test_reset_schema_empties_and_keeps_owner(settings):
+    run(settings, "dbt_proposal", "create table gold_proposal.t (a int)")
+    reset_schema(settings, "gold_proposal")
+    tables = run(settings, "admin", "select 1 from pg_tables where schemaname = 'gold_proposal'", fetch=True)
+    assert tables == []
+    owners = run(settings, "admin", OWNERS_SQL, (["gold_proposal"],), fetch=True)
+    assert owners == [("gold_proposal", "dbt_proposal")]
+
+
+def test_settings_pg_from_env(monkeypatch, tmp_path):
+    for k in ("PG_HOST", "PG_PORT", "PG_DB", "PG_DBT_GOLD_PASSWORD"):
+        monkeypatch.delenv(k, raising=False)
+    d = get_settings(tmp_path).pg
+    assert (d.host, d.port, d.db) == ("postgres", 5432, "warehouse")
+    monkeypatch.setenv("PG_HOST", "h")
+    monkeypatch.setenv("PG_PORT", "6543")
+    monkeypatch.setenv("PG_DBT_GOLD_PASSWORD", "s")
+    pg = get_settings(tmp_path).pg
+    assert pg.host == "h" and pg.port == 6543 and pg.passwords["dbt_gold"] == "s"
+
+
+def test_tests_never_touch_warehouse_db(settings):
+    assert get_settings().pg.db == settings.pg.db != "warehouse"

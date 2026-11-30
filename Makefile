@@ -7,7 +7,7 @@ RUN = docker compose run --rm app
 DEV_UP = $(shell docker compose ps --status running --services 2>/dev/null | grep -qx dev && echo 1)
 PYTEST = $(if $(DEV_UP),docker compose exec dev,docker compose run --rm app) pytest
 
-.PHONY: dev-up dev-down test-file run test agents agent approve-classify approve-taxonomy review approve reject eval eval-promote trace docs drift-demo agent-report
+.PHONY: dev-up dev-down test-file run test agents agent approve-classify approve-taxonomy review approve reject eval eval-promote trace docs drift-demo agent-report db-init
 
 run:
 	$(RUN) python -m pipeline.orchestration.run_pipeline
@@ -68,3 +68,6 @@ drift-demo:
 
 agent-report:
 	$(RUN) python -m agents.report
+
+db-init:
+	$(RUN) python -c "from pipeline.common.settings import get_settings; from pipeline.common.db import bootstrap; bootstrap(get_settings())"
