@@ -8,17 +8,17 @@ import pytest
 from pipeline.orchestration.run_pipeline import main
 from conftest import pg_reset
 from pipeline.common.db import columns, list_tables, read_table, table_oid
-from pipeline.common.settings import get_settings
 from pipeline.common.spark import get_spark
 
 FIXTURE = Path(__file__).parent / "fixtures" / "e2e"
 HEADER = "ticket_id,created_at,resolved_at,category,priority,status,building,description,submitted_by,assigned_to,resolution_notes,cost,sla_hours"
 
 
-def _project(tmp_path: Path):
+def _project(tmp_path: Path, settings):
+    """A copy of the e2e fixture project on the session test db (`settings` pins PG_DB)."""
     root = tmp_path / "proj"
     shutil.copytree(FIXTURE, root)
-    base = get_settings()  # dbt_dir stays the repo pipeline/gold_dbt/
+    base = settings  # dbt_dir stays the repo pipeline/gold_dbt/
     state = tmp_path / "state"
     return dataclasses.replace(
         base, root=root, raw_dir=root / "data" / "raw", config_dir=root / "config",
@@ -27,8 +27,8 @@ def _project(tmp_path: Path):
     )
 
 
-def _fresh(tmp_path):
-    s = _project(tmp_path)
+def _fresh(tmp_path, settings):
+    s = _project(tmp_path, settings)
     sp = get_spark(s)
     for t in ("meta.pipeline_runs", "meta.file_manifest", "meta.alerts", "meta.run_stats", "bronze.tickets"):
         sp.sql(f"DROP TABLE IF EXISTS {t}")
@@ -42,9 +42,9 @@ def _fresh(tmp_path):
 
 
 @pytest.fixture(scope="module")
-def run1(tmp_path_factory, spark):
+def run1(tmp_path_factory, spark, settings):
     """One full run (and an idempotent rerun) shared by the read-only tests below."""
-    s, sp = _fresh(tmp_path_factory.mktemp("e2e"))
+    s, sp = _fresh(tmp_path_factory.mktemp("e2e"), settings)
     code1 = main(s)
 
     def snap():
@@ -97,8 +97,8 @@ def test_delta_versions_recorded(run1):
     assert stages["gold"]["rows_out"] > 0
 
 
-def test_run_writes_no_delta_silver_or_gold(tmp_path, spark):
-    s, sp = _fresh(tmp_path)
+def test_run_writes_no_delta_silver_or_gold(tmp_path, settings, spark):
+    s, sp = _fresh(tmp_path, settings)
     assert main(s) == 0
     for db in ("silver", "gold"):
         assert not sp.catalog.databaseExists(db) or sp.catalog.listTables(db) == []
@@ -106,18 +106,18 @@ def test_run_writes_no_delta_silver_or_gold(tmp_path, spark):
     assert list_tables(s, "gold")
 
 
-def test_no_api_key_needed(tmp_path, monkeypatch, spark):
+def test_no_api_key_needed(tmp_path, settings, monkeypatch, spark):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setitem(sys.modules, "openai", None)
     monkeypatch.setitem(sys.modules, "langchain_openai", None)
     with pytest.raises(ImportError):
         import openai  # noqa: F401
-    s, _ = _fresh(tmp_path)
+    s, _ = _fresh(tmp_path, settings)
     assert main(s) == 0
 
 
-def test_header_only_file_added(tmp_path, spark):
-    s, sp = _fresh(tmp_path)
+def test_header_only_file_added(tmp_path, settings, spark):
+    s, sp = _fresh(tmp_path, settings)
     assert main(s) == 0
     (s.raw_dir / "empty_batch.csv").write_text(HEADER + "\n")
     assert main(s) == 0
@@ -125,8 +125,8 @@ def test_header_only_file_added(tmp_path, spark):
     assert len(m) == 1 and m[0].rows == 0
 
 
-def test_blocking_drift_fails_cleanly(tmp_path, spark, caplog):
-    s, sp = _fresh(tmp_path)
+def test_blocking_drift_fails_cleanly(tmp_path, settings, spark, caplog):
+    s, sp = _fresh(tmp_path, settings)
     assert main(s) == 0
     oid = table_oid(s, "silver", "tickets")
     assert oid is not None
@@ -154,8 +154,8 @@ def test_blocking_drift_fails_cleanly(tmp_path, spark, caplog):
     assert any(r.source_file.endswith("bad.csv") for r in sp.table("meta.file_manifest").collect())
 
 
-def test_unreadable_candidate_fails_cleanly(tmp_path, spark, caplog):
-    s, sp = _fresh(tmp_path)
+def test_unreadable_candidate_fails_cleanly(tmp_path, settings, spark, caplog):
+    s, sp = _fresh(tmp_path, settings)
     (s.raw_dir / "garbage.csv").write_bytes(b"ticket_id,created_at\n\xff\xfe\x80,x\n" + HEADER.encode() + b"\xff")
     caplog.clear()
     assert main(s) == 1
@@ -166,8 +166,8 @@ def test_unreadable_candidate_fails_cleanly(tmp_path, spark, caplog):
     assert "blank" in caplog.text and "Traceback" not in caplog.text
 
 
-def test_contract_error_exit_1_before_spark(tmp_path, caplog):
-    s = _project(tmp_path)
+def test_contract_error_exit_1_before_spark(tmp_path, settings, caplog):
+    s = _project(tmp_path, settings)
     (s.config_dir / "silver_schema.yml").write_text("version: 1\n")
     assert main(s) == 1
     assert "config error" in caplog.text
@@ -186,8 +186,8 @@ def drop_rule(path: Path, rule_id: str) -> None:
     path.write_text(yaml.safe_dump(data, sort_keys=False))
 
 
-def test_interface_violation_exit_1_before_spark(tmp_path, caplog, monkeypatch):
-    s = _project(tmp_path)
+def test_interface_violation_exit_1_before_spark(tmp_path, settings, caplog, monkeypatch):
+    s = _project(tmp_path, settings)
     drop_rule(s.config_dir / "silver_rules.yml", "resolved_order")
     monkeypatch.setattr(run_pipeline, "get_spark", lambda *a, **k: pytest.fail("spark started"))
     assert main(s) == 1
@@ -197,3 +197,10 @@ def test_interface_violation_exit_1_before_spark(tmp_path, caplog, monkeypatch):
 def test_silver_has_every_interface_column(run1):  # proves the static model matches the engine
     cols = run1["silver_cols"]
     assert {r.name for r in load_gold_interface(interface_path(run1["settings"]), "tickets")} <= cols
+
+
+def test_project_pins_the_session_test_db(tmp_path, settings, monkeypatch):
+    """_project must take the session test db from the `settings` fixture, never from the env
+    (run alone, a test calling get_settings() could bootstrap against `warehouse`)."""
+    monkeypatch.setenv("PG_DB", "warehouse")
+    assert _project(tmp_path, settings).pg.db == settings.pg.db != "warehouse"

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -11,8 +11,8 @@ class PgSettings:
     port: int
     db: str
     admin_user: str
-    admin_password: str
-    passwords: dict[str, str]  # keyed by role name
+    admin_password: str = field(repr=False)
+    passwords: dict[str, str] = field(repr=False)  # keyed by role name; never in repr/logs
 
 
 @dataclass(frozen=True)

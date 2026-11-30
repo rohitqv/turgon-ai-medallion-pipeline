@@ -50,3 +50,10 @@ def test_get_spark_defaults_unchanged_without_extra_conf(monkeypatch, settings):
 def test_get_spark_extra_conf_overrides(monkeypatch, settings):
     conf = _conf_for(monkeypatch, settings, extra_conf={"spark.sql.shuffle.partitions": "1"})
     assert conf["spark.sql.shuffle.partitions"] == "1"
+
+
+def test_jvm_timezone_is_utc(monkeypatch, settings):
+    conf = _conf_for(monkeypatch, settings)
+    for key in ("spark.driver.extraJavaOptions", "spark.executor.extraJavaOptions"):
+        assert "-Duser.timezone=UTC" in conf[key], key
+    assert "-Dderby.system.home=" in conf["spark.driver.extraJavaOptions"]

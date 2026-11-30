@@ -26,7 +26,7 @@ with ranked as (
            case when t.resolved_at_flag is null and t.date_order_flag is null
                      and t.resolution_presence_flag is null then t.resolved_at end as ended_at,
            case when t.sla_hours_flag is null and t.sla_hours > 0 then t.sla_hours end as valid_sla_hours,
-           t.status_date_conflict, current_timestamp as snapshot_at
+           t.status_date_conflict, (current_timestamp at time zone 'utc') as snapshot_at
     from incident_groups g
     left join tickets t on t.ticket_id = g.incident_group and t.incident_group = g.incident_group
 ), measured as (

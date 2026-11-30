@@ -72,6 +72,8 @@ def bootstrap(settings: Settings) -> None:
                 verb = "alter role {} password %s" if cur.fetchone() else "create role {} login password %s"
                 cur.execute(sql.SQL(verb).format(sql.Identifier(role)), (settings.pg.passwords[role],))
                 cur.execute(sql.SQL("alter role {} set search_path = public").format(sql.Identifier(role)))
+            # A runaway LLM-written proposal query (cross joins, generate-heavy SQL) cannot hold the db.
+            cur.execute("alter role dbt_proposal set statement_timeout = '60s'")
             cur.execute("revoke create on schema public from public")
             # No CREATE on the database for dbt roles (a role-named schema would hijack another
             # role's search_path). Revoke converges databases bootstrapped by earlier versions.

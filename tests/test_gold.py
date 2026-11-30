@@ -153,3 +153,10 @@ def test_gold_output_types(settings, gold_build):
         ("mart_vendor_scorecard", "median_resolution_hours"),
     ):
         assert typ(table, col) == "double precision", (table, col)
+
+
+def test_service_pressure_snapshot_is_utc_timestamp(settings, gold_build):
+    """snapshot_at is compared with timestamp (no tz) opened_at: it must be a UTC timestamp too,
+    not a session-timezone-dependent timestamptz."""
+    types = dict(columns(settings, "gold", "mart_site_incident_service_pressure"))
+    assert types["snapshot_at"] == types["opened_month"].replace("date", "timestamp without time zone")

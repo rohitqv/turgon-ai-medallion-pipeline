@@ -117,3 +117,21 @@ def test_settings_pg_from_env(monkeypatch, tmp_path):
 
 def test_tests_never_touch_warehouse_db(settings):
     assert get_settings().pg.db == settings.pg.db != "warehouse"
+
+
+def test_dbt_proposal_has_statement_timeout(settings):
+    bootstrap(settings)  # idempotent
+    rows = run(settings, "admin", "select rolconfig from pg_roles where rolname = 'dbt_proposal'", fetch=True)
+    assert "statement_timeout=60s" in rows[0][0]
+    assert run(settings, "dbt_proposal", "show statement_timeout", fetch=True) == [("1min",)]
+
+
+def test_settings_repr_hides_passwords(monkeypatch, tmp_path):
+    secrets = {"PG_ADMIN_PASSWORD": "adm-s3cret", "PG_PIPELINE_PASSWORD": "pip-s3cret",
+               "PG_DBT_GOLD_PASSWORD": "gold-s3cret", "PG_DBT_PROPOSAL_PASSWORD": "prop-s3cret"}
+    for k, v in secrets.items():
+        monkeypatch.setenv(k, v)
+    s = get_settings(tmp_path)
+    assert s.pg.passwords["dbt_gold"] == "gold-s3cret"
+    for text in (repr(s), repr(s.pg), str(s)):
+        assert not any(v in text for v in secrets.values()), text
