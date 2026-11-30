@@ -8,7 +8,7 @@ import pytest
 from pipeline.common.settings import get_settings
 
 ROOT = Path(__file__).resolve().parents[1]
-SKIP_DIRS = {".git", "docs", "proposals", "data", "state", ".superpowers", "__pycache__"}
+SKIP_DIRS = {"docs", "proposals", "data", "state", "__pycache__", "spark-warehouse", "metastore_db"}
 
 # (regex of an old module path that must no longer appear in code/config, label)
 MOVED = [
@@ -23,11 +23,15 @@ MOVED = [
 ]
 
 
-def _code_files():
-    for p in ROOT.rglob("*"):
+def _code_files(root=ROOT):
+    for p in root.rglob("*"):
         if p == Path(__file__).resolve():  # this file names the old paths on purpose
             continue
-        if p.is_file() and not SKIP_DIRS & set(p.relative_to(ROOT).parts) and (
+        parts = p.relative_to(root).parts[:-1]
+        # dot-dirs (.git, .claude worktrees, .venv, caches) and runtime dirs hold copies, not our code
+        if any(d.startswith(".") for d in parts) or SKIP_DIRS & set(parts):
+            continue
+        if p.is_file() and (
             p.suffix in {".py", ".yml", ".yaml", ".md", ".toml", ".sql"}
             or p.name in {"Makefile", "Dockerfile", ".gitignore"}
         ):
@@ -72,3 +76,13 @@ def test_gold_proposals_dir_is_gitignored():
 def test_no_dbt_artifacts_in_project_dir():
     d = ROOT / "pipeline" / "gold_dbt"
     assert not (d / "target").exists() and not (d / "logs").exists()
+
+
+def test_scan_skips_dot_dirs_and_runtime_dirs(tmp_path):
+    for rel in (".claude/worktrees/x/pipeline/a.py", ".venv/lib/b.py", "spark-warehouse/c.yml",
+                "metastore_db/d.sql", "state/e.py"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("from pipeline.gold import run_dbt\n")
+    (tmp_path / "pipeline").mkdir()
+    (tmp_path / "pipeline" / "kept.py").write_text("")
+    assert [p.relative_to(tmp_path).as_posix() for p in _code_files(tmp_path)] == ["pipeline/kept.py"]
