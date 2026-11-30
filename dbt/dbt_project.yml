@@ -1,0 +1,37 @@
+name: medallion_gold
+version: "1.0.0"
+config-version: 2
+profile: medallion
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+# Only vendor_type.csv is a dbt seed; the other files in config/seeds are
+# consumed by the silver engine; seeds are allow-listed below.
+seed-paths: ["../config/seeds"]
+target-path: "../state/dbt_target"
+log-path: "../state/dbt_logs"
+clean-targets: ["../state/dbt_target"]
+
+models:
+  medallion_gold:
+    +materialized: table
+    +file_format: delta
+    +schema: gold
+    # Validation workspace of the gold agent (agents/gold_agent.py): written and removed per
+    # validation, never committed. With the generate_schema_name override this lands in exactly
+    # `gold_proposal` (no target-schema prefix), so trial tables never touch `gold`.
+    # Disabled unless the agent's validation passes `--vars '{gold_proposals: true}'`, so a normal
+    # `dbt build` never picks up a proposal even if one is in the directory.
+    proposals:
+      +schema: gold_proposal
+      +enabled: "{{ var('gold_proposals', false) }}"
+
+seeds:
+  medallion_gold:
+    +file_format: delta
+    +schema: gold
+    # Allow-list: every seed is disabled unless enabled explicitly below.
+    +enabled: false
+    vendor_type:
+      +enabled: true

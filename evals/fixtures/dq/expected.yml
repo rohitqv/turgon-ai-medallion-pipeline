@@ -1,0 +1,66 @@
+# Planted issues per synthetic fixture. row_ids are values of the row_id column.
+# fx07: the planted row is the later copy of the pair (rows 10 and 11).
+fx01:
+- id: cost_sentinels
+  level: column
+  row_ids:
+  - 3
+  - 7
+  - 11
+  - 15
+  - 19
+fx02:
+- id: mixed_timestamp_formats
+  level: column
+  row_ids:
+  - 4
+  - 8
+  - 12
+  - 16
+  - 20
+  - 24
+fx03:
+- id: resolved_before_created
+  level: cross_column
+  row_ids:
+  - 5
+  - 10
+  - 15
+  - 20
+fx04:
+- id: status_date_conflict
+  level: cross_column
+  row_ids:
+  - 6
+  - 12
+  - 18
+  - 24
+  - 30
+fx05:
+- id: junk_keys
+  level: column
+  row_ids:
+  - 2
+  - 9
+  - 17
+  - 25
+fx06:
+- id: declared_duplicate_reference
+  level: cross_row
+  row_ids:
+  - 8
+  - 16
+  - 24
+fx07:
+- id: undeclared_near_duplicate
+  level: cross_row
+  row_ids:
+  - 11
+fx08:
+- id: test_records
+  level: column
+  row_ids:
+  - 4
+  - 13
+  - 22
+  - 31

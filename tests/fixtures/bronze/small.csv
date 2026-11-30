@@ -1,0 +1,6 @@
+ticket_id,created_at,category,description,cost
+T1,2024-01-01,HVAC,Broken AC,10
+T2,2024-01-02,Plumbing,"Leak, kitchen sink",
+T3,2024-01-03,Power,Breaker tripped,25.5
+T4,2024-01-04,HVAC,Too cold,
+T5,2024-01-05,Fire,Alarm beeping,7

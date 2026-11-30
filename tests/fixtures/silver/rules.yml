@@ -1,0 +1,46 @@
+rules:
+- id: test_rows
+  type: test_record
+  columns: [description]
+  params: {columns: [description]}
+  action: quarantine
+  why: drop test data
+  proposed_by: test
+- id: money_cost
+  type: parse_money
+  columns: [cost]
+  params: {allow_negative: false}
+  action: nullify
+  why: costs are non-negative
+  proposed_by: test
+- id: category_map
+  type: enum_map
+  columns: [category]
+  params: {seed: category_map}
+  action: fix
+  why: canonical categories
+  proposed_by: test
+- id: resolved_order
+  type: field_order
+  params: {before: created_at, after: resolved_at, flag_column: resolved_at_flag, flag_value: resolved_before_created}
+  action: flag
+  why: resolution cannot precede creation
+  proposed_by: test
+- id: ref_extract
+  type: reference_extract
+  params: {source_column: description, regex: 'see (T-\d+)', output_column: related_ref, key_column: ticket_id}
+  action: flag
+  why: link related records
+  proposed_by: test
+- id: corroborate_ref
+  type: corroborate
+  params:
+    reference_column: related_ref
+    key_column: ticket_id
+    signals: [{kind: equal, column: cost}, {kind: equal, column: category}]
+    confirmed_min: 2
+    plausible_min: 1
+    output_column: related_tier
+  action: flag
+  why: tier the reference
+  proposed_by: test

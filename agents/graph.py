@@ -1,0 +1,283 @@
+"""The one shared agent graph: generate -> validate -> review -> human_review -> promote."""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Literal, TypedDict
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.tools import BaseTool
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
+from pydantic import BaseModel
+
+from agents import state_db
+from agents.llm import LLM
+from agents.render import load_prompt, render
+from pipeline.settings import Settings
+
+MAX_GENERATE_TOOL_CALLS = 8
+MAX_REVIEW_TOOL_CALLS = 3
+MAX_REGENERATIONS = 2
+
+
+class RiskFlag(BaseModel):
+    item: str
+    severity: Literal["low", "medium", "high"]
+    reason: str
+
+
+class ReviewResult(BaseModel):
+    verdict: Literal["ok", "concerns"]
+    risk_flags: list[RiskFlag]
+    notes: str
+
+
+@dataclass
+class AgentSpec:
+    name: str
+    output_model: type[BaseModel]
+    tools: list[BaseTool]
+    build_context: Callable[[], dict[str, str]]
+    validate: Callable[[BaseModel], list[str]]
+    render_artifact: Callable[[BaseModel], tuple[str, str]]
+    promote: Callable[[BaseModel], list[Path]]
+    prompt: str = "generate"  # prompt file under agents/prompts/<name>/ used by the generate node
+    # optional: when set, promote receives the human decision ({"action","by","reason"}) too and
+    # `promote` is not called by the graph (lets artifacts record the approver)
+    promote_decided: Callable[[BaseModel, dict], list[Path]] | None = None
+
+
+class AgentState(TypedDict):
+    proposal_id: str
+    context: dict
+    proposal: dict | None
+    errors: list[str]
+    attempt: int
+    review: dict | None
+    decision: dict | None
+
+
+def _run_tools(msg: AIMessage, tools: dict[str, BaseTool], budget: int) -> tuple[list[ToolMessage], int]:
+    """Execute the tool calls of one AI message within `budget`; returns messages and calls used."""
+    out, used = [], 0
+    for call in msg.tool_calls:
+        if used >= budget:
+            out.append(ToolMessage(content="ERROR: tool budget exhausted", tool_call_id=call["id"]))
+            continue
+        used += 1
+        tool = tools.get(call["name"])
+        if tool is None:
+            result = f"ERROR: unknown tool {call['name']}"
+        else:
+            try:
+                result = tool.invoke(call["args"])
+            except Exception as e:  # tools should not raise, but never crash the graph
+                result = f"ERROR: {e}"
+        out.append(ToolMessage(content=str(result), tool_call_id=call["id"]))
+    return out, used
+
+
+def _tool_then_json(llm: LLM, messages: list[BaseMessage], tools: list[BaseTool], max_calls: int,
+                    schema: type[BaseModel], *, agent: str, proposal_id: str) -> BaseModel:
+    """Tool loop (<= max_calls executions), then a final tool-free structured call."""
+    convo = list(messages)
+    by_name = {t.name: t for t in tools}
+    used = 0
+    while tools:
+        msg = llm.chat_with_tools(convo, tools, agent=agent, proposal_id=proposal_id)
+        convo.append(msg)
+        if not msg.tool_calls:
+            break
+        results, n = _run_tools(msg, by_name, max_calls - used)
+        convo.extend(results)
+        used += n
+        if used >= max_calls:
+            convo.append(HumanMessage(content="Tool budget exhausted. Give your final answer now "
+                                              "without further tool calls."))
+            break
+    return llm.call_json(convo, schema, agent=agent, proposal_id=proposal_id)
+
+
+def build_graph(spec: AgentSpec, llm_mid: LLM | None, llm_review: LLM | None, checkpointer):
+    agent = spec.name
+    review_tools = [t for t in spec.tools if t.name == "test_rule"]
+
+    def generate(state: AgentState) -> dict:
+        prompt = render(load_prompt(agent, spec.prompt), **state["context"])
+        messages: list[BaseMessage] = [HumanMessage(content=prompt)]
+        attempt = state["attempt"]
+        if state["errors"]:  # regeneration: original context + last proposal + errors only
+            attempt += 1
+            errs = "\n".join(f"- {e}" for e in state["errors"])
+            messages.append(HumanMessage(content=(
+                f"Your previous proposal:\n{json.dumps(state['proposal'], indent=2)}\n\n"
+                f"It failed validation with these errors:\n{errs}\n\nReturn a corrected proposal.")))
+        out = _tool_then_json(llm_mid, messages, spec.tools, MAX_GENERATE_TOOL_CALLS,
+                              spec.output_model, agent=agent, proposal_id=state["proposal_id"])
+        return {"proposal": out.model_dump(mode="json"), "attempt": attempt}
+
+    def validate(state: AgentState) -> dict:
+        errors = spec.validate(spec.output_model.model_validate(state["proposal"]))
+        return {"errors": list(errors)}
+
+    # node is "ai_review": "review" is taken by the state key of the same name
+    def after_validate(state: AgentState) -> str:
+        if not state["errors"]:
+            return "ai_review"
+        return "generate" if state["attempt"] < MAX_REGENERATIONS else "needs_human"
+
+    def needs_human(state: AgentState) -> dict:
+        return {}
+
+    def review(state: AgentState) -> dict:
+        ctx = state["context"]
+        profile = ctx["profile"] if "profile" in ctx else json.dumps(ctx, indent=2)
+        prompt = render(load_prompt("review", "review"), profile=profile,
+                        proposal=json.dumps(state["proposal"], indent=2))
+        res = _tool_then_json(llm_review, [HumanMessage(content=prompt)], review_tools,
+                              MAX_REVIEW_TOOL_CALLS, ReviewResult, agent="review",
+                              proposal_id=state["proposal_id"])
+        return {"review": res.model_dump(mode="json")}
+
+    def human_review(state: AgentState) -> dict:
+        decision = interrupt({"proposal_id": state["proposal_id"], "agent": agent,
+                              "review": state["review"]})
+        return {"decision": decision}
+
+    def after_human(state: AgentState) -> str:
+        return "promote" if state["decision"]["action"] == "approve" else END
+
+    def promote(state: AgentState) -> dict:
+        model = spec.output_model.model_validate(state["proposal"])
+        if spec.promote_decided is not None:
+            spec.promote_decided(model, state["decision"])
+        else:
+            spec.promote(model)
+        return {}
+
+    g = StateGraph(AgentState)
+    for name, fn in [("generate", generate), ("validate", validate), ("needs_human", needs_human),
+                     ("ai_review", review), ("human_review", human_review), ("promote", promote)]:
+        g.add_node(name, fn)
+    g.add_edge(START, "generate")
+    g.add_edge("generate", "validate")
+    g.add_conditional_edges("validate", after_validate,
+                            {"ai_review": "ai_review", "generate": "generate", "needs_human": "needs_human"})
+    g.add_edge("needs_human", END)
+    g.add_edge("ai_review", "human_review")
+    g.add_conditional_edges("human_review", after_human, {"promote": "promote", END: END})
+    g.add_edge("promote", END)
+    return g.compile(checkpointer=checkpointer)
+
+
+# -- orchestration ------------------------------------------------------------------------
+def make_checkpointer(settings: Settings) -> SqliteSaver:
+    settings.agent_db.parent.mkdir(parents=True, exist_ok=True)
+    # SqliteSaver.from_conn_string is a context manager in this version; own the connection instead.
+    return SqliteSaver(sqlite3.connect(str(settings.agent_db), check_same_thread=False))
+
+
+def _cap() -> float:
+    return float(os.environ.get("AGENT_COST_CAP_USD", "1.0"))
+
+
+def _config(proposal_id: str) -> dict:
+    return {"configurable": {"thread_id": proposal_id}}
+
+
+def _inline(text, limit: int = 500) -> str:
+    """LLM free text as one inert line: whitespace collapsed, truncated, in a code span."""
+    t = " ".join(str(text).split()).replace("`", "'")
+    if len(t) > limit:
+        t = t[:limit] + "..."
+    return f"`{t}`"
+
+
+def _summary_md(proposal_id: str, spec: AgentSpec, state: dict, status: str,
+                error: str | None = None) -> str:
+    """Fixed layout; structured fields come from validated models, free text goes via _inline."""
+    lines = [f"# Proposal {proposal_id}", "", f"- agent: {spec.name}", f"- status: {status}",
+             f"- regenerations: {state['attempt']}", ""]
+    if error:
+        lines += ["## Error", "", f"- {_inline(error, 300)}", ""]
+    if state.get("proposal") is not None:
+        lines += ["## Proposal summary", "", f"- {_inline(json.dumps(state['proposal']))}", ""]
+    lines += ["## Validator results", ""]
+    lines += [f"- {_inline(e)}" for e in state["errors"]] if state["errors"] else ["- all checks passed"]
+    rev = state.get("review")
+    lines += ["", "## Review", ""]
+    if rev:
+        res = ReviewResult.model_validate(rev)
+        lines += [f"- verdict: {res.verdict}", f"- notes: {_inline(res.notes)}", "", "### Risk flags", ""]
+        lines += [f"- [{f.severity}] item: {_inline(f.item)} reason: {_inline(f.reason)}"
+                  for f in res.risk_flags] or ["- none"]
+    else:
+        lines.append("- not available")
+    return "\n".join(lines) + "\n"
+
+
+def run_agent(spec: AgentSpec, settings: Settings, *, llm_mid: LLM | None = None,
+              llm_review: LLM | None = None, kind: str = "proposal") -> str:
+    conn = state_db.connect(settings.agent_db)
+    llm_mid = llm_mid or LLM("mid", conn, _cap())
+    llm_review = llm_review or LLM("judge", conn, _cap())
+    pid = state_db.create_proposal(conn, spec.name, kind)
+    graph = build_graph(spec, llm_mid, llm_review, make_checkpointer(settings))
+    out_dir = settings.root / "proposals" / spec.name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary = out_dir / f"{pid}.md"
+    try:
+        graph.invoke({"proposal_id": pid, "context": spec.build_context(), "proposal": None,
+                      "errors": [], "attempt": 0, "review": None, "decision": None}, _config(pid))
+    except Exception as e:
+        vals = graph.get_state(_config(pid)).values or {}
+        state = {"attempt": vals.get("attempt", 0), "errors": vals.get("errors", []),
+                 "proposal": vals.get("proposal"), "review": vals.get("review")}
+        summary.write_text(_summary_md(pid, spec, state, "needs_human",
+                                       error=f"{type(e).__name__}: {e}"))
+        state_db.set_proposal(conn, pid, status="needs_human",
+                              summary_path=str(summary.relative_to(settings.root)))
+        raise
+    state = graph.get_state(_config(pid)).values
+    status = "needs_human" if state["errors"] else "proposed"
+    model = spec.output_model.model_validate(state["proposal"])
+    suffix, content = spec.render_artifact(model)
+    artifact = out_dir / f"{pid}.{suffix.lstrip('.')}"
+    artifact.write_text(content)
+    summary.write_text(_summary_md(pid, spec, state, status))
+    flags = (state.get("review") or {}).get("risk_flags", [])
+    state_db.set_proposal(conn, pid, status=status,
+                          artifact_path=str(artifact.relative_to(settings.root)),
+                          summary_path=str(summary.relative_to(settings.root)),
+                          risk_flags_json=json.dumps(flags))
+    return pid
+
+
+def resume(spec: AgentSpec, proposal_id: str, decision: dict, settings: Settings) -> None:
+    """Resume the paused thread with {"action","by","reason"}; records the outcome in state_db."""
+    if decision.get("action") not in ("approve", "reject"):
+        raise ValueError(f"unknown action {decision.get('action')!r}")
+    conn = state_db.connect(settings.agent_db)
+    current = next((r for r in state_db.list_proposals(conn) if r["id"] == proposal_id), None)
+    if current is None:
+        raise ValueError(f"no such proposal {proposal_id}")
+    if decision["action"] == "reject" and current["status"] == "needs_human":
+        state_db.set_proposal(conn, proposal_id, status="rejected", approved_by=decision.get("by"),
+                              reason=decision.get("reason"),
+                              decided_at=datetime.now(timezone.utc).isoformat())
+        return
+    graph = build_graph(spec, None, None, make_checkpointer(settings))
+    if "human_review" not in graph.get_state(_config(proposal_id)).next:
+        raise ValueError(f"proposal {proposal_id} is not awaiting a human decision")
+    graph.invoke(Command(resume=decision), _config(proposal_id))
+    approved = decision["action"] == "approve"
+    state_db.set_proposal(
+        conn, proposal_id, status="approved" if approved else "rejected",
+        approved_by=decision.get("by"), reason=decision.get("reason"),
+        decided_at=datetime.now(timezone.utc).isoformat())

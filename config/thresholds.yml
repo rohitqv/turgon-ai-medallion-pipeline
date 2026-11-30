@@ -1,0 +1,6 @@
+quarantine_rate_fail: 0.05
+row_count_change_warn: 0.50
+null_rate_delta_warn: 0.10
+unmapped_enum_warn: 0.02
+parse_rate_warn: 0.95
+dbt_test_failure: fail

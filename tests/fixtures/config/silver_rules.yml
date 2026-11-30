@@ -1,0 +1,40 @@
+rules:
+- id: ts_created
+  type: parse_timestamp
+  columns: [created_at]
+  params:
+    formats: [yyyy-MM-dd HH:mm:ss, MM/dd/yyyy]
+  action: nullify
+  why: normalize timestamps
+  proposed_by: test
+- id: money_cost
+  type: parse_money
+  columns: [cost]
+  params:
+    allow_negative: false
+  action: nullify
+  why: costs are non-negative
+  proposed_by: test
+- id: ref_extract
+  type: reference_extract
+  params:
+    source_column: description
+    regex: 'see (T-\d+)'
+    output_column: related_ref
+    key_column: ticket_id
+  action: flag
+  why: link related tickets
+  proposed_by: test
+- id: corroborate_ref
+  type: corroborate
+  params:
+    reference_column: related_ref
+    key_column: ticket_id
+    signals:
+    - {kind: equal, column: cost}
+    confirmed_min: 2
+    plausible_min: 1
+    output_column: related_tier
+  action: flag
+  why: tier the reference
+  proposed_by: test

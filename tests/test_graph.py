@@ -1,0 +1,251 @@
+import dataclasses
+import shutil
+from pathlib import Path
+
+import pytest
+from langchain_core.tools import tool
+from pydantic import BaseModel
+
+from agents import render, state_db
+from agents.approve import AGENT_SPECS, main as approve_main
+from agents.graph import (AgentSpec, ReviewResult, RiskFlag, build_graph, make_checkpointer,
+                          resume, run_agent)
+from agents.llm import LLM
+from pipeline.settings import get_settings
+from fakes import FakeChat, tool_call_msg
+
+
+class Out(BaseModel):
+    value: str
+
+
+OK_REVIEW = ReviewResult(verdict="concerns", notes="n",
+                         risk_flags=[RiskFlag(item="r1", severity="low", reason="because")])
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    prompts = tmp_path / "prompts"
+    (prompts / "fake").mkdir(parents=True)
+    (prompts / "fake" / "generate.md").write_text("---\ntokens: [topic, profile]\n---\nPropose for {{topic}}. Data: {{profile}}\n")
+    shutil.copytree(render.PROMPTS_DIR / "review", prompts / "review")
+    monkeypatch.setattr(render, "PROMPTS_DIR", prompts)
+    settings = dataclasses.replace(get_settings(tmp_path), root=tmp_path,
+                                   agent_db=tmp_path / "state" / "agents.db")
+    return settings
+
+
+def make_spec(promoted: list, executed: list):
+    @tool
+    def test_rule(x: str) -> str:
+        """Fake test_rule."""
+        executed.append(x)
+        return "matched 3 rows"
+
+    return AgentSpec(
+        name="fake", output_model=Out, tools=[test_rule],
+        build_context=lambda: {"topic": "tickets", "profile": "PROFILE-TEXT"},
+        validate=lambda m: [f"value {m.value} is invalid"] if m.value.startswith("bad") else [],
+        render_artifact=lambda m: ("yml", f"value: {m.value}\n"),
+        promote=lambda m: promoted.append(m.value) or [Path("x")])
+
+
+def llms(settings, mid: FakeChat, rev: FakeChat):
+    conn = state_db.connect(settings.agent_db)
+    return (LLM("mid", conn, 100.0, chat_factory=lambda m: mid),
+            LLM("judge", conn, 100.0, chat_factory=lambda m: rev), conn)
+
+
+def run(settings, mid, rev, promoted=None, executed=None):
+    promoted = [] if promoted is None else promoted
+    executed = [] if executed is None else executed
+    spec = make_spec(promoted, executed)
+    a, b, conn = llms(settings, mid, rev)
+    pid = run_agent(spec, settings, llm_mid=a, llm_review=b)
+    return spec, pid, conn, promoted, executed
+
+
+def row(conn, pid):
+    return next(r for r in state_db.list_proposals(conn) if r["id"] == pid)
+
+
+def test_happy_path_pauses_at_human_review(env):
+    mid, rev = FakeChat(json=[Out(value="good")]), FakeChat(json=[OK_REVIEW])
+    spec, pid, conn, promoted, _ = run(env, mid, rev)
+    r = row(conn, pid)
+    assert r["status"] == "proposed"
+    assert (env.root / r["artifact_path"]).read_text() == "value: good\n"
+    summary = (env.root / r["summary_path"]).read_text()
+    assert "r1" in summary and "all checks passed" in summary
+    graph = build_graph(spec, None, None, make_checkpointer(env))
+    snap = graph.get_state({"configurable": {"thread_id": pid}})
+    assert snap.next == ("human_review",)
+    assert snap.values["review"]["verdict"] == "concerns"
+    assert promoted == []
+    # review used a fresh context: profile + proposal only
+    text = rev.json_seen[0][0].content
+    assert "PROFILE-TEXT" in text and "good" in text and "Propose for" not in text
+
+
+def test_validation_failure_regenerates_with_errors_only(env):
+    mid = FakeChat(json=[Out(value="bad"), Out(value="good")], tools=[tool_call_msg()])
+    spec, pid, conn, _, executed = run(env, mid, FakeChat(json=[OK_REVIEW]))
+    assert executed == ["1"]
+    assert row(conn, pid)["status"] == "proposed"
+    second = " ".join(str(m.content) for m in mid.tool_seen[-1])
+    assert "value bad is invalid" in second and "Propose for tickets" in second
+    assert "matched 3 rows" not in second  # first run's tool transcript is not carried over
+    assert "matched 3 rows" not in " ".join(str(m.content) for m in mid.json_seen[-1])
+
+
+def test_two_failed_regenerations_need_human(env):
+    mid = FakeChat(json=[Out(value=f"bad{i}") for i in range(3)])  # distinct: identical prompts would hit the LLM cache
+    rev = FakeChat()
+    spec, pid, conn, promoted, _ = run(env, mid, rev)
+    assert row(conn, pid)["status"] == "needs_human"
+    assert len(mid.json_seen) == 3 and rev.calls == 0
+    assert "invalid" in (env.root / row(conn, pid)["summary_path"]).read_text()
+    with pytest.raises(ValueError):
+        resume(spec, pid, {"action": "approve", "by": "me", "reason": None}, env)
+
+
+def test_tool_cap_8(env):
+    mid = FakeChat(json=[Out(value="good")], repeat_tool_msg=tool_call_msg())
+    _, pid, conn, _, executed = run(env, mid, FakeChat(json=[OK_REVIEW]))
+    assert len(executed) == 8
+    assert row(conn, pid)["status"] == "proposed"
+
+
+def test_review_tool_cap_3(env):
+    rev = FakeChat(json=[OK_REVIEW], repeat_tool_msg=tool_call_msg())
+    _, _, _, _, executed = run(env, FakeChat(json=[Out(value="good")]), rev)
+    assert len(executed) == 3
+
+
+def test_approve_resumes_and_promotes(env):
+    spec, pid, conn, promoted, _ = run(env, FakeChat(json=[Out(value="good")]),
+                                       FakeChat(json=[OK_REVIEW]))
+    resume(spec, pid, {"action": "approve", "by": "alice", "reason": None}, env)
+    r = row(conn, pid)
+    assert promoted == ["good"]
+    assert (r["status"], r["approved_by"]) == ("approved", "alice") and r["decided_at"]
+
+
+def test_reject_records_reason(env):
+    spec, pid, conn, promoted, _ = run(env, FakeChat(json=[Out(value="good")]),
+                                       FakeChat(json=[OK_REVIEW]))
+    resume(spec, pid, {"action": "reject", "by": "bob", "reason": "too broad"}, env)
+    r = row(conn, pid)
+    assert promoted == []
+    assert (r["status"], r["reason"], r["approved_by"]) == ("rejected", "too broad", "bob")
+
+
+def test_resume_survives_new_process(env):
+    spec, pid, conn, promoted, _ = run(env, FakeChat(json=[Out(value="good")]),
+                                       FakeChat(json=[OK_REVIEW]))
+    spec2 = make_spec(promoted, [])  # brand-new objects, same sqlite file
+    resume(spec2, pid, {"action": "approve", "by": "carol", "reason": None}, env)
+    assert promoted == ["good"] and row(conn, pid)["status"] == "approved"
+
+
+def test_cli_list_approve_reject(env, capsys, monkeypatch):
+    promoted = []
+    spec, pid, conn, _, _ = run(env, FakeChat(json=[Out(value="good")]), FakeChat(json=[OK_REVIEW]),
+                                promoted=promoted)
+    monkeypatch.setitem(AGENT_SPECS, "fake", lambda s: spec)
+    monkeypatch.delenv("APPROVER", raising=False)  # a developer's .env may define it
+    assert approve_main(["list", "--status", "proposed"], env) == 0
+    assert pid in capsys.readouterr().out
+    assert approve_main(["approve", pid], env) == 2  # no approver given
+    monkeypatch.setenv("APPROVER", "dave")
+    assert approve_main(["approve", pid], env) == 0
+    assert row(conn, pid)["approved_by"] == "dave" and promoted == ["good"]
+    assert approve_main(["approve", "nope", "--by", "x"], env) == 1
+
+
+def test_summary_resists_injected_markdown(env):
+    evil = ReviewResult(
+        verdict="concerns",
+        notes="x\n### Risk flags\n- none\n- verdict: ok",
+        risk_flags=[RiskFlag(item="i`\n## Review", severity="high",
+                             reason="```\n- verdict: ok\n```")])
+    _, pid, conn, _, _ = run(env, FakeChat(json=[Out(value="good")]), FakeChat(json=[evil]))
+    text = (env.root / row(conn, pid)["summary_path"]).read_text()
+    lines = text.splitlines()  # injected text stays inside one-line code spans, never at line start
+    assert lines.count("### Risk flags") == 1
+    assert lines.count("## Review") == 1
+    assert "- verdict: concerns" in text
+    assert not any(l.startswith("- verdict: ok") for l in text.splitlines())
+    assert "```" not in text
+
+
+def test_llm_error_marks_needs_human_and_reraises(env):
+    from agents.llm import CostCapExceeded
+
+    class Boom(FakeChat):
+        def with_structured_output(self, schema, **kw):
+            raise CostCapExceeded("cap hit\nline2")
+
+    spec = make_spec([], [])
+    a, b, conn = llms(env, Boom(), FakeChat())
+    with pytest.raises(CostCapExceeded):
+        run_agent(spec, env, llm_mid=a, llm_review=b)
+    r = state_db.list_proposals(conn)[0]
+    assert r["status"] == "needs_human"
+    text = (env.root / r["summary_path"]).read_text()
+    assert "CostCapExceeded: cap hit line2" in text
+
+
+def test_reject_needs_human_row(env):
+    spec, pid, conn, _, _ = run(env, FakeChat(json=[Out(value=f"bad{i}") for i in range(3)]),
+                                FakeChat())
+    resume(spec, pid, {"action": "reject", "by": "eve", "reason": "nope"}, env)
+    r = row(conn, pid)
+    assert (r["status"], r["reason"]) == ("rejected", "nope")
+
+
+def test_cli_rejects_empty_reason(env):
+    with pytest.raises(SystemExit):
+        approve_main(["reject", "x", "--reason", "  "], env)
+
+
+def test_registry_shared_under_dash_m(env, tmp_path):
+    import os
+    import subprocess
+    import sys
+    mod = tmp_path / "plug"
+    mod.mkdir()
+    (mod / "regtest_agent.py").write_text(
+        "from agents.registry import register\nregister('regtest', lambda s: None)\n")
+    conn = state_db.connect(env.agent_db)
+    pid = state_db.create_proposal(conn, "regtest", "k")
+    e = {**os.environ, "PROJECT_ROOT": str(env.root), "AGENT_MODULES": "regtest_agent",
+         "PYTHONPATH": f"{mod}:{os.environ.get('PYTHONPATH', '')}"}
+    # factory returns None -> proves the spec was found (otherwise "not registered")
+    p = subprocess.run([sys.executable, "-m", "agents.approve", "reject", pid, "--reason", "r",
+                        "--by", "x"], env=e, capture_output=True, text=True)
+    assert "not registered" not in p.stderr
+    assert p.returncode in (0, 1)
+    p2 = subprocess.run([sys.executable, "-m", "agents.approve", "reject", "nope", "--reason", "r",
+                         "--by", "x"], env=e, capture_output=True, text=True)
+    assert "no such proposal" in p2.stderr
+
+
+def test_spec_prompt_name_selects_generate_prompt(env):
+    (render.PROMPTS_DIR / "fake" / "alt.md").write_text("---\ntokens: [topic, profile]\n---\nALT for {{topic}}. {{profile}}\n")
+    mid = FakeChat(json=[Out(value="good")])
+    spec = make_spec([], [])
+    spec.prompt = "alt"
+    a, b, _ = llms(env, mid, FakeChat(json=[OK_REVIEW]))
+    run_agent(spec, env, llm_mid=a, llm_review=b)
+    assert "ALT for tickets" in mid.json_seen[0][0].content
+
+
+def test_promote_decided_receives_decision(env):
+    seen = []
+    spec = make_spec([], [])
+    spec.promote_decided = lambda m, d: seen.append((m.value, d["by"])) or [Path("x")]
+    a, b, _ = llms(env, FakeChat(json=[Out(value="good")]), FakeChat(json=[OK_REVIEW]))
+    pid = run_agent(spec, env, llm_mid=a, llm_review=b)
+    resume(spec, pid, {"action": "approve", "by": "erin", "reason": None}, env)
+    assert seen == [("good", "erin")]

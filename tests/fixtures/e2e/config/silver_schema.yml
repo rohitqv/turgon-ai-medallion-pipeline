@@ -1,0 +1,72 @@
+version: 1
+source: tickets
+key: ticket_id
+columns:
+- name: ticket_id
+  type: string
+  semantic_type: identifier
+  description: Ticket primary key
+- name: created_at
+  type: timestamp
+  semantic_type: timestamp
+  formats: [yyyy-MM-dd HH:mm:ss, "yyyy-MM-dd'T'HH:mm:ss", dd-MMM-yyyy HH:mm, MM/dd/yyyy, yyyy-MM-dd]
+- name: resolved_at
+  type: timestamp
+  semantic_type: timestamp
+  formats: [yyyy-MM-dd HH:mm:ss, "yyyy-MM-dd'T'HH:mm:ss", dd-MMM-yyyy HH:mm, MM/dd/yyyy, yyyy-MM-dd]
+  required: false
+- name: category
+  type: string
+  semantic_type: enum
+- name: priority
+  type: string
+  semantic_type: enum
+  required: false
+- name: status
+  type: string
+  semantic_type: enum
+- name: building
+  type: string
+  semantic_type: location
+  required: false
+- name: description
+  type: string
+  semantic_type: free_text
+  sensitivity: may_contain_pii
+- name: submitted_by
+  type: string
+  semantic_type: person_name
+  sensitivity: pii
+  required: false
+- name: assigned_to
+  type: string
+  semantic_type: org_name
+  required: false
+- name: resolution_notes
+  type: string
+  semantic_type: free_text
+  sensitivity: may_contain_pii
+  required: false
+- name: cost
+  type: double
+  semantic_type: money
+  sensitivity: financial
+  required: false
+- name: sla_hours
+  type: double
+  semantic_type: duration_hours
+  required: false
+incidents:
+  reference_column: claimed_duplicate_of
+  tier_column: duplicate_claim_tier
+enrichments:
+- seed: description_enrichment
+  source_column: description
+  key_kind: normalized_hash
+  seed_key: description_hash
+  columns: [inferred_category, urgency_signal]
+- seed: notes_enrichment
+  source_column: resolution_notes
+  key_kind: normalized_hash
+  seed_key: notes_hash
+  columns: [notes_implied_status]

@@ -1,0 +1,12 @@
+# Model tiers and prices (USD per 1M tokens, Standard tier, <=272K context).
+# Source: https://developers.openai.com/api/docs/pricing (checked 2026-11-29).
+# cheap: high-volume batched classification. mid: agent generate steps (tools + structured output).
+# judge: AI review node and eval judge — deliberately a different, stronger model than the candidates.
+tiers:
+  cheap: gpt-6-luna
+  mid: gpt-6.2-sol
+  judge: gpt-6.2-astra
+prices_per_million:
+  gpt-6-luna: {input: 0.10, output: 0.50}
+  gpt-6.2-sol: {input: 2.00, output: 10.00}
+  gpt-6.2-astra: {input: 8.00, output: 40.00}

@@ -1,0 +1,37 @@
+version: 1
+source: tickets
+key: ticket_id
+columns:
+- name: ticket_id
+  type: string
+  semantic_type: identifier
+- name: created_at
+  aliases:
+  - created
+  type: timestamp
+  semantic_type: timestamp
+  formats:
+  - yyyy-MM-dd HH:mm:ss
+  - MM/dd/yyyy
+- name: sla_hours
+  aliases:
+  - sla_hrs
+  type: double
+  semantic_type: duration_hours
+  required: false
+- name: cost
+  type: double
+  semantic_type: money
+  sensitivity: financial
+- name: description
+  type: string
+  semantic_type: free_text
+  sensitivity: may_contain_pii
+- name: related_ticket
+  type: string
+  semantic_type: identifier
+  required: false
+incidents:
+  reference_column: related_ref
+  tier_column: related_tier
+enrichments: []

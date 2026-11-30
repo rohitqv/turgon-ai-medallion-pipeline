@@ -1,0 +1,15 @@
+# Expected contract types/formats for the columns of evals/fixtures/dq/fx01.csv (synthetic).
+# The schema eval profiles `fixture` and compares the proposed contract: `type` must match exactly;
+# every expected format must appear in the column's proposed `formats`.
+# `semantic_type`/`required` only build the minimal contract the eval validators use (never scored).
+fixture: dq/fx01.csv
+columns:
+  row_id: {type: int, semantic_type: identifier}
+  ticket_id: {type: string, semantic_type: identifier}
+  created_at: {type: timestamp, semantic_type: timestamp, formats: ["yyyy-MM-dd HH:mm:ss"]}
+  resolved_at: {type: timestamp, semantic_type: timestamp, required: false, formats: ["yyyy-MM-dd HH:mm:ss"]}
+  status: {type: string, semantic_type: enum}
+  category: {type: string, semantic_type: enum}
+  cost: {type: double, semantic_type: money, required: false}
+  description: {type: string, semantic_type: free_text}
+  resolution_notes: {type: string, semantic_type: free_text, required: false}

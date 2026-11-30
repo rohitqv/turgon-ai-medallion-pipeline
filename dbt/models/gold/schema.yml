@@ -1,0 +1,50 @@
+version: 2
+
+models:
+  - name: dim_building
+    columns:
+      - name: building_key
+        tests: [unique, not_null]
+  - name: dim_category
+    columns:
+      - name: category_key
+        tests: [unique, not_null]
+  - name: dim_vendor
+    columns:
+      - name: vendor_key
+        tests: [unique, not_null]
+  - name: dim_date
+    columns:
+      - name: date_key
+        tests: [unique, not_null]
+  - name: fct_tickets
+    columns:
+      - name: ticket_id
+        tests: [unique, not_null]
+      - name: building_key
+        tests:
+          - relationships: {to: ref('dim_building'), field: building_key}
+      - name: category_key
+        tests:
+          - relationships: {to: ref('dim_category'), field: category_key}
+      - name: vendor_key
+        tests:
+          - relationships: {to: ref('dim_vendor'), field: vendor_key}
+      - name: created_date
+        tests:
+          - relationships: {to: ref('dim_date'), field: date_key}
+      - name: status
+        tests:
+          - accepted_values:
+              values: ['Open', 'In Progress', 'Resolved', 'Closed', 'Escalated', 'Pending Vendor', 'Unknown']
+      - name: priority
+        tests:
+          - accepted_values:
+              values: ['Low', 'Medium', 'High', 'Critical', 'Unknown']
+  - name: fct_incidents
+    columns:
+      - name: incident_id
+        tests: [unique, not_null]
+  - name: mart_sla_performance
+  - name: mart_vendor_scorecard
+  - name: mart_cost_by_site

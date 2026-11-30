@@ -1,0 +1,274 @@
+import dataclasses
+import json
+
+import pytest
+from pyspark.sql import Row
+
+from agents import schema_agent as S
+from agents.profiler import masked_bronze
+from agents.registry import AGENT_SPECS
+from agents.render import load_prompt, prompt_tokens, render
+from pipeline.silver.contracts import ColumnSpec, SchemaContract, load_contract, save_contract
+from pipeline.silver.drift import DriftReport
+
+
+@pytest.fixture
+def cfg_settings(settings, tmp_path):
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    return dataclasses.replace(settings, root=tmp_path, config_dir=cfg)
+
+
+@pytest.fixture
+def view(spark):
+    rows = []
+    for i in range(40):
+        rows.append(Row(
+            ticket_id=f"T{i}",
+            # second part > 12 => must be MM/dd, never dd/MM
+            created_at=f"01/{13 + i % 15:02d}/2024 10:00",
+            cost="$12.50" if i % 10 else "garbage-x",
+            status="Open",
+            submitted_by=f"Person {i}",
+        ))
+    df = spark.createDataFrame(rows)
+    df.createOrReplaceTempView("bronze_agent")
+    yield
+    spark.catalog.dropTempView("bronze_agent")
+
+
+def col(name, type_="string", sem="identifier", **kw):
+    return ColumnSpec(name=name, type=type_, semantic_type=sem, **kw)
+
+
+def contract(version=1, cols=None, key="ticket_id"):
+    cols = cols or [
+        col("ticket_id"),
+        col("created_at", "timestamp", "timestamp", formats=["MM/dd/yyyy HH:mm"]),
+        col("cost", "double", "money", formats=[]),
+        col("status", sem="enum"),
+        col("submitted_by", sem="person_name", sensitivity="pii"),
+    ]
+    return SchemaContract(version=version, source="tickets", key=key, columns=cols)
+
+
+def proposal(c=None):
+    return S.SchemaProposal(contract=c or contract(), evidence=[])
+
+
+@pytest.fixture
+def spec(cfg_settings):
+    return S.schema_spec(cfg_settings, "initial")
+
+
+def test_validator_accepts_good_proposal(spark, view, spec):
+    # cost has 10% garbage -> 0.90 >= 0.80
+    assert spec.validate(proposal()) == []
+
+
+def test_validator_rejects_uncovered_column(spark, view, spec):
+    c = contract(cols=[x for x in contract().columns if x.name != "status"])
+    errs = spec.validate(proposal(c))
+    assert any("status" in e and "not covered" in e for e in errs)
+
+
+def test_alias_counts_as_covered(spark, view, spec):
+    cols = [x if x.name != "status" else col("state", sem="enum", aliases=["status"]) for x in contract().columns]
+    assert spec.validate(proposal(contract(cols=cols))) == []
+
+
+def test_validator_rejects_low_parse_rate(spark, view, spec):
+    cols = [x if x.name != "created_at" else col("created_at", "timestamp", "timestamp", formats=["yyyy-MM-dd"])
+            for x in contract().columns]
+    errs = spec.validate(proposal(contract(cols=cols)))
+    assert any("created_at" in e and "parse rate" in e for e in errs)
+
+
+def test_validator_rejects_wrong_day_month_order(spark, view, spec):
+    cols = [x if x.name != "created_at" else col("created_at", "timestamp", "timestamp", formats=["dd/MM/yyyy HH:mm"])
+            for x in contract().columns]
+    errs = spec.validate(proposal(contract(cols=cols)))
+    assert any("day/month" in e and "created_at" in e for e in errs)
+
+
+def test_validator_rejects_missing_key_and_wrong_source(spark, view, spec):
+    c = contract()
+    c = c.model_copy(update={"key": "nope", "source": "other"})
+    errs = spec.validate(proposal(c))
+    assert any("key" in e for e in errs) and any("source" in e for e in errs)
+
+
+def test_swap_day_month():
+    assert S.swap_day_month("dd/MM/yyyy HH:mm") == "MM/dd/yyyy HH:mm"
+    assert S.swap_day_month("M/d/yy") == "d/M/yy"
+    assert S.swap_day_month("yyyy-MM-dd") is None  # not a slash format
+
+
+def test_promote_writes_contract(cfg_settings, spec):
+    paths = spec.promote(proposal())
+    path = cfg_settings.config_dir / "silver_schema.yml"
+    assert paths == [path]
+    assert load_contract(path) == contract()
+
+
+HEADER = "ticket_id,created_at,cost,status,submitted_by\n"
+
+
+@pytest.fixture
+def candidate(tmp_path):
+    p = tmp_path / "cand.csv"
+    p.write_text(HEADER + 'T1,"01/20/2024 10:00",$5.00,Open,Ann Lee\n')
+    return p
+
+
+def old_contract():
+    """Pre-drift contract: the file used to call `status` by the name `state`."""
+    cols = [x if x.name != "status" else col("state", sem="enum") for x in contract().columns]
+    return contract(cols=cols)
+
+
+def migrated(version=2):
+    cols = [x if x.name != "state" else col("state", sem="enum", aliases=["status"]) for x in old_contract().columns]
+    return contract(version=version, cols=cols)
+
+
+def drift_spec(cfg_settings, candidate):
+    save_contract(old_contract(), cfg_settings.config_dir / "silver_schema.yml")
+    drift = DriftReport(missing=["state"], extra=["status"])  # a rename, as check_drift reports it
+    return S.schema_spec(cfg_settings, "drift", drift, candidate)
+
+
+def test_drift_mode_requires_drift_and_candidate(cfg_settings, candidate):
+    with pytest.raises(ValueError):
+        S.schema_spec(cfg_settings, "drift", DriftReport())
+    with pytest.raises(ValueError):
+        S.schema_spec(cfg_settings, "drift", None, candidate)
+
+
+def test_drift_mode_bumps_version_and_adds_alias(spark, view, cfg_settings, candidate):
+    spec = drift_spec(cfg_settings, candidate)
+    assert spec.prompt == "drift"
+    assert spec.validate(proposal(migrated())) == []
+    errs = spec.validate(proposal(migrated(version=1)))
+    assert any("version" in e for e in errs)
+    dropped = migrated().model_copy(update={"columns": [x for x in migrated().columns if x.name != "cost"]})
+    assert any("cost" in e for e in spec.validate(proposal(dropped)))
+    spec.promote(proposal(migrated()))
+    saved = load_contract(cfg_settings.config_dir / "silver_schema.yml")
+    assert saved.version == 2
+    assert next(c for c in saved.columns if c.name == "state").aliases == ["status"]
+
+
+def test_drift_version_bump_alone_is_rejected(spark, view, cfg_settings, candidate):
+    spec = drift_spec(cfg_settings, candidate)
+    errs = spec.validate(proposal(old_contract().model_copy(update={"version": 2})))
+    assert any("state" in e and "drift" in e for e in errs)
+
+
+def test_drift_rejects_column_absent_from_candidate(spark, view, cfg_settings, candidate):
+    spec = drift_spec(cfg_settings, candidate)
+    bad = migrated().model_copy(update={"columns": [*migrated().columns, col("ghost", sem="enum")]})
+    assert any("ghost" in e for e in spec.validate(proposal(bad)))
+
+
+def test_validator_reads_view_fail_closed(spark, cfg_settings, spec):
+    spark.catalog.dropTempView("bronze_agent")
+    with pytest.raises(Exception, match="not registered"):
+        spec.validate(proposal())
+
+
+def test_lazy_spark_not_started_by_spec_or_promote(cfg_settings, monkeypatch):
+    import pipeline.spark as ps
+
+    def boom(*a, **k):
+        raise AssertionError("Spark started")
+
+    monkeypatch.setattr(ps, "get_spark", boom)
+    spec = S.schema_spec(cfg_settings, "initial")
+    assert [t.name for t in spec.tools] == ["profile_column", "test_cast"]
+    spec.promote(proposal())
+    drift = S.schema_spec(cfg_settings, "drift", DriftReport(), cfg_settings.root / "x.csv")
+    assert drift.prompt == "drift"
+
+
+def test_artifact_records_mode_and_candidate(cfg_settings, candidate):
+    spec = drift_spec(cfg_settings, candidate)
+    text = spec.render_artifact(proposal(migrated()))[1]
+    assert "mode: drift" in text and str(candidate) in text
+    assert "mode: initial" in S.schema_spec(cfg_settings, "initial").render_artifact(proposal())[1]
+
+
+def test_registered_and_prompts_match_context(spark, cfg_settings, monkeypatch):
+    assert "schema" in AGENT_SPECS
+    src = "bronze.schema_agent_fixture"
+    spark.createDataFrame([Row(ticket_id="T1", created_at="01/20/2024", submitted_by="Ann Lee", _run_id="r")]
+                          ).write.mode("overwrite").saveAsTable(src)
+    monkeypatch.setattr(S, "BRONZE_TABLE", src)
+    try:
+        ctx = S.schema_spec(cfg_settings, "initial").build_context()
+        assert sorted(ctx) == sorted(prompt_tokens("schema", "generate"))
+        render(load_prompt("schema", "generate"), **ctx)
+        assert "Ann Lee" not in ctx["profile"]
+        save_contract(contract(), cfg_settings.config_dir / "silver_schema.yml")
+        cand = cfg_settings.root / "c.csv"
+        cand.write_text("ticket_id,created_at,cost,status,submitted_by,priority\nT9,01/20/2024,$1,Open,Zed Roe,High\n")
+        dctx = S.schema_spec(cfg_settings, "drift", DriftReport(extra=["p"]), cand).build_context()
+        assert "priority" in dctx["profile"] and "Zed Roe" not in dctx["profile"]
+        assert sorted(dctx) == sorted(prompt_tokens("schema", "drift"))
+        render(load_prompt("schema", "drift"), **dctx)
+        assert json.loads(dctx["drift_report"])["extra"] == ["p"]
+    finally:
+        spark.catalog.dropTempView("bronze_agent")
+        spark.sql(f"DROP TABLE IF EXISTS {src}")
+
+
+def test_drift_optional_missing_passes_required_missing_fails(spark, view, cfg_settings, candidate):
+    spec = drift_spec(cfg_settings, candidate)
+    with_ghost = lambda req: migrated().model_copy(update={"columns": [
+        *migrated().columns, col("legacy", sem="enum", required=req)]})
+    assert spec.validate(proposal(with_ghost(False))) == []
+    errs = spec.validate(proposal(with_ghost(True)))
+    assert any("legacy" in e for e in errs)
+
+
+def test_drift_context_explains_missing_pii_column(spark, cfg_settings):
+    save_contract(contract(), cfg_settings.config_dir / "silver_schema.yml")
+    cand = cfg_settings.root / "nopii.csv"
+    cand.write_text("ticket_id,created_at,cost,status\nT1,01/20/2024,$1,Open\n")
+    spec = S.schema_spec(cfg_settings, "drift", DriftReport(missing=["submitted_by"]), cand)
+    with pytest.raises(ValueError, match="submitted_by.*alias of that column.*required: false"):
+        spec.build_context()
+
+
+def test_drift_context_masks_unknown_extra_column(spark, cfg_settings):
+    save_contract(contract(), cfg_settings.config_dir / "silver_schema.yml")
+    cand = cfg_settings.root / "extra.csv"
+    cand.write_text("ticket_id,created_at,cost,status,submitted_by,secret_note\nT1,01/20/2024,$1,Open,Ann Lee,SENSITIVE-XYZ\n")
+    ctx = S.schema_spec(cfg_settings, "drift", DriftReport(extra=["secret_note"]), cand).build_context()
+    assert "secret_note" in ctx["profile"] and "SENSITIVE-XYZ" not in ctx["profile"]
+
+
+def test_unknown_timestamp_validated_on_unmasked_candidate(spark, cfg_settings, tmp_path):
+    save_contract(contract(), cfg_settings.config_dir / "silver_schema.yml")
+    cand = tmp_path / "opened.csv"
+    rows = "".join(f'T{i},"01/20/2024 10:00",$1,Open,Ann,"01/{13 + i}/2024 10:00"\n' for i in range(5))
+    cand.write_text(HEADER.strip() + ",opened\n" + rows)
+    # the agent-facing view holds tokens for the unknown column: they never parse as dates
+    spark.createDataFrame([Row(ticket_id=f"T{i}", created_at="01/20/2024 10:00", cost="$1", status="Open",
+                               submitted_by="tok", opened="tok") for i in range(5)]).createOrReplaceTempView("bronze_agent")
+    spec = S.schema_spec(cfg_settings, "drift", DriftReport(extra=["opened"]), cand)
+    cols = [*contract().columns, col("opened", "timestamp", "timestamp", formats=["MM/dd/yyyy HH:mm"], required=False)]
+    assert spec.validate(proposal(contract(version=2, cols=cols))) == []
+    bad = [*contract().columns, col("opened", "timestamp", "timestamp", formats=["yyyy-MM-dd"], required=False)]
+    assert any("opened" in e for e in spec.validate(proposal(contract(version=2, cols=bad))))
+    spark.catalog.dropTempView("bronze_agent")
+
+
+def test_drift_context_drops_raw_candidate_view_but_keeps_masked_view(spark, cfg_settings):
+    save_contract(contract(), cfg_settings.config_dir / "silver_schema.yml")
+    cand = cfg_settings.root / "drop.csv"
+    cand.write_text("ticket_id,created_at,cost,status,submitted_by\nT1,01/20/2024,$1,Open,Ann Lee\n")
+    S.schema_spec(cfg_settings, "drift", DriftReport(), cand).build_context()
+    assert not spark.catalog.tableExists("bronze_candidate")  # raw, unmasked view must not linger
+    assert spark.table("bronze_agent").count() == 1  # the masked view still works
+    spark.catalog.dropTempView("bronze_agent")

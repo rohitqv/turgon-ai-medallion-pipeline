@@ -1,0 +1,8 @@
+medallion:
+  target: dev
+  outputs:
+    dev:
+      type: spark
+      method: session
+      host: NA
+      schema: gold

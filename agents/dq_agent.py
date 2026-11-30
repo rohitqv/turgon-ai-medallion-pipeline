@@ -1,0 +1,204 @@
+"""Data quality agent: proposes silver rules for `config/silver_rules.yml` from the masked bronze profile.
+
+Rules are constrained to the generic rule-type catalog (`RULE_TYPES`). Validation is code: rules must
+pass `load_rules` against the committed contract, are dry-run through `agents.tools.rule_stats` (the
+function behind the `test_rule` tool) on the masked `bronze_agent` view, and the summed affected rows
+of quarantine rules must stay under `quarantine_rate_fail`. Error strings carry counts, rule ids and
+column names only, never data values. Spark is created lazily, so building the spec, rendering and
+promoting never start Spark.
+"""
+from __future__ import annotations
+
+import json
+import tempfile
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel
+
+from agents.graph import AgentSpec
+from agents.profiler import masked_bronze, profile, resolve_pii
+from agents.registry import register
+from agents.tools import CannotDryRun, ToolGuardError, _view, make_tools, rule_stats
+from pipeline.alerts import load_thresholds
+from pipeline.settings import Settings
+from pipeline.silver.contracts import ContractError, Rule, RuleSet, _referenced, load_contract, load_rules, save_rules
+from pipeline.silver.rule_types import RULE_TYPES
+from pipeline.spark import LazySpark
+
+BRONZE_TABLE = "bronze.tickets"
+CONTRACT_FILE = "silver_schema.yml"
+RULES_FILE = "silver_rules.yml"
+THRESHOLDS_FILE = "thresholds.yml"
+PROPOSED_BY = "dq_agent"
+
+
+class Finding(BaseModel):
+    title: str
+    level: Literal["column", "cross_column", "cross_row"]
+    evidence: str
+    observed: int
+
+
+class DQProposal(BaseModel):
+    rules: list[Rule]
+    findings: list[Finding]
+
+
+def rule_catalog() -> str:
+    """Prompt text generated from RULE_TYPES: name, one-line purpose, params JSON schema."""
+    blocks = []
+    for name, rt in RULE_TYPES.items():
+        doc = (type(rt).__doc__ or "").strip().splitlines()
+        purpose = doc[0].strip() if doc else "(no description)"
+        schema = json.dumps(rt.params_model.model_json_schema(), separators=(",", ":"))
+        blocks.append(f"### {name}\npurpose: {purpose}\nparams: {schema}")
+    return "\n\n".join(blocks)
+
+
+def merge_rules(existing: list[Rule], new: list[Rule], approved_by: str | None = None) -> list[Rule]:
+    """Replace same-id rules in place (order preserved), append the rest; new rules are stamped
+    `proposed_by=dq_agent` and `approved_by`."""
+    stamped = {r.id: r.model_copy(update={"proposed_by": PROPOSED_BY, "approved_by": approved_by}) for r in new}
+    merged = [stamped.pop(r.id, r) for r in existing]
+    return merged + list(stamped.values())
+
+
+def _load_existing(path: Path, contract) -> list[Rule]:
+    return load_rules(path, contract).rules if path.exists() else []
+
+
+def _short(e: Exception) -> str:
+    return " ".join(str(e).split())[:300]
+
+
+def _dry_runnable(rule: Rule, base: set[str]) -> bool:
+    """Only rules reading plain contract columns run on bronze_agent; enrichment outputs and
+    columns produced by other rules do not exist there."""
+    return all(c in base for c in [*rule.columns, *_referenced(rule.params)])
+
+
+def validate_proposal(spark, proposal: DQProposal, settings: Settings) -> list[str]:
+    cfg = settings.config_dir
+    contract = load_contract(cfg / CONTRACT_FILE)
+    threshold = float(load_thresholds(cfg / THRESHOLDS_FILE)["quarantine_rate_fail"])
+    _view(spark)  # fail closed unless the masked temp view is registered
+    errs: list[str] = []
+    ids = [r.id for r in proposal.rules]
+    errs += [f"duplicate rule id {i!r}" for i in sorted({i for i in ids if ids.count(i) > 1})]
+    errs += [f"rule {r.id}: `why` must not be empty" for r in proposal.rules if not r.why.strip()]
+    errs += [f"rule {r.id}: observed is 0, so `why` must say it is defensive"
+             for r in proposal.rules if r.observed == 0 and "defensive" not in r.why.lower()]
+    try:  # the merged set is what promote would write: rules may use outputs of existing rules
+        merged = merge_rules(_load_existing(cfg / RULES_FILE, contract), proposal.rules)
+        with tempfile.TemporaryDirectory() as d:
+            save_rules(RuleSet(rules=merged), Path(d) / RULES_FILE)
+            load_rules(Path(d) / RULES_FILE, contract)
+    except ContractError as e:
+        return errs + [f"contract check failed: {_short(e)}"]
+
+    base = {c.name for c in contract.columns}
+    proposed = {r.id for r in proposal.rules}
+    affected_q, total = 0, 0
+    quarantine_ids: list[str] = []
+    for r in merged:  # quarantine rate covers the merged set: kept existing rules + proposed ones
+        is_new = r.id in proposed
+        if not is_new and r.action != "quarantine":
+            continue
+        if not _dry_runnable(r, base):
+            if is_new and r.action == "quarantine":  # the breaker cannot see it: fail closed
+                errs.append(f"rule {r.id}: quarantine rule cannot be dry-run on bronze_agent, so the "
+                            "quarantine breaker cannot be checked")
+            continue  # flag/fix/nullify rules may be skipped (valid per load_rules)
+        try:
+            st = rule_stats(spark, contract, r, settings.seeds_dir)
+        except (CannotDryRun, ContractError, ToolGuardError) as e:
+            errs.append(f"rule {r.id}: dry-run failed: {_short(e)}")
+            continue
+        except Exception as e:  # Spark / Py4J errors (e.g. a Java-invalid regex): regenerate, never crash
+            errs.append(f"rule {r.id}: dry-run failed with {type(e).__name__} (check params such as regex syntax)")
+            continue
+        total = max(total, st.total)
+        if r.action == "quarantine":
+            affected_q += st.affected
+            quarantine_ids.append(r.id)
+        if is_new and st.affected == 0 and "defensive" not in r.why.lower():
+            errs.append(f"rule {r.id}: affects 0 rows, so `why` must say it is defensive")
+    rate = affected_q / total if total else 0.0
+    if rate >= threshold:
+        errs.append(f"quarantine rate {round(rate, 4)} ({affected_q} of {total} rows, rules {quarantine_ids}) "
+                    f"must be below {threshold}")
+    return errs
+
+
+def _context(settings: Settings) -> dict[str, str]:
+    spark = LazySpark(settings, "dq_agent")
+    cfg = settings.config_dir
+    pii, free = resolve_pii(cfg / CONTRACT_FILE, None, spark.table(BRONZE_TABLE).columns)
+    masked_bronze(spark, pii, BRONZE_TABLE, text_columns=free)
+    contract = load_contract(cfg / CONTRACT_FILE)
+    rules_path = cfg / RULES_FILE
+    existing = _load_existing(rules_path, contract)
+    return {
+        "profile": profile(spark).model_dump_json(indent=2),
+        "rule_catalog": rule_catalog(),
+        "contract": yaml.safe_dump(contract.model_dump(mode="json", exclude_none=True), sort_keys=False),
+        "existing_rules": yaml.safe_dump(RuleSet(rules=existing).model_dump(mode="json", exclude_none=True),
+                                         sort_keys=False),
+        "output_schema": json.dumps(DQProposal.model_json_schema(), indent=2),
+        "quarantine_rate_fail": str(load_thresholds(cfg / THRESHOLDS_FILE)["quarantine_rate_fail"]),
+    }
+
+
+class _LazyContract:
+    """Loads the contract fresh on each use, so building the spec never needs the file."""
+
+    def __init__(self, path: Path):
+        self._path = path
+
+    def __getattr__(self, name):
+        return getattr(load_contract(self._path), name)
+
+
+def replaced_rules(path: Path, new: list[Rule]) -> list[dict]:
+    """Existing rules (read raw from `path`) whose id a proposed rule would replace: old vs new."""
+    if not path.exists():
+        return []
+    old = {r.get("id"): r for r in (yaml.safe_load(path.read_text()) or {}).get("rules", []) if isinstance(r, dict)}
+    brief = lambda r: {k: r.get(k) for k in ("type", "action", "params")}
+    return [{"id": r.id,
+             "old": {**brief(old[r.id]), "proposed_by": old[r.id].get("proposed_by"),
+                     "approved_by": old[r.id].get("approved_by")},
+             "new": brief(r.model_dump(mode="json"))} for r in new if r.id in old]
+
+
+def dq_spec(settings: Settings) -> AgentSpec:
+    spark = LazySpark(settings, "dq_agent")
+    rules_path = settings.config_dir / RULES_FILE
+
+    def promote_decided(p: DQProposal, decision: dict | None) -> list[Path]:
+        contract = load_contract(settings.config_dir / CONTRACT_FILE)
+        merged = merge_rules(_load_existing(rules_path, contract), p.rules, (decision or {}).get("by"))
+        rules_path.parent.mkdir(parents=True, exist_ok=True)
+        save_rules(RuleSet(rules=merged), rules_path)
+        return [rules_path]
+
+    def render(p: DQProposal) -> tuple[str, str]:
+        data = p.model_dump(mode="json", exclude_none=True)
+        data["replaces_existing_rules"] = replaced_rules(rules_path, p.rules)  # "Replaces existing rules"
+        return "yml", yaml.safe_dump(data, sort_keys=False)
+
+    return AgentSpec(
+        name="dq",
+        output_model=DQProposal,
+        tools=make_tools(spark, _LazyContract(settings.config_dir / CONTRACT_FILE), seeds_dir=settings.seeds_dir),
+        build_context=lambda: _context(settings),
+        validate=lambda p: validate_proposal(spark, p, settings),
+        render_artifact=render,
+        promote=lambda p: promote_decided(p, None),
+        promote_decided=promote_decided,
+    )
+
+
+register("dq", dq_spec)
