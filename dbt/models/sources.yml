@@ -28,10 +28,12 @@ sources:
             meta: {provided_by: contract}
           - name: priority
             data_type: string
-            meta: {provided_by: contract}
+            # same values as gold's accepted_values test on fct_tickets.priority
+            meta: {provided_by: contract, accepted_values: [Low, Medium, High, Critical, Unknown]}
           - name: status
             data_type: string
-            meta: {provided_by: contract}
+            # same values as gold's accepted_values test on fct_tickets.status
+            meta: {provided_by: contract, accepted_values: [Open, In Progress, Resolved, Closed, Escalated, Pending Vendor, Unknown]}
           - name: created_at
             data_type: timestamp
             meta: {provided_by: contract}

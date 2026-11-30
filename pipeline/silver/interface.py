@@ -41,6 +41,8 @@ class RequiredColumn:
     provided_by: Provider
     data_type: str | None
     description: str
+    # canonical value set gold relies on; guaranteed by an in-place enum_map rule (provider: rules)
+    accepted_values: tuple[str, ...] = ()
 
 
 def interface_path(settings) -> Path:
@@ -74,7 +76,10 @@ def load_gold_interface(path: Path, table: str) -> list[RequiredColumn]:
         data_type = col.get("data_type")
         if data_type is not None and data_type not in _DATA_TYPES:
             raise ContractError(f"{path}: column {name!r}: data_type must be one of {sorted(_DATA_TYPES)}, got {data_type!r}")
-        out.append(RequiredColumn(name, provider, data_type, str(col.get("description") or "")))
+        accepted = (col.get("meta") or {}).get("accepted_values") or []
+        if not isinstance(accepted, list) or not all(isinstance(v, str) and v for v in accepted):
+            raise ContractError(f"{path}: column {name!r}: meta.accepted_values must be a list of strings")
+        out.append(RequiredColumn(name, provider, data_type, str(col.get("description") or ""), tuple(accepted)))
     return out
 
 
@@ -99,14 +104,39 @@ def provided_columns(contract: SchemaContract, rules: list[Rule]) -> dict[str, P
     return out
 
 
+def _value_errors(r: RequiredColumn, rules: list[Rule]) -> list[str]:
+    """An in-place enum_map (fix/nullify, no output_column) can only emit its mapping's values or its
+    `unknown` fallback, so canonical values are guaranteed iff all of those are accepted."""
+    from pipeline.silver.rule_types import EnumMapParams  # local: rule_types imports contracts
+    want = ", ".join(r.accepted_values)
+    maps = [x for x in rules if x.type == "enum_map" and x.columns == [r.name]
+            and x.action in ("fix", "nullify") and not x.params.get("output_column")]
+    if not maps:
+        return [f"gold needs silver column {r.name!r} with values in [{want}] (provided by rules): "
+                "no in-place enum_map rule normalizes it"]
+    errs: list[str] = []
+    for x in maps:
+        p = EnumMapParams.model_validate(x.params)
+        if p.seed is not None:
+            errs.append(f"rule {x.id}: normalizes {r.name!r} from seed {p.seed!r}; gold's accepted values "
+                        f"[{want}] can only be verified with an inline `mapping`")
+        produced = list((p.mapping or {}).values()) + [p.unknown]
+        errs += [f"rule {x.id} maps {r.name!r} to {v!r}, not one of gold's accepted values [{want}]"
+                 for v in dict.fromkeys(produced) if v not in r.accepted_values]
+    return errs
+
+
 def interface_errors(required: list[RequiredColumn], contract: SchemaContract, rules: list[Rule],
                      owners: Iterable[str]) -> list[str]:
-    """Missing or mistyped required columns whose provider is in `owners`, sorted by column name."""
+    """Missing or mistyped required columns whose provider is in `owners`, plus (when `rules` is an
+    owner) columns whose accepted values no rule guarantees; sorted by column name."""
     owners = set(owners)
     have = provided_columns(contract, rules)
     types = {c.name: c.type for c in contract.columns}
     errs: list[tuple[str, str]] = []
     for r in required:
+        if r.accepted_values and "rules" in owners:
+            errs += [(r.name, e) for e in _value_errors(r, rules)]
         if r.provided_by not in owners:
             continue
         if r.name not in have:
@@ -124,6 +154,9 @@ def describe_interface(required: list[RequiredColumn], owners: Iterable[str]) ->
     owners = set(owners)
     lines = []
     for r in required:
+        if r.accepted_values and "rules" in owners:
+            lines.append(f"- {r.name} (values: {', '.join(r.accepted_values)}): normalize in place with an enum_map "
+                         "rule (action fix, no output_column, inline mapping; unmapped values become `unknown`)")
         if r.provided_by not in owners:
             continue
         kind = f"{r.data_type}, provided by {r.provided_by}" if r.data_type else f"provided by {r.provided_by}"

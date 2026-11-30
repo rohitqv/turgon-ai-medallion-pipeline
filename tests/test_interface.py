@@ -87,3 +87,64 @@ def test_load_rejects_malformed(tmp_path, yml):
 def test_describe_interface_filters_owners():
     text = describe_interface(REQ, {"rules"})
     assert "- date_order_flag (provided by rules):" in text and "ticket_id" not in text
+
+
+# -- accepted values (gold's dbt accepted_values tests on pass-through columns) ----------------
+PRIORITY = ("Low", "Medium", "High", "Critical", "Unknown")
+
+
+def without(rule_id):
+    return [r for r in E2E_RULES if r.id != rule_id]
+
+
+def with_params(rule_id, **params):
+    return [r.model_copy(update={"params": {**r.params, **params}}) if r.id == rule_id else r for r in E2E_RULES]
+
+
+def test_interface_declares_accepted_values():
+    by = {r.name: r for r in REQ}
+    assert by["priority"].accepted_values == PRIORITY
+    assert "Pending Vendor" in by["status"].accepted_values and by["ticket_id"].accepted_values == ()
+
+
+def test_missing_normalization_reported():
+    assert interface_errors(REQ, E2E_CONTRACT, without("priority_canonical"), {"rules"}) == [
+        "gold needs silver column 'priority' with values in [Low, Medium, High, Critical, Unknown] "
+        "(provided by rules): no in-place enum_map rule normalizes it"]
+
+
+def test_mapping_to_unaccepted_value_reported():
+    rules = with_params("priority_canonical", mapping={"urgent": "Urgent", "low": "Low"})
+    assert any("rule priority_canonical maps 'priority' to 'Urgent'" in e for e in interface_errors(REQ, E2E_CONTRACT, rules, {"rules"}))
+
+
+def test_unaccepted_unknown_fallback_reported():
+    rules = with_params("priority_canonical", unknown="Other")
+    assert any("'Other'" in e for e in interface_errors(REQ, E2E_CONTRACT, rules, {"rules"}))
+
+
+def test_enum_map_with_output_column_does_not_normalize_in_place():
+    rules = with_params("priority_canonical", output_column="priority_c")
+    assert any("'priority'" in e and "no in-place enum_map" in e for e in interface_errors(REQ, E2E_CONTRACT, rules, {"rules"}))
+
+
+def test_seed_based_normalization_cannot_be_verified():
+    rules = with_params("priority_canonical", mapping=None, seed="category_map")
+    assert any("'priority'" in e and "inline `mapping`" in e for e in interface_errors(REQ, E2E_CONTRACT, rules, {"rules"}))
+
+
+def test_accepted_values_not_checked_for_contract_owner():
+    assert interface_errors(REQ, E2E_CONTRACT, without("priority_canonical"), {"contract"}) == []
+
+
+def test_describe_interface_lists_accepted_values_for_rules():
+    text = describe_interface(REQ, {"rules"})
+    assert ("- priority (values: Low, Medium, High, Critical, Unknown): normalize in place with an enum_map "
+            "rule (action fix, no output_column, inline mapping; unmapped values become `unknown`)") in text
+    assert "values:" not in describe_interface(REQ, {"contract"})
+
+
+def test_load_rejects_bad_accepted_values(tmp_path):
+    (tmp_path / "s.yml").write_text(_src("          - name: a\n            meta: {provided_by: contract, accepted_values: [1, 2]}\n"))
+    with pytest.raises(ContractError):
+        load_gold_interface(tmp_path / "s.yml", "tickets")

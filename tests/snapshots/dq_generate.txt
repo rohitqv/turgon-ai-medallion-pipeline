@@ -135,6 +135,8 @@ enrichments: []
 
 ## Downstream requirements
 Downstream gold models require these rule-produced columns; propose rules that produce each, using exactly these output/flag column names:
+- priority (values: Low, Medium, High, Critical, Unknown): normalize in place with an enum_map rule (action fix, no output_column, inline mapping; unmapped values become `unknown`)
+- status (values: Open, In Progress, Resolved, Closed, Escalated, Pending Vendor, Unknown): normalize in place with an enum_map rule (action fix, no output_column, inline mapping; unmapped values become `unknown`)
 - category_canonical (provided by rules): enum_map on category with seed: category_map, output_column: category_canonical
 - date_order_flag (provided by rules): field_order created_at before resolved_at, flag_column: date_order_flag
 - status_date_conflict (provided by rules): conditional_presence: active status but resolved_at present, flag_column: status_date_conflict
