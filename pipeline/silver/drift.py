@@ -11,7 +11,7 @@ from pathlib import Path
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from pipeline.bronze import read_strings
+from pipeline.bronze.ingest import read_strings
 from pipeline.common.settings import get_settings
 from pipeline.silver.contracts import ContractError, SchemaContract, load_contract
 from pipeline.silver.rule_types import RULE_TYPES, RuleContext, _is_null_token

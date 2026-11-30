@@ -6,7 +6,7 @@ sources:
     tables:
       - name: tickets
         meta:
-          produced_by: "pipeline/bronze.py"
+          produced_by: "pipeline/bronze/ingest.py"
           rules: "config/silver_rules.yml"
   - name: silver
     schema: silver

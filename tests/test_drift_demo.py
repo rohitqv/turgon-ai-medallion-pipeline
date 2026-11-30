@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from pipeline.bronze import header, read_strings
+from pipeline.bronze.ingest import header, read_strings
 from pipeline.silver.contracts import ColumnSpec, SchemaContract
 from pipeline.silver.drift import baseline_parse_rates, check_drift
 

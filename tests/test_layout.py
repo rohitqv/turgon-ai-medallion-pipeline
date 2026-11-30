@@ -11,6 +11,8 @@ SKIP_DIRS = {".git", "docs", "proposals", "data", "state", ".superpowers", "__py
 # (regex of an old module path that must no longer appear in code/config, label)
 MOVED = [
     (r"\bpipeline\.(settings|spark|meta|text|trace)\b", "pipeline.<helper> -> pipeline.common.<helper>"),
+    (r"\bpipeline\.bronze\b(?!\.)", "pipeline.bronze -> pipeline.bronze.ingest"),
+    (r"pipeline/bronze\.py", "pipeline/bronze.py path string"),
 ]
 
 
@@ -36,3 +38,8 @@ def test_old_module_paths_gone(pattern, label):
 @pytest.mark.parametrize("mod", ["settings", "spark", "meta", "text", "trace"])
 def test_common_modules_import(mod):
     importlib.import_module(f"pipeline.common.{mod}")
+
+
+def test_bronze_ingest_module():
+    m = importlib.import_module("pipeline.bronze.ingest")
+    assert m.TABLE == "bronze.tickets" and callable(m.ingest)
