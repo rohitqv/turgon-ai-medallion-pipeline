@@ -315,6 +315,25 @@ def test_whole_row_check_does_not_reject_plain_columns():
         assert GG.sql_errors("m", sql, []) == [], sql
 
 
+LONG_A, LONG_B = "r" * 63 + "a", "r" * 63 + "b"  # Postgres truncates both to the same 63-byte name
+
+
+@pytest.mark.parametrize("sql", [
+    f"select {LONG_A}::text as row_text from {S} {LONG_B}",
+    f"with {LONG_B} as (select status, cost from {S}) select {LONG_A}::text as row_text from {LONG_B}",
+    f'select "{LONG_A}"::text as row_text from {S} "{LONG_B}"',
+    "select status as \"" + "é" * 32 + "\" from " + S,  # 32 two-byte characters = 64 bytes
+])
+def test_guard_rejects_identifiers_over_63_bytes(sql):
+    errs = G.static_errors(prop(model(sql=sql)), CONTRACT)
+    assert any("identifier longer than 63 bytes is not allowed" in e for e in errs), errs
+
+
+def test_guard_accepts_63_byte_identifier():
+    name = "r" * 63
+    assert GG.sql_errors("m", f"select {name}.status as {name} from {S} {name}", []) == []
+
+
 def test_guard_rejects_pg_catalog_and_public():
     for sql in ("select relname from pg_catalog.pg_class", "select a from public.t",
                 'select a from "public"."t"', "select a from gold_proposal.t", "select a from pg_temp.t"):

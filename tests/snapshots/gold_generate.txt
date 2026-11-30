@@ -16,7 +16,7 @@ Rules for model SQL (all enforced by code; violations are sent back to you):
 - `schema_yml` is a dbt schema file with only `version: 2` and `models:`. Give each model a description (no Jinja) and column tests (`unique`, `not_null`, `accepted_values` with plain literal values, `relationships` with `to: ref('<existing or proposed model>')` and a plain `field`). Tests run on a build of the real silver table and must pass.
 - `rationale` is a list of short strings: for each model, which user and which decision it supports. Never copy raw data values anywhere in your output; use column names and counts.
 
-You may inspect the masked view `bronze_agent` (it is `silver.tickets` with PII tokenised) with the `profile_column` and `run_sql` tools. Those tools run **Spark SQL**, so explore with Spark SQL there, but write the models in PostgreSQL.
+You may inspect the masked view `bronze_agent` (it is `silver.tickets` with PII tokenised) with the `profile_column` and `run_sql` tools (at most 8 tool calls). Those tools run **Spark SQL**, so explore with Spark SQL there, but write the models in PostgreSQL.
 
 ## Domain context (written by the project owner)
 # Domain

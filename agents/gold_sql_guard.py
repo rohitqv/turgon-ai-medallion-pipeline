@@ -123,6 +123,16 @@ def _jinja_errors(sql: str) -> tuple[list[str], str, set[str]]:
     return sorted(set(errs)), "".join(out), placeholders
 
 
+# Postgres truncates identifiers to NAMEDATALEN-1 bytes, so two longer names that differ only past
+# byte 63 are the same name to Postgres but different names to the guard.
+MAX_IDENT_BYTES = 63
+_LONG_IDENT = f"identifier longer than {MAX_IDENT_BYTES} bytes is not allowed"
+
+
+def _too_long(name: str) -> bool:
+    return len(name.encode("utf-8")) > MAX_IDENT_BYTES
+
+
 _NILADIC = frozenset({"user", "current_user", "session_user", "current_database", "current_catalog",
                       "current_schema", "current_role", "system_user", "input_file_name"})
 
@@ -161,7 +171,20 @@ def _lex_errors(sql: str) -> list[str]:
                 break
             if "\\" in sql[i + 1:j]:
                 errs.add("backslashes in string literals and quoted identifiers are not allowed")
+            if c == '"' and _too_long(sql[i + 1:j].replace('""', '"')):
+                errs.add(_LONG_IDENT)
             i = j + 1
+        elif c.isascii() and (c.isalnum() or c == "_"):  # a word: identifier, keyword or number
+            j = re.compile(r"[A-Za-z0-9_]*").match(sql, i).end()
+            if not c.isdigit() and _too_long(sql[i:j]):
+                errs.add(_LONG_IDENT)
+            if sql.startswith("'", j):
+                # E'' escape strings; B''/X'' have no '' escape in Postgres; N''; typed literals glued on
+                errs.add("prefixed literals (E'...' escape strings, B'', X'', N'') are not allowed; "
+                         "write plain '...' literals, separated from names by a space")
+            elif sql[j - 1] in "uU" and sql.startswith("&", j):
+                errs.add("U&'...' unicode escape strings and identifiers are not allowed")
+            i = j
         else:
             if c == "$":
                 errs.add("'$' (dollar-quoted strings, parameters) is not allowed outside string literals")
@@ -171,12 +194,6 @@ def _lex_errors(sql: str) -> list[str]:
                 errs.add("backtick quoting is not allowed (PostgreSQL quotes identifiers with \"...\")")
             elif c == ";":
                 errs.add("must be a single statement (no semicolons)")
-            elif (c.isalnum() or c == "_") and c.isascii() and sql.startswith("'", i + 1):
-                # E'' escape strings; B''/X'' have no '' escape in Postgres; N''; typed literals glued on
-                errs.add("prefixed literals (E'...' escape strings, B'', X'', N'') are not allowed; "
-                         "write plain '...' literals, separated from names by a space")
-            elif c in "uU" and sql.startswith("&", i + 1):
-                errs.add("U&'...' unicode escape strings and identifiers are not allowed")
             elif not c.isascii():
                 errs.add("non-ASCII characters are only allowed inside string literals and comments")
             i += 1
@@ -294,6 +311,9 @@ def _ast_errors(sql: str, pii: set[str], placeholders: set[str]) -> list[str]:
     _scope_errors(root, frozenset(), placeholders, errs)
     errs |= _whole_row_errors(root)
     for node in root.walk():
+        if isinstance(node, exp.Identifier) and _too_long(node.name) or (
+                isinstance(node, exp.Anonymous) and _too_long(str(node.name))):
+            errs.add(_LONG_IDENT)
         if isinstance(node, _BAD_NODES) or (_QUERY_TRANSFORM and isinstance(node, _QUERY_TRANSFORM)):
             errs.add(f"{type(node).__name__} is not allowed")
         if isinstance(node, exp.Star) and not isinstance(node.parent, exp.Count):
