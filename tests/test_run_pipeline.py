@@ -173,4 +173,4 @@ def test_interface_violation_exit_1_before_spark(tmp_path, caplog, monkeypatch):
 
 def test_silver_has_every_interface_column(run1):  # proves the static model matches the engine
     cols = set(run1["spark"].table("silver.tickets").columns)
-    assert {r.name for r in load_gold_interface(interface_path(run1["settings"]))} <= cols
+    assert {r.name for r in load_gold_interface(interface_path(run1["settings"]), "tickets")} <= cols

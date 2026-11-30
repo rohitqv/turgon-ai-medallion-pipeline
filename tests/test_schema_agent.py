@@ -335,7 +335,7 @@ def test_drift_promote_keeps_wiring(spark, view, cfg_settings, candidate):
 
 
 def test_validate_reports_missing_gold_contract_column(spark, view, cfg_settings):
-    req = load_gold_interface(interface_path(cfg_settings))
+    req = load_gold_interface(interface_path(cfg_settings), "tickets")
     c = contract(cols=[x for x in contract().columns if x.name != "cost"])
     errs = S.validate_proposal(spark, proposal(c), "initial", None, required=req)
     assert "gold needs silver column 'cost' (provided by contract): not a contract column" in errs

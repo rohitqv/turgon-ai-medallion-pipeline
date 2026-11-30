@@ -168,7 +168,7 @@ def _context(settings: Settings, mode: str, drift: DriftReport | None, candidate
         "profile": profile(spark).model_dump_json(indent=2),
         "semantic_types": ", ".join(get_args(SemanticType)),
         "output_schema": json.dumps(SchemaProposal.model_json_schema(), indent=2),
-        "gold_interface": describe_interface(load_gold_interface(interface_path(settings)), {"contract"}),
+        "gold_interface": describe_interface(load_gold_interface(interface_path(settings), SOURCE), {"contract"}),
     }
     if mode == "drift":
         ctx["current_contract"] = yaml.safe_dump(load_contract(cfg).model_dump(mode="json", exclude_none=True),
@@ -195,7 +195,7 @@ def schema_spec(settings: Settings, mode: Literal["initial", "drift"] = "initial
     def validate(p: SchemaProposal) -> list[str]:
         current = load_contract(path) if mode == "drift" else None
         return validate_proposal(spark, merged(p), mode, current, candidate,
-                                 required=load_gold_interface(interface_path(settings)))
+                                 required=load_gold_interface(interface_path(settings), SOURCE))
 
     def promote(p: SchemaProposal):
         contract = merged(p).contract

@@ -12,7 +12,7 @@ REPO_SOURCES = REPO / "dbt" / "models" / "sources.yml"
 E2E_CFG = Path(__file__).parent / "fixtures" / "e2e" / "config"
 E2E_CONTRACT = load_contract(E2E_CFG / "silver_schema.yml")
 E2E_RULES = load_rules(E2E_CFG / "silver_rules.yml", E2E_CONTRACT).rules
-REQ = load_gold_interface(REPO_SOURCES)
+REQ = load_gold_interface(REPO_SOURCES, "tickets")
 
 
 def contract_with(c, **types):
@@ -21,7 +21,7 @@ def contract_with(c, **types):
 
 
 def test_interface_lists_gold_columns():
-    req = load_gold_interface(REPO_SOURCES)
+    req = load_gold_interface(REPO_SOURCES, "tickets")
     assert len(req) == 22 and {r.name for r in req} >= {"ticket_id", "incident_id", "category_canonical", "_run_id"}
     assert {r.provided_by for r in req} == {"contract", "rules", "enrichment", "incidents", "engine"}
 
@@ -81,7 +81,7 @@ BAD_DATA_TYPE = _src("          - name: a\n            data_type: varchar\n     
 def test_load_rejects_malformed(tmp_path, yml):
     (tmp_path / "s.yml").write_text(yml)
     with pytest.raises(ContractError):
-        load_gold_interface(tmp_path / "s.yml")
+        load_gold_interface(tmp_path / "s.yml", "tickets")
 
 
 def test_describe_interface_filters_owners():

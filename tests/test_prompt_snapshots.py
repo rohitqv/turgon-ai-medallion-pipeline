@@ -25,7 +25,7 @@ def test_dq_generate_snapshot():
     ctx = {"quarantine_rate_fail": "0.05", "profile": _profile_json(), "contract": yaml_dump(CONTRACT),
            "existing_rules": "rules: []\n", "rule_catalog": D.rule_catalog(),
            "output_schema": json.dumps(D.DQDraft.model_json_schema(), indent=2),
-           "gold_interface": describe_interface(load_gold_interface(REPO_SOURCES), {"rules"})}
+           "gold_interface": describe_interface(load_gold_interface(REPO_SOURCES, "tickets"), {"rules"})}
     assert sorted(ctx) == sorted(prompt_tokens("dq", "generate"))
     assert_snapshot("dq_generate", render(load_prompt("dq", "generate"), **ctx))
 

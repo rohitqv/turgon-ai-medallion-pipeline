@@ -1,7 +1,7 @@
 """Gold's required silver interface: the consumer-driven contract between silver and gold.
 
-`dbt/models/sources.yml` declares, on `silver.tickets`, every column the gold models read, with the
-provider responsible for it (`meta.provided_by`) and, for contract columns, a `data_type`. This module
+`dbt/models/sources.yml` declares, on the silver source table (named like `contract.source`), every
+column the gold models read, with the provider responsible for it (`meta.provided_by`) and, for contract columns, a `data_type`. This module
 loads that declaration and checks a contract + rule set against it statically (no Spark), so schema
 and dq proposals, the pipeline preflight and CI all fail on the same rule before dbt would.
 
@@ -47,24 +47,25 @@ def interface_path(settings) -> Path:
     return Path(settings.dbt_dir) / "models" / "sources.yml"
 
 
-def load_gold_interface(path: Path) -> list[RequiredColumn]:
+def load_gold_interface(path: Path, table: str) -> list[RequiredColumn]:
+    """Required columns of source `silver.<table>` (`table` is the contract's `source`)."""
     try:
         data = yaml.safe_load(Path(path).read_text())
     except (OSError, yaml.YAMLError) as e:
         raise ContractError(f"cannot read gold interface {path}: {e}") from e
     sources = data.get("sources") if isinstance(data, dict) else None
     silver = next((s for s in sources or [] if isinstance(s, dict) and s.get("name") == "silver"), None)
-    table = next((t for t in (silver or {}).get("tables") or [] if isinstance(t, dict) and t.get("name") == "tickets"), None)
+    table = next((t for t in (silver or {}).get("tables") or [] if isinstance(t, dict) and t.get("name") == table), None)
     if table is None:
-        raise ContractError(f"{path}: no `silver.tickets` source table declared")
+        raise ContractError(f"{path}: no `silver.{table}` source table declared")
     out: list[RequiredColumn] = []
     seen: set[str] = set()
     for i, col in enumerate(table.get("columns") or []):
         name = col.get("name") if isinstance(col, dict) else None
         if not isinstance(name, str) or not name:
-            raise ContractError(f"{path}: silver.tickets column #{i} has no name")
+            raise ContractError(f"{path}: silver.{table} column #{i} has no name")
         if name in seen:
-            raise ContractError(f"{path}: silver.tickets column {name!r} declared twice")
+            raise ContractError(f"{path}: silver.{table} column {name!r} declared twice")
         seen.add(name)
         provider = (col.get("meta") or {}).get("provided_by")
         if provider not in ALL_PROVIDERS:

@@ -131,7 +131,7 @@ def main(settings: Settings | None = None) -> int:
         rules = load_rules(cfg / "silver_rules.yml", contract)
         thresholds = load_thresholds(cfg / "thresholds.yml")
         # gold's declared silver interface: fail here, not in dbt after silver was rewritten
-        interface = interface_errors(load_gold_interface(interface_path(settings)), contract, rules.rules, ALL_PROVIDERS)
+        interface = interface_errors(load_gold_interface(interface_path(settings), contract.source), contract, rules.rules, ALL_PROVIDERS)
     except (ContractError, ValueError, OSError) as e:
         log.error("config error: %s", " ".join(str(e).split()))
         return 1

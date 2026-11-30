@@ -138,7 +138,7 @@ def validate_proposal(spark, proposal: DQProposal, settings: Settings) -> list[s
             load_rules(Path(d) / RULES_FILE, contract)
     except ContractError as e:
         return errs + [f"contract check failed: {_short(e)}"]
-    errs += interface_errors(load_gold_interface(interface_path(settings)), contract, merged, ALL_PROVIDERS)
+    errs += interface_errors(load_gold_interface(interface_path(settings), contract.source), contract, merged, ALL_PROVIDERS)
 
     base = {c.name for c in contract.columns}
     proposed = {r.id for r in proposal.rules}
@@ -190,7 +190,7 @@ def _context(settings: Settings) -> dict[str, str]:
                                          sort_keys=False),
         "output_schema": json.dumps(DQDraft.model_json_schema(), indent=2),
         "quarantine_rate_fail": str(load_thresholds(cfg / THRESHOLDS_FILE)["quarantine_rate_fail"]),
-        "gold_interface": describe_interface(load_gold_interface(interface_path(settings)), {"rules"}),
+        "gold_interface": describe_interface(load_gold_interface(interface_path(settings), contract.source), {"rules"}),
     }
 
 

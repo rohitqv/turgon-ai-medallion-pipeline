@@ -444,7 +444,7 @@ def _eval_dq(runs, ctx, spark, tmp, fixtures, canaries, settings) -> AgentScore:
             "quarantine_rate_fail": threshold, "profile": profile(spark).model_dump_json(indent=2),
             "rule_catalog": D.rule_catalog(), "contract": contract_text, "existing_rules": "rules: []\n",
             "output_schema": json.dumps(D.DQDraft.model_json_schema(), indent=2),
-            "gold_interface": describe_interface(load_gold_interface(interface_path(settings)), {"rules"})})
+            "gold_interface": describe_interface(load_gold_interface(interface_path(settings), contract.source), {"rules"})})
         spark.catalog.dropTempView(VIEW)
         for _ in range(runs):
             out = m.call(TIERS["dq"], [HumanMessage(content=prompt)], D.DQDraft, "eval_dq")
@@ -486,7 +486,7 @@ def _eval_schema(runs, ctx, spark, canaries) -> AgentScore:
     prompt = render(load_prompt("schema", "generate"), profile=profile(spark).model_dump_json(indent=2),
                     semantic_types=", ".join(get_args(SemanticType)),
                     output_schema=json.dumps(S.SchemaProposal.model_json_schema(), indent=2),
-                    gold_interface=describe_interface(load_gold_interface(interface_path(get_settings())), {"contract"}))
+                    gold_interface=describe_interface(load_gold_interface(interface_path(get_settings()), S.SOURCE), {"contract"}))
     spark.catalog.dropTempView(VIEW)
     m = _Run(ctx, [GENERATE_ONLY])
     for _ in range(runs):
