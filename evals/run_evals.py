@@ -432,7 +432,7 @@ def _eval_dq(runs, ctx, spark, tmp, fixtures, canaries, settings) -> AgentScore:
     vsettings = dataclasses.replace(settings, config_dir=cfg, dbt_dir=tmp / "dbt")
     contract_text = yaml.safe_dump(contract.model_dump(mode="json", exclude_none=True), sort_keys=False)
     planted = load_planted()
-    from pipeline.alerts import load_thresholds
+    from pipeline.orchestration.alerts import load_thresholds
     threshold = str(load_thresholds(cfg / D.THRESHOLDS_FILE)["quarantine_rate_fail"])
     m = _Run(ctx, [GENERATE_ONLY])
     note = judge_model_note(ctx.llm(TIERS["dq"]), ctx.llm("judge"))

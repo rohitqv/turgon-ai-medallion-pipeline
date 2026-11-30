@@ -3,7 +3,7 @@ from datetime import datetime as dt
 import pytest
 from pyspark.sql import types as T
 
-from pipeline.gold import run_dbt
+from pipeline.orchestration.dbt_runner import run_dbt
 
 SILVER_SCHEMA = T.StructType(
     [

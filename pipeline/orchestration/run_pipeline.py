@@ -13,9 +13,9 @@ from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import StructField, StructType, StringType
 
-from pipeline.alerts import Alert, RunStats, evaluate, format_summary, load_thresholds, persist
+from pipeline.orchestration.alerts import Alert, RunStats, evaluate, format_summary, load_thresholds, persist
 from pipeline.bronze.ingest import _file_hash, _header, ingest
-from pipeline.gold import run_dbt
+from pipeline.orchestration.dbt_runner import run_dbt
 from pipeline.common.meta import RunLog, ensure_meta_tables, new_run_id, table_version
 from pipeline.common.settings import Settings, get_settings
 from pipeline.silver.contracts import ContractError, SchemaContract, load_contract, load_rules

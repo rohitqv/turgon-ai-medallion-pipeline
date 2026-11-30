@@ -13,6 +13,10 @@ MOVED = [
     (r"\bpipeline\.(settings|spark|meta|text|trace)\b", "pipeline.<helper> -> pipeline.common.<helper>"),
     (r"\bpipeline\.bronze\b(?!\.)", "pipeline.bronze -> pipeline.bronze.ingest"),
     (r"pipeline/bronze\.py", "pipeline/bronze.py path string"),
+    (r"\bpipeline\.(alerts|run_pipeline)\b", "pipeline.<x> -> pipeline.orchestration.<x>"),
+    (r"\bpipeline\.gold\b", "pipeline.gold -> pipeline.orchestration.dbt_runner"),
+    (r"\bfrom pipeline import .*\b(settings|spark|meta|text|trace|bronze|alerts|run_pipeline|gold)\b",
+     "from pipeline import <moved module>"),
 ]
 
 
@@ -43,3 +47,8 @@ def test_common_modules_import(mod):
 def test_bronze_ingest_module():
     m = importlib.import_module("pipeline.bronze.ingest")
     assert m.TABLE == "bronze.tickets" and callable(m.ingest)
+
+
+@pytest.mark.parametrize("mod", ["run_pipeline", "alerts", "dbt_runner"])
+def test_orchestration_modules_import(mod):
+    importlib.import_module(f"pipeline.orchestration.{mod}")

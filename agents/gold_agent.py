@@ -38,7 +38,7 @@ from agents.graph import AgentSpec
 from agents.profiler import masked_bronze, profile, resolve_pii
 from agents.registry import register
 from agents.tools import make_tools
-from pipeline.gold import run_dbt
+from pipeline.orchestration.dbt_runner import run_dbt
 from pipeline.common.settings import Settings
 from pipeline.silver.contracts import load_contract
 from pipeline.common.spark import LazySpark

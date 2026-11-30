@@ -2,7 +2,7 @@ import csv
 
 import pytest
 
-from pipeline.run_pipeline import main
+from pipeline.orchestration.run_pipeline import main
 from pipeline.common.trace import format_trace, trace_ticket
 from test_run_pipeline import FIXTURE, _fresh
 

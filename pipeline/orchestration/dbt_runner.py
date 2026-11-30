@@ -47,7 +47,7 @@ if __name__ == "__main__":  # `make docs`: generate then serve dbt docs on :8080
     from pipeline.common.spark import get_spark
 
     if sys.argv[1:] != ["docs"]:
-        raise SystemExit("usage: python -m pipeline.gold docs")
+        raise SystemExit("usage: python -m pipeline.orchestration.dbt_runner docs")
     _settings = get_settings()
     _spark = get_spark(_settings, app="dbt-docs")
     if run_dbt(_spark, _settings, ["docs", "generate"]).success:

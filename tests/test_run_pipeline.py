@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from pipeline.run_pipeline import main
+from pipeline.orchestration.run_pipeline import main
 from pipeline.common.settings import get_settings
 from pipeline.common.spark import get_spark
 
@@ -153,7 +153,7 @@ def test_contract_error_exit_1_before_spark(tmp_path, caplog):
 # -- gold interface preflight -----------------------------------------------------------------
 import yaml
 
-from pipeline import run_pipeline
+from pipeline.orchestration import run_pipeline
 from pipeline.silver.interface import interface_path, load_gold_interface
 
 

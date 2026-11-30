@@ -2,7 +2,7 @@ import uuid
 
 import pytest
 
-from pipeline.alerts import Alert, RunStats, evaluate, format_summary, load_thresholds, persist
+from pipeline.orchestration.alerts import Alert, RunStats, evaluate, format_summary, load_thresholds, persist
 from pipeline.common.meta import ensure_meta_tables
 
 TH = {
