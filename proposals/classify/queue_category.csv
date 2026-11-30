@@ -1,7 +1,0 @@
-task,key,text,proposed,confidence,current,reason,decision
-category,bird droppings on parking garage entrance canopy. looks unpr,bird droppings on parking garage entrance canopy. looks unpr,"{""label"": ""Janitorial""}",0.82,,confidence below 0.9,approve
-category,cold,cold,"{""label"": ""HVAC""}",0.76,,confidence below 0.9,approve
-category,it,it,"{""label"": ""IT And Network""}",0.88,,confidence below 0.9,approve
-category,maintenance,maintenance,"{""label"": ""General Facilities""}",0.72,,confidence below 0.9,approve
-category,power,power,"{""label"": ""Electrical""}",0.84,,confidence below 0.9,approve
-category,water issue,water issue,"{""label"": ""Plumbing""}",0.79,,confidence below 0.9,approve
