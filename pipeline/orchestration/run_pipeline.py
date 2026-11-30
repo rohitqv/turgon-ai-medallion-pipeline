@@ -187,7 +187,7 @@ def main(settings: Settings | None = None) -> int:
             try:
                 silver_result = build_silver(
                     spark, contract, rules, settings.seeds_dir, run_id,
-                    datetime.now(timezone.utc).date(), float(thresholds["quarantine_rate_fail"]),
+                    datetime.now(timezone.utc).date(), float(thresholds["quarantine_rate_fail"]), settings,
                 )
             except CircuitBreakerTripped as e:
                 breaker = e
