@@ -208,6 +208,19 @@ def columns(settings: Settings, schema: str, table: str) -> list[tuple[str, str]
     return [(r[0], r[1]) for r in rows]
 
 
+def readable_columns(settings: Settings, schema: str, table: str, role: str) -> list[tuple[str, str]]:
+    """columns() restricted to those `role` may SELECT (table- or column-level grant)."""
+    rows = _query(
+        settings,
+        sql.SQL("select column_name, data_type from information_schema.columns "
+                "where table_schema = %s and table_name = %s and has_column_privilege("
+                "%s, format('%%I.%%I', table_schema, table_name), column_name, 'SELECT') "
+                "order by ordinal_position"),
+        (schema, table, role),
+    )
+    return [(r[0], r[1]) for r in rows]
+
+
 def table_oid(settings: Settings, schema: str, table: str) -> int | None:
     rows = _query(
         settings,

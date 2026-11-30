@@ -12,7 +12,8 @@ from pyspark.sql import functions as F
 from pipeline.common.db import write_tables_atomic
 from pipeline.common.meta import ensure_meta_tables
 from pipeline.common.settings import Settings
-from pipeline.silver.contracts import Rule, RuleSet, SchemaContract
+from pipeline.silver.contracts import ContractError, Rule, RuleSet, SchemaContract
+from pipeline.silver.interface import ENGINE_COLUMNS, interface_path, load_gold_interface
 from pipeline.silver.defaults import DEFAULT_RULES_BY_SEMANTIC_TYPE, rule_targets
 from pipeline.silver.enrich import check_seeds, entity_values, join_enrichments, load_seeds
 from pipeline.silver.incidents import resolve_incidents
@@ -238,17 +239,29 @@ def build_silver(
         spark, settings, "silver",
         {contract.source: silver_df, f"{contract.source}_quarantine": q_df},
         comments={contract.source: comments},
-        column_grants={contract.source: {"dbt_proposal": proposal_columns(contract, silver_df.columns)}},
+        column_grants={contract.source: {"dbt_proposal": proposal_columns(
+            contract, silver_df.columns, _interface_names(settings, contract.source))}},
     )
     _write_tags(spark, contract, silver_t)
     return result
 
 
-def proposal_columns(contract: SchemaContract, columns: list[str]) -> list[str]:
-    """The silver columns the gold-proposal role may read: all but the contract's `sensitivity: pii`
-    columns (and their aliases). Quarantine gets no grant at all."""
+def _interface_names(settings: Settings, source: str) -> set[str]:
+    """Columns gold's silver interface declares for `silver.<source>`; none if it declares none."""
+    try:
+        return {r.name for r in load_gold_interface(interface_path(settings), source)}
+    except ContractError:
+        return set()  # fail closed: no interface, no interface grants
+
+
+def proposal_columns(contract: SchemaContract, columns: list[str], interface: set[str]) -> list[str]:
+    """Allow-list of the silver columns the gold-proposal role may read (fail closed): contract
+    columns not tagged `sensitivity: pii`, gold's declared silver interface (rule flags, enrichment)
+    minus PII, and the engine's lineage columns. Any other column (drift pass-through, undeclared
+    rule output) may hold PII and gets no grant; quarantine gets no grant at all."""
     pii = {n.lower() for c in contract.columns if c.sensitivity == "pii" for n in [c.name, *c.aliases]}
-    return [c for c in columns if c.lower() not in pii]
+    allowed = {c.name for c in contract.columns} | set(interface) | set(ENGINE_COLUMNS)
+    return [c for c in columns if c in allowed and c.lower() not in pii]
 
 
 def _write_tags(spark: SparkSession, contract: SchemaContract, table: str) -> None:

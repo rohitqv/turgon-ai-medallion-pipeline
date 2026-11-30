@@ -312,3 +312,45 @@ def test_dbt_proposal_reads_only_non_pii_silver_columns(spark, settings, contrac
     for stmt in (f"select description from {SILVER}", f"select t from {SILVER} t", f"select count(*) from {QUAR}"):
         with pytest.raises(psycopg2.errors.InsufficientPrivilege):
             as_proposal(stmt)
+
+
+def test_proposal_grants_are_an_allow_list(spark, settings, contract, ruleset, tmp_path, monkeypatch):
+    """Fail closed: dbt_proposal gets contract non-PII columns, gold's declared silver interface and
+    the engine's lineage columns; an unclassified column (drift pass-through, undeclared rule output)
+    gets no grant, since it may hold PII."""
+    import dataclasses
+
+    import psycopg2.errors
+    import yaml
+
+    from pipeline.silver import engine
+
+    models = tmp_path / "dbt" / "models"
+    models.mkdir(parents=True)
+    (models / "sources.yml").write_text(yaml.safe_dump({"version": 2, "sources": [{
+        "name": "silver", "schema": "silver", "tables": [{"name": "engine_fx", "columns": [
+            {"name": "ticket_id", "meta": {"provided_by": "contract"}},
+            {"name": "resolved_at_flag", "meta": {"provided_by": "rules"}}]}]}]}))
+    s = dataclasses.replace(settings, dbt_dir=tmp_path / "dbt")
+    real = engine._lineage
+
+    def with_mystery(df, run_id, keep):
+        from pyspark.sql import functions as F
+        return real(df.withColumn("mystery_col", F.lit("x")), run_id, keep + ["mystery_col"])
+    monkeypatch.setattr(engine, "_lineage", with_mystery)
+    _build(spark, s, contract, ruleset)
+
+    def as_proposal(stmt):
+        conn = connect(s, "dbt_proposal")
+        try:
+            with conn.cursor() as cur:
+                cur.execute(stmt)
+                return cur.fetchall()
+        finally:
+            conn.close()
+
+    assert as_proposal(f"select ticket_id, cost, resolved_at_flag, _run_id, _source_row, _rules_applied "
+                       f"from {SILVER} where ticket_id = 'T-1'")
+    for col in ("mystery_col", "related_ref"):
+        with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+            as_proposal(f"select {col} from {SILVER}")

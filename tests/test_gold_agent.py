@@ -806,3 +806,23 @@ def test_database_blocks_whole_row_proposal_even_if_guard_misses(silver, cfg_set
     assert seen and not seen[-1].success
     assert any("permission denied" in f.lower() for f in seen[-1].failures), seen[-1].failures
     assert list_tables(cfg_settings, "gold_proposal") == []
+
+
+def test_prompt_lists_only_columns_dbt_proposal_can_read(silver, cfg_settings):
+    """The prompt must not offer silver columns outside dbt_proposal's column grants (a proposal
+    using one would only fail the build with a permission error)."""
+    def admin(stmt):
+        conn = connect(cfg_settings)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(stmt)
+            conn.commit()
+        finally:
+            conn.close()
+    admin("revoke select (urgency_signal) on silver.tickets from dbt_proposal")
+    try:
+        listed = G._silver_columns(cfg_settings, [])
+        assert "urgency_signal" not in listed and "status: text" in listed
+        assert "assigned_to" not in listed  # never granted by the fixture either
+    finally:
+        admin("grant select (urgency_signal) on silver.tickets to dbt_proposal")

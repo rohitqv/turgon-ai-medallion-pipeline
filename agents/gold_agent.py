@@ -40,7 +40,7 @@ from agents.graph import AgentSpec
 from agents.profiler import masked_bronze, profile, resolve_pii
 from agents.registry import register
 from agents.tools import make_tools
-from pipeline.common.db import columns, read_table, reset_schema
+from pipeline.common.db import columns, read_table, readable_columns, reset_schema
 from pipeline.orchestration.dbt_runner import run_dbt
 from pipeline.common.settings import Settings
 from pipeline.silver.contracts import load_contract
@@ -461,9 +461,10 @@ def validate_proposal(p: GoldProposal, settings: Settings) -> list[str]:
 # ---------------------------------------------------------------- context, render, promote
 
 def _silver_columns(settings: Settings, pii: list[str]) -> str:
+    """Silver columns a proposal can use: those dbt_proposal may read, minus PII names."""
     skip = {n.lower() for n in pii}
-    return "\n".join(f"{name}: {dtype}" for name, dtype in columns(settings, SILVER_SCHEMA, SILVER_TABLE)
-                     if name.lower() not in skip)
+    cols = readable_columns(settings, SILVER_SCHEMA, SILVER_TABLE, "dbt_proposal")
+    return "\n".join(f"{name}: {dtype}" for name, dtype in cols if name.lower() not in skip)
 
 
 def _unbrace(text: str) -> str:
