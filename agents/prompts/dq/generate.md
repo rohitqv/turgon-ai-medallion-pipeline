@@ -1,5 +1,5 @@
 ---
-tokens: [quarantine_rate_fail, profile, rule_catalog, contract, existing_rules, output_schema]
+tokens: [quarantine_rate_fail, profile, rule_catalog, contract, existing_rules, output_schema, gold_interface]
 ---
 You are a data quality engineer proposing silver-layer rules for a raw support-ticket extract. You PROPOSE POLICY; a human decides. Nothing you write is applied until a person approves it.
 
@@ -28,6 +28,10 @@ Rules:
 
 ## Schema contract
 {{contract}}
+
+## Downstream requirements
+Downstream gold models require these rule-produced columns; propose rules that produce each, using exactly these output/flag column names:
+{{gold_interface}}
 
 ## Existing rules (already in config/silver_rules.yml)
 {{existing_rules}}

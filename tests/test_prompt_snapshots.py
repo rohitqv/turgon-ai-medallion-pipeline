@@ -9,10 +9,12 @@ from agents import classify_agent as C
 from agents import dq_agent as D
 from agents.profiler import Profile
 from agents.render import load_prompt, prompt_tokens, render
+from pipeline.silver.interface import describe_interface, load_gold_interface
 from snapshot import assert_snapshot
 from test_dq_agent import CONTRACT, yaml_dump
 
 FIXTURE = Path(__file__).parent / "fixtures" / "profile_fixture.json"
+REPO_SOURCES = Path(__file__).resolve().parent.parent / "dbt" / "models" / "sources.yml"
 
 
 def _profile_json() -> str:
@@ -22,7 +24,8 @@ def _profile_json() -> str:
 def test_dq_generate_snapshot():
     ctx = {"quarantine_rate_fail": "0.05", "profile": _profile_json(), "contract": yaml_dump(CONTRACT),
            "existing_rules": "rules: []\n", "rule_catalog": D.rule_catalog(),
-           "output_schema": json.dumps(D.DQDraft.model_json_schema(), indent=2)}
+           "output_schema": json.dumps(D.DQDraft.model_json_schema(), indent=2),
+           "gold_interface": describe_interface(load_gold_interface(REPO_SOURCES), {"rules"})}
     assert sorted(ctx) == sorted(prompt_tokens("dq", "generate"))
     assert_snapshot("dq_generate", render(load_prompt("dq", "generate"), **ctx))
 

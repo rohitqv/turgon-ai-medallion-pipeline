@@ -425,7 +425,11 @@ def _eval_dq(runs, ctx, spark, tmp, fixtures, canaries, settings) -> AgentScore:
     cfg.mkdir(exist_ok=True)
     save_contract(contract, cfg / D.CONTRACT_FILE)
     shutil.copy(settings.config_dir / D.THRESHOLDS_FILE, cfg / D.THRESHOLDS_FILE)
-    vsettings = dataclasses.replace(settings, config_dir=cfg)
+    # Interface compliance is not scored: eval fixtures are synthetic, not gold-shaped (empty interface).
+    (tmp / "dbt" / "models").mkdir(parents=True, exist_ok=True)
+    (tmp / "dbt" / "models" / "sources.yml").write_text(
+        "version: 2\nsources:\n  - name: silver\n    tables:\n      - name: tickets\n")
+    vsettings = dataclasses.replace(settings, config_dir=cfg, dbt_dir=tmp / "dbt")
     contract_text = yaml.safe_dump(contract.model_dump(mode="json", exclude_none=True), sort_keys=False)
     planted = load_planted()
     from pipeline.alerts import load_thresholds
@@ -439,7 +443,8 @@ def _eval_dq(runs, ctx, spark, tmp, fixtures, canaries, settings) -> AgentScore:
         prompt = render(load_prompt("dq", "generate"), **{
             "quarantine_rate_fail": threshold, "profile": profile(spark).model_dump_json(indent=2),
             "rule_catalog": D.rule_catalog(), "contract": contract_text, "existing_rules": "rules: []\n",
-            "output_schema": json.dumps(D.DQDraft.model_json_schema(), indent=2)})
+            "output_schema": json.dumps(D.DQDraft.model_json_schema(), indent=2),
+            "gold_interface": describe_interface(load_gold_interface(interface_path(settings)), {"rules"})})
         spark.catalog.dropTempView(VIEW)
         for _ in range(runs):
             out = m.call(TIERS["dq"], [HumanMessage(content=prompt)], D.DQDraft, "eval_dq")

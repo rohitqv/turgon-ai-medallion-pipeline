@@ -24,6 +24,7 @@ from agents.tools import CannotDryRun, ToolGuardError, _view, make_tools, rule_s
 from pipeline.alerts import load_thresholds
 from pipeline.settings import Settings
 from pipeline.silver.contracts import ContractError, Rule, RuleSet, _referenced, load_contract, load_rules, save_rules
+from pipeline.silver.interface import ALL_PROVIDERS, describe_interface, interface_errors, interface_path, load_gold_interface
 from pipeline.silver.rule_types import RULE_TYPES
 from pipeline.spark import LazySpark
 
@@ -104,7 +105,9 @@ def merge_rules(existing: list[Rule], new: list[Rule], approved_by: str | None =
 
 
 def _load_existing(path: Path, contract) -> list[Rule]:
-    return load_rules(path, contract).rules if path.exists() else []
+    """The approved rules. Incidents inputs are checked after ALL rules, on the merged set
+    (validate_proposal), so wiring that names a column no rule produces yet must not block reading."""
+    return load_rules(path, contract.model_copy(update={"incidents": None})).rules if path.exists() else []
 
 
 def _short(e: Exception) -> str:
@@ -135,6 +138,7 @@ def validate_proposal(spark, proposal: DQProposal, settings: Settings) -> list[s
             load_rules(Path(d) / RULES_FILE, contract)
     except ContractError as e:
         return errs + [f"contract check failed: {_short(e)}"]
+    errs += interface_errors(load_gold_interface(interface_path(settings)), contract, merged, ALL_PROVIDERS)
 
     base = {c.name for c in contract.columns}
     proposed = {r.id for r in proposal.rules}
@@ -186,6 +190,7 @@ def _context(settings: Settings) -> dict[str, str]:
                                          sort_keys=False),
         "output_schema": json.dumps(DQDraft.model_json_schema(), indent=2),
         "quarantine_rate_fail": str(load_thresholds(cfg / THRESHOLDS_FILE)["quarantine_rate_fail"]),
+        "gold_interface": describe_interface(load_gold_interface(interface_path(settings)), {"rules"}),
     }
 
 

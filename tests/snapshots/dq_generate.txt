@@ -133,6 +133,15 @@ columns:
 enrichments: []
 
 
+## Downstream requirements
+Downstream gold models require these rule-produced columns; propose rules that produce each, using exactly these output/flag column names:
+- category_canonical (provided by rules): enum_map on category with seed: category_map, output_column: category_canonical
+- date_order_flag (provided by rules): field_order created_at before resolved_at, flag_column: date_order_flag
+- status_date_conflict (provided by rules): conditional_presence: active status but resolved_at present, flag_column: status_date_conflict
+- notes_status_conflict (provided by rules): conditional_presence: active status but notes_implied_status present, flag_column: notes_status_conflict
+- claimed_duplicate_of (provided by rules): reference_extract on resolution_notes (duplicate of ticket N), output_column: claimed_duplicate_of
+- duplicate_claim_tier (provided by rules): corroborate claimed_duplicate_of against building/category, output_column: duplicate_claim_tier
+
 ## Existing rules (already in config/silver_rules.yml)
 rules: []
 
