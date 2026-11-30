@@ -51,6 +51,10 @@ class AgentSpec:
     # optional: when set, promote receives the human decision ({"action","by","reason"}) too and
     # `promote` is not called by the graph (lets artifacts record the approver)
     promote_decided: Callable[[BaseModel, dict], list[Path]] | None = None
+    # optional: the model the LLM must return when `output_model` cannot be expressed as a strict
+    # json_schema (e.g. free-form dicts); `from_llm` converts it to `output_model` right away
+    llm_output_model: type[BaseModel] | None = None
+    from_llm: Callable[[BaseModel], BaseModel] | None = None
 
 
 class AgentState(TypedDict):
@@ -119,7 +123,10 @@ def build_graph(spec: AgentSpec, llm_mid: LLM | None, llm_review: LLM | None, ch
                 f"Your previous proposal:\n{json.dumps(state['proposal'], indent=2)}\n\n"
                 f"It failed validation with these errors:\n{errs}\n\nReturn a corrected proposal.")))
         out = _tool_then_json(llm_mid, messages, spec.tools, MAX_GENERATE_TOOL_CALLS,
-                              spec.output_model, agent=agent, proposal_id=state["proposal_id"])
+                              spec.llm_output_model or spec.output_model, agent=agent,
+                              proposal_id=state["proposal_id"])
+        if spec.from_llm is not None:
+            out = spec.from_llm(out)
         return {"proposal": out.model_dump(mode="json"), "attempt": attempt}
 
     def validate(state: AgentState) -> dict:

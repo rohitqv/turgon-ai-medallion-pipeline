@@ -249,3 +249,19 @@ def test_promote_decided_receives_decision(env):
     pid = run_agent(spec, env, llm_mid=a, llm_review=b)
     resume(spec, pid, {"action": "approve", "by": "erin", "reason": None}, env)
     assert seen == [("good", "erin")]
+
+
+class Draft(BaseModel):
+    raw: str
+
+
+def test_llm_output_model_is_converted_by_from_llm(env):
+    """The LLM is asked for `llm_output_model`; the graph stores and validates `from_llm`'s result."""
+    promoted: list = []
+    spec = dataclasses.replace(make_spec(promoted, []), llm_output_model=Draft,
+                               from_llm=lambda d: Out(value=d.raw.upper()))
+    a, b, conn = llms(env, FakeChat(json=[Draft(raw="good")]), FakeChat(json=[OK_REVIEW]))
+    pid = run_agent(spec, env, llm_mid=a, llm_review=b)
+    r = row(conn, pid)
+    assert r["status"] == "proposed"
+    assert (env.root / r["artifact_path"]).read_text() == "value: GOOD\n"

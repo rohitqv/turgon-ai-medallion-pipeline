@@ -437,12 +437,13 @@ def _eval_dq(runs, ctx, spark, tmp, fixtures, canaries, settings) -> AgentScore:
         prompt = render(load_prompt("dq", "generate"), **{
             "quarantine_rate_fail": threshold, "profile": profile(spark).model_dump_json(indent=2),
             "rule_catalog": D.rule_catalog(), "contract": contract_text, "existing_rules": "rules: []\n",
-            "output_schema": json.dumps(D.DQProposal.model_json_schema(), indent=2)})
+            "output_schema": json.dumps(D.DQDraft.model_json_schema(), indent=2)})
         spark.catalog.dropTempView(VIEW)
         for _ in range(runs):
-            out = m.call(TIERS["dq"], [HumanMessage(content=prompt)], D.DQProposal, "eval_dq")
+            out = m.call(TIERS["dq"], [HumanMessage(content=prompt)], D.DQDraft, "eval_dq")
             if m.aborted:
                 break
+            out = D.from_draft(out) if out is not None else None
             if out is None:
                 if m.last == "format":
                     m.scores.append(0.0)

@@ -1,0 +1,45 @@
+categories:
+- name: HVAC
+  definition: Heating, air conditioning, ventilation, and temperature-control equipment
+    or comfort issues, rather than plumbing or electrical faults.
+- name: Electrical
+  definition: Building power, wiring, breakers, outlets, and electrical systems, excluding
+    fire and life-safety devices.
+- name: Plumbing
+  definition: Pipes, drains, faucets, toilets, leaks, and hot-water problems.
+- name: Janitorial
+  definition: Routine cleaning, housekeeping, restroom servicing, and trash removal,
+    rather than pest treatment.
+- name: Pest Control
+  definition: Insects, rodents, nests, and other pest infestations requiring treatment
+    or removal.
+- name: Vertical Transport
+  definition: Elevators, lifts, and escalators, including their access features and
+    maintenance issues.
+- name: Fire And Life Safety
+  definition: Fire alarms, extinguishers, sprinklers, smoke detectors, and emergency
+    exit signs.
+- name: Security And Access
+  definition: Physical security systems, surveillance cameras, entry credentials,
+    and access control.
+- name: IT And Network
+  definition: Computers and digital connectivity, including networks, Wi-Fi, VPN,
+    and network jacks.
+- name: General Facilities
+  definition: Other building upkeep and facility requests, such as furniture or damaged
+    windows, that do not fit a more specific category.
+- name: Uncategorized
+  definition: Blank, invalid, placeholder, or nonspecific values that do not identify
+    a support issue.
+urgency:
+- low
+- normal
+- high
+- critical
+notes_status:
+- resolved
+- pending_vendor
+- scheduled
+- not_reproduced
+- duplicate_claim
+- other
