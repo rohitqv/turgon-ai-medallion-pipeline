@@ -1,17 +1,20 @@
+# Connection from DBT_PG_* (set by the in-process runner) or else the PG_* names .env sets, so the
+# plain `dbt` command works inside the app container (`make dbt`). The host `postgres` is the
+# compose service name: it is not reachable from the host shell (compose publishes no port).
 medallion:
   target: prod
   outputs:
     prod: &base
       type: postgres
       threads: 4
-      host: "{{ env_var('DBT_PG_HOST', 'postgres') }}"
-      port: "{{ env_var('DBT_PG_PORT', '5432') | as_number }}"
-      dbname: "{{ env_var('DBT_PG_DB', 'warehouse') }}"
+      host: "{{ env_var('DBT_PG_HOST', env_var('PG_HOST', 'postgres')) }}"
+      port: "{{ env_var('DBT_PG_PORT', env_var('PG_PORT', '5432')) | as_number }}"
+      dbname: "{{ env_var('DBT_PG_DB', env_var('PG_DB', 'warehouse')) }}"
       user: dbt_gold
-      password: "{{ env_var('DBT_PG_GOLD_PASSWORD', 'dbt_gold') }}"
+      password: "{{ env_var('DBT_PG_GOLD_PASSWORD', env_var('PG_DBT_GOLD_PASSWORD', 'dbt_gold')) }}"
       schema: gold
     proposal:
       <<: *base
       user: dbt_proposal
-      password: "{{ env_var('DBT_PG_PROPOSAL_PASSWORD', 'dbt_proposal') }}"
+      password: "{{ env_var('DBT_PG_PROPOSAL_PASSWORD', env_var('PG_DBT_PROPOSAL_PASSWORD', 'dbt_proposal')) }}"
       schema: gold_proposal

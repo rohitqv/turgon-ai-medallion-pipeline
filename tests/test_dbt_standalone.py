@@ -31,3 +31,25 @@ def test_dbt_build_runs_from_shell(spark, settings, tmp_path):
             assert cur.fetchone() == (False,)
     finally:
         conn.close()
+
+
+def _debug(settings, tmp_path, target, **overrides):
+    """`dbt debug` with only the PG_* names .env sets (no DBT_PG_*), as in `make dbt`."""
+    pg = settings.pg
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DBT_PG_")}
+    env.update({"PG_HOST": pg.host, "PG_PORT": str(pg.port), "PG_DB": pg.db,
+                "PG_DBT_GOLD_PASSWORD": pg.passwords["dbt_gold"],
+                "PG_DBT_PROPOSAL_PASSWORD": pg.passwords["dbt_proposal"], **overrides})
+    d = str(settings.dbt_dir)
+    return subprocess.run(["dbt", "debug", "--connection", "--project-dir", d, "--profiles-dir", d, "--target", target,
+                           "--log-path", str(tmp_path / "l")], env=env, capture_output=True, text=True)
+
+
+def test_profiles_fall_back_to_pg_env_names(settings, tmp_path):
+    for target in ("prod", "proposal"):
+        ok = _debug(settings, tmp_path, target)
+        assert ok.returncode == 0 and f"database: {settings.pg.db}" in ok.stdout, ok.stdout + ok.stderr
+    for target, key in (("prod", "PG_DBT_GOLD_PASSWORD"), ("proposal", "PG_DBT_PROPOSAL_PASSWORD"),
+                        ("prod", "PG_DB")):
+        bad = _debug(settings, tmp_path, target, **{key: "no_such_value_x"})
+        assert bad.returncode != 0, (target, key)
