@@ -65,7 +65,9 @@ def connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)  # autocommit: each write is its own short txn
     conn.row_factory = sqlite3.Row
-    _x(conn, "PRAGMA journal_mode=WAL")
+    # Rollback journal, not WAL: the DB lives on a Docker Desktop bind mount shared by host and VM, where
+    # WAL's shared-memory index is not shared and concurrent access corrupted the file.
+    _x(conn, "PRAGMA journal_mode=DELETE")
     _x(conn, "PRAGMA foreign_keys=ON")
     with _LOCK:
         conn.executescript(_SCHEMA)

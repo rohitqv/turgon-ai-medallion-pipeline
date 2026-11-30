@@ -292,3 +292,12 @@ def test_no_feedback_when_previous_was_approved(env):
     a2, b2, _ = llms(env, mid2, FakeChat(json=[OK_REVIEW]))
     run_agent(spec, env, llm_mid=a2, llm_review=b2)
     assert "rejected" not in " ".join(str(m.content) for m in mid2.json_seen[0])
+
+
+def test_agent_db_stays_in_rollback_journal_mode(env):
+    """SqliteSaver.setup() switches its file to WAL; the shared agent DB must stay in DELETE mode
+    (WAL over a host/VM bind mount corrupted the DB once)."""
+    import sqlite3
+    a, b, _ = llms(env, FakeChat(json=[Out(value="good")]), FakeChat(json=[OK_REVIEW]))
+    run_agent(make_spec([], []), env, llm_mid=a, llm_review=b)
+    assert sqlite3.connect(env.agent_db).execute("PRAGMA journal_mode").fetchone()[0] == "delete"

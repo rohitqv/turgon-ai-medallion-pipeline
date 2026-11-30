@@ -187,10 +187,21 @@ def build_graph(spec: AgentSpec, llm_mid: LLM | None, llm_review: LLM | None, ch
 
 
 # -- orchestration ------------------------------------------------------------------------
+class _RollbackJournalSaver(SqliteSaver):
+    """SqliteSaver whose setup() leaves the shared agent DB in rollback-journal mode: the base class
+    switches the file to WAL, which is unsafe on the host/VM bind mount (see state_db.connect)."""
+
+    def setup(self) -> None:
+        if self.is_setup:
+            return
+        super().setup()
+        self.conn.execute("PRAGMA journal_mode=DELETE")
+
+
 def make_checkpointer(settings: Settings) -> SqliteSaver:
     settings.agent_db.parent.mkdir(parents=True, exist_ok=True)
     # SqliteSaver.from_conn_string is a context manager in this version; own the connection instead.
-    return SqliteSaver(sqlite3.connect(str(settings.agent_db), check_same_thread=False))
+    return _RollbackJournalSaver(sqlite3.connect(str(settings.agent_db), check_same_thread=False))
 
 
 def _cap() -> float:
