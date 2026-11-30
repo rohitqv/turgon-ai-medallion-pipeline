@@ -7,7 +7,7 @@ import psycopg2
 import pytest
 from psycopg2 import sql
 
-from pipeline.common.db import bootstrap
+from pipeline.common.db import bootstrap, reset_schema
 from pipeline.common.settings import Settings, get_settings
 from pipeline.common.spark import get_spark
 
@@ -73,3 +73,9 @@ def spark(settings):
     session = get_spark(settings, app="tests", extra_conf=TEST_SPARK_CONF)
     yield session
     session.stop()
+
+
+def pg_reset(settings) -> None:
+    """Empty the silver, gold and gold_proposal schemas (admin), re-applying grants."""
+    for schema in ("silver", "gold", "gold_proposal"):
+        reset_schema(settings, schema)

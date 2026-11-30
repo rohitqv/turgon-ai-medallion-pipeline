@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 
 from pipeline.orchestration.run_pipeline import main
+from conftest import pg_reset
+from pipeline.common.db import columns, list_tables, read_table, table_oid
 from pipeline.common.settings import get_settings
 from pipeline.common.spark import get_spark
 
@@ -30,6 +32,12 @@ def _fresh(tmp_path):
     sp = get_spark(s)
     for t in ("meta.pipeline_runs", "meta.file_manifest", "meta.alerts", "meta.run_stats", "bronze.tickets"):
         sp.sql(f"DROP TABLE IF EXISTS {t}")
+    # Spark's session is a process-wide singleton: drop any lingering Delta silver/gold tables
+    for db in ("silver", "gold"):
+        if sp.catalog.databaseExists(db):
+            for tbl in sp.catalog.listTables(db):
+                sp.sql(f"DROP TABLE IF EXISTS {db}.{tbl.name}")
+    pg_reset(s)
     return s, sp
 
 
@@ -40,14 +48,19 @@ def run1(tmp_path_factory, spark):
     code1 = main(s)
 
     def snap():
-        out = {t: sp.table(t).count() for t in ("bronze.tickets", "silver.tickets", "silver.tickets_quarantine")}
-        out.update({f"gold.{r.tableName}": sp.table(f"gold.{r.tableName}").count() for r in sp.sql("SHOW TABLES IN gold").collect()})
+        out = {"bronze.tickets": sp.table("bronze.tickets").count()}
+        out.update({f"silver.{n}": read_table(sp, s, "silver", n).count() for n in ("tickets", "tickets_quarantine")})
+        out.update({f"gold.{n}": read_table(sp, s, "gold", n, role="dbt_gold").count() for n in list_tables(s, "gold")})
         return out
 
     first = snap()
     runs_before = sp.table("meta.pipeline_runs").count()
     code2 = main(s)
-    return dict(settings=s, spark=sp, code1=code1, code2=code2, first=first, second=snap(), runs_before=runs_before)
+    second = snap()
+    # captured now: later tests' _fresh() empties the shared Postgres schemas
+    silver_cols = {c for c, _ in columns(s, "silver", "tickets")}
+    return dict(settings=s, spark=sp, code1=code1, code2=code2, first=first, second=second,
+                runs_before=runs_before, silver_cols=silver_cols)
 
 
 def _stages(sp, run_id=None):
@@ -79,9 +92,18 @@ def test_rerun_idempotent(run1):
 
 def test_delta_versions_recorded(run1):
     stages = {r["stage"]: r for r in _stages(run1["spark"])[:5]}
-    assert "silver.tickets" in stages["silver"]["delta_versions"]
     assert "bronze.tickets" in stages["bronze"]["delta_versions"]
-    assert any(k.startswith("gold.") for k in stages["gold"]["delta_versions"])
+    assert stages["silver"]["delta_versions"] == {}
+    assert stages["gold"]["rows_out"] > 0
+
+
+def test_run_writes_no_delta_silver_or_gold(tmp_path, spark):
+    s, sp = _fresh(tmp_path)
+    assert main(s) == 0
+    for db in ("silver", "gold"):
+        assert not sp.catalog.databaseExists(db) or sp.catalog.listTables(db) == []
+    assert {"tickets", "tickets_quarantine"} <= set(list_tables(s, "silver"))
+    assert list_tables(s, "gold")
 
 
 def test_no_api_key_needed(tmp_path, monkeypatch, spark):
@@ -106,7 +128,8 @@ def test_header_only_file_added(tmp_path, spark):
 def test_blocking_drift_fails_cleanly(tmp_path, spark, caplog):
     s, sp = _fresh(tmp_path)
     assert main(s) == 0
-    version = sp.sql("DESCRIBE HISTORY silver.tickets").selectExpr("max(version) v").first().v
+    oid = table_oid(s, "silver", "tickets")
+    assert oid is not None
     before = len(_stages(sp))
     good = HEADER + "\nTKT-901,2024-06-01 08:00:00,,Plumbing,High,Open,HQ,new good row,A. Lee,ABC Mechanical,,10,8\n"
     (s.raw_dir / "good.csv").write_text(good)
@@ -117,7 +140,7 @@ def test_blocking_drift_fails_cleanly(tmp_path, spark, caplog):
     assert "Traceback" not in caplog.text
     stages = _stages(sp)[before:]
     assert [(r["stage"], r["status"]) for r in stages] == [("drift", "failed"), ("bronze", "success")]
-    assert sp.sql("DESCRIBE HISTORY silver.tickets").selectExpr("max(version) v").first().v == version
+    assert table_oid(s, "silver", "tickets") == oid
     bronze_files = {r._source_file for r in sp.table("bronze.tickets").select("_source_file").distinct().collect()}
     assert any(f.endswith("good.csv") for f in bronze_files) and not any(f.endswith("bad.csv") for f in bronze_files)
     manifest = [r.source_file for r in sp.table("meta.file_manifest").collect()]
@@ -172,5 +195,5 @@ def test_interface_violation_exit_1_before_spark(tmp_path, caplog, monkeypatch):
 
 
 def test_silver_has_every_interface_column(run1):  # proves the static model matches the engine
-    cols = set(run1["spark"].table("silver.tickets").columns)
+    cols = run1["silver_cols"]
     assert {r.name for r in load_gold_interface(interface_path(run1["settings"]), "tickets")} <= cols

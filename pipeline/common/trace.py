@@ -8,7 +8,7 @@ from typing import Literal
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
-from pipeline.common.meta import table_version
+from pipeline.common.db import list_tables, read_table
 from pipeline.common.settings import Settings, get_settings
 from pipeline.silver.contracts import ContractError, load_contract
 from pipeline.common.spark import get_spark
@@ -26,7 +26,6 @@ class TraceReport:
     rules_applied: list[str]
     quarantine_reason: str | None
     gold_tables: list[str]
-    silver_delta_version: int
     key: str = ""
     key_value: str = ""
     # Other bronze rows with the same key (duplicates / re-ingested files); the first by
@@ -34,20 +33,17 @@ class TraceReport:
     duplicates: list["TraceReport"] = field(default_factory=list)
 
 
-def _gold_tables(spark: SparkSession, key: str, key_value: str, incident_col: str, incident_id) -> list[str]:
+def _gold_tables(spark: SparkSession, settings: Settings, key: str, key_value: str, incident_col: str, incident_id) -> list[str]:
     found: list[str] = []
-    if not spark.catalog.databaseExists("gold"):
-        return found
-    for row in spark.sql("SHOW TABLES IN gold").collect():
-        name = f"gold.{row['tableName']}"
-        df = spark.table(name)
+    for name in list_tables(settings, "gold"):
+        df = read_table(spark, settings, "gold", name, role="dbt_gold")
         hit = False
         if key in df.columns and df.where(F.col(key) == F.lit(key_value)).limit(1).count():
             hit = True
         elif incident_id and incident_col in df.columns and df.where(F.col(incident_col) == F.lit(incident_id)).limit(1).count():
             hit = True
         if hit:
-            found.append(name)
+            found.append(f"gold.{name}")
     return sorted(found)
 
 
@@ -65,12 +61,13 @@ def trace_ticket(spark: SparkSession, ticket_id: str, settings: Settings | None 
     settings = settings or get_settings()
     contract = load_contract(settings.config_dir / "silver_schema.yml")
     key = contract.key
-    bronze_t, silver_t = f"bronze.{contract.source}", f"silver.{contract.source}"
-    quarantine_t = f"{silver_t}_quarantine"
+    bronze_t = f"bronze.{contract.source}"
+    silver_name = contract.source
+    quarantine_name = f"{silver_name}_quarantine"
     incident_col = contract.incidents.output_column if contract.incidents else "incident_id"
 
     def empty() -> TraceReport:
-        return TraceReport("", 0, "", "", "not_found", [], None, [], -1, key, ticket_id)
+        return TraceReport("", 0, "", "", "not_found", [], None, [], key, ticket_id)
 
     if not spark.catalog.tableExists(bronze_t):
         return empty()
@@ -83,10 +80,9 @@ def trace_ticket(spark: SparkSession, ticket_id: str, settings: Settings | None 
     if not rows:
         return empty()
 
-    # current (latest) Delta version of the silver table at trace time
-    silver_version = table_version(spark, silver_t) if spark.catalog.tableExists(silver_t) else -1
-    silver_df = spark.table(silver_t) if silver_version >= 0 else None
-    quarantine_df = spark.table(quarantine_t) if spark.catalog.tableExists(quarantine_t) else None
+    pg_tables = set(list_tables(settings, "silver"))
+    silver_df = read_table(spark, settings, "silver", silver_name) if silver_name in pg_tables else None
+    quarantine_df = read_table(spark, settings, "silver", quarantine_name) if quarantine_name in pg_tables else None
     reports: list[TraceReport] = []
     for b in rows:
         h = b["_row_hash"]
@@ -99,7 +95,7 @@ def trace_ticket(spark: SparkSession, ticket_id: str, settings: Settings | None 
             status = "silver"
             rules = list(s[0]["_rules_applied"] or [])
             incident_id = s[0][incident_col] if incident_col in s[0].asDict() else None
-            gold = _gold_tables(spark, key, ticket_id, incident_col, incident_id)
+            gold = _gold_tables(spark, settings, key, ticket_id, incident_col, incident_id)
         elif quarantine_df is not None:
             q = _match(quarantine_df, b).limit(1).collect()
             if q:
@@ -108,7 +104,7 @@ def trace_ticket(spark: SparkSession, ticket_id: str, settings: Settings | None 
         reports.append(
             TraceReport(
                 b["_source_file"], int(b["_source_row"]), h, b["_run_id"], status,
-                rules, reason, gold, silver_version, key, ticket_id,
+                rules, reason, gold, key, ticket_id,
             )
         )
     primary, primary.duplicates = reports[0], reports[1:]
@@ -121,7 +117,7 @@ def _lines(r: TraceReport) -> list[str]:
         f"  bronze     : row_hash={r.bronze_row_hash[:12]}... run_id={r.bronze_run_id}",
     ]
     if r.silver_status == "silver":
-        out.append(f"  silver     : kept (delta v{r.silver_delta_version}); rules applied: {', '.join(r.rules_applied) or 'none'}")
+        out.append(f"  silver     : kept; rules applied: {', '.join(r.rules_applied) or 'none'}")
         out.append(f"  gold       : {', '.join(r.gold_tables) or 'not present in any gold table'}")
     elif r.silver_status == "quarantined":
         out.append(f"  silver     : QUARANTINED ({r.quarantine_reason})")
