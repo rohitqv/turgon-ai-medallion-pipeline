@@ -13,6 +13,16 @@ def test_render_unfilled_raises():
         render("hi {{name}} {{other}}", name="a")
 
 
+def test_render_values_may_contain_jinja():
+    # gold proposals embed dbt SQL; its `{{ source(...) }}` is data, not an unfilled placeholder
+    sql = "select {{ dim_key('building') }} from {{ source('silver', 'tickets') }}"
+    assert render("Review:\n{{proposal}}", proposal=sql) == "Review:\n" + sql
+
+
+def test_render_does_not_resubstitute_inside_values():
+    assert render("{{a}} {{b}}", a="{{b}}", b="2") == "{{b}} 2"
+
+
 def test_render_unused_token_raises():
     with pytest.raises(PromptRenderError):
         render("hi {{name}}", name="a", extra="b")

@@ -140,6 +140,13 @@ Downstream gold models require these rule-produced columns; propose rules that p
 - category_canonical (provided by rules): enum_map on category with seed: category_map, output_column: category_canonical
 - date_order_flag (provided by rules): field_order created_at before resolved_at, flag_column: date_order_flag
 - status_date_conflict (provided by rules): conditional_presence: active status but resolved_at present, flag_column: status_date_conflict
+- created_at_flag (provided by rules): parse_timestamp on created_at (unparseable / out_of_range)
+- resolved_at_flag (provided by rules): parse_timestamp on resolved_at (unparseable / out_of_range)
+- priority_flag (provided by rules): enum_map on priority (unmapped)
+- status_flag (provided by rules): enum_map on status (unmapped)
+- cost_flag (provided by rules): parse_money / range on cost (unparseable, negative, sentinel)
+- sla_hours_flag (provided by rules): range on sla_hours (negative, sentinel)
+- resolution_presence_flag (provided by rules): conditional_presence: Resolved/Closed status but resolved_at absent, flag_column: resolution_presence_flag
 - notes_status_conflict (provided by rules): conditional_presence: active status but notes_implied_status present, flag_column: notes_status_conflict
 - claimed_duplicate_of (provided by rules): reference_extract on resolution_notes (duplicate of ticket N), output_column: claimed_duplicate_of
 - duplicate_claim_tier (provided by rules): corroborate claimed_duplicate_of against building/category, output_column: duplicate_claim_tier

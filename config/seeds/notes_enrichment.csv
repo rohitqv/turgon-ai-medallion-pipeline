@@ -1,0 +1,38 @@
+template_hash,template,notes_implied_status,approved_by
+0497d5ae5a0db657d79becef64af8bd634a3dc52f1bc4fb3a79d4eef393b6ea3,<status>. root cause: c<priority>gged filter.,resolved,auto
+0a991033a9e88ca52f834758f109452e40961d33959069c1717ad16c4dc51a9d,vendor called. scheduled for <day>.,scheduled,auto
+1cb9ea179dcbed770f30fe34132a81fc3fc5fd3372fa0202d76219b3abaf9375,dispatched technician. fixed on site. replaced gasket.,resolved,auto
+2d63d03c4e6030c2ffff30ab0e42c4efb116131a6096115e312f512b5b39d3d8,<status>. root cause: rodent damage.,resolved,auto
+39b4361dc2b8d11ed8bf4bc72c49ead161c31697dfcd918ff603accc4d8a8c71,dispatched technician. fixed on site. replaced filter.,resolved,auto
+3c9b5cc9941b361ff07ab27eef5a25bd973abadaecbc0b39009d45b42c8a545f,<status> by <person>.,resolved,auto
+4094e779133ff5db6c542e2101ef1b5de69ad5b6719cdcda8baac3f974c58973,<status>. root cause: improper installation.,resolved,auto
+4580530d9cdc40e54ddd551029682ac63cdd266b013d86c7fc0c9a26800d189c,<status>. root cause: software glitch.,resolved,auto
+46ffa33dd62120f5e8baa22c6dc3e7482617581b0123a8968ac775ad61e47bbb,dispatched technician. fixed on site. replaced fan belt.,resolved,auto
+47305b8784e596975a57269730a0867509448dd0d1d493db15f6f5ff134f2728,<status>. root cause: power surge.,resolved,auto
+47b377694bf3c121c0e6c5d27cfa83d3f5ef513a0e5fb3e061dd09b3a7eb10d4,dispatched technician. fixed on site. replaced valve.,resolved,auto
+484078abc5fa7e4c7854c657fa4c8b936a0c4f4e1193b3e9ebd7aa1ab8bdfdae,dispatched technician. fixed on site. replaced fuse.,resolved,auto
+54ae9a9dac2cf1ff23b9a704e9923ca66f5b7b0ca3d1fc07bc4d7b4c17926d14,temporary fix applied. permanent repair scheduled.,scheduled,auto
+57beb351c443ee7b9b70ccbdb6be70cc1af20dfe9bb44442949d086bd305d9dd,parts on order. eta # business days.,pending_vendor,auto
+58f21d8e20da4c702f4f636f4f21d883c223cdb68d872412b18e1be38f65eb0a,dispatched technician. fixed on site. replaced relay.,resolved,auto
+5be744d64cef4b608d761dcc8ff6bd551d7d13e6d339c7c31decca63197977a2,<status>. root cause: corrosion.,resolved,auto
+66ebbb3a0ffad742cc9b3f2d7ebd19919c2c66c17e827eccc69b7fbea2a2a112,duplicate of ticket ##. c<priority>sing.,duplicate_claim,auto
+69003d11a1890309c4980485180210d294179f6891c695d987a02f5e262bce48,<status>. root cause: faulty wiring.,resolved,auto
+7987d7bbefa0a52f1541eba010100bf82a9c77ae067bc22af7d0760390db546e,<status> by <person>.,resolved,auto
+7fac3fec145170a556b4216e6d045598ea57895f432ab09d29886d9409b55b71,<status>. root cause: water damage.,resolved,auto
+83abfd13fae148d4553ed0bb45de427a150da542081ed0dcf94c686025956bf3,<status>. root cause: worn bearings.,resolved,auto
+8b1644c31ec6ffbfd18a4637a98cbbb78b5e3a64b324246aac5ba94919fdf940,<status> by <person>.,resolved,auto
+8fab213cb3678e7613d218db6547e14446acd630f983db7016ab4c985c53a775,dispatched technician. fixed on site. replaced circuit board.,resolved,auto
+94ee3d3c713f28b57b12d34db3711717f0773d9283ec5b436da3a7c1e8144b83,dispatched technician. fixed on site. replaced sensor.,resolved,auto
+992a93455c71fedd36ac9bbc439952c041cf61445958472af479269b8d873513,fixed,resolved,auto
+a4c3ed04a95a3da14a9d235c83d868bed7c0f45cf7f3faa751ee8f50598d2211,done,resolved,auto
+a55e332e0241b074f0c83f39d24d0a092d89c35e6440e740f489d2ba29b8f88e,dispatched technician. fixed on site. replaced capacitor.,resolved,auto
+af973873de3f95722a09a0c1e5a493985220780604a514d58c626eb2b9f23d91,<status> by <person>.,resolved,auto
+b0cb2c058b3a8882d42bb26517f982654f1f9ccd6492d8f36bfbb9b1b59d7fd1,completed. took #.# hours on site.,resolved,auto
+b0e7fc28207c9cf25d78112cfdc77441b252c15d58c69fd910b7acdb06045d5a,<status> by <person>.,resolved,auto
+b5bd40893209526ac31a845e15437fd4aabd00c6080ae364a6cef9c1253195b1,<status>. root cause: <priority> wear.,resolved,auto
+baa5c91a122815b07f9d7e67cd1f8fef58ccdcc2aeca102cf176926a48b64f8f,<status> by <person>.,resolved,auto
+bdcd4f31f916a308b68ed0db1f90053ad2c63f3a7deb87423175fc1e74e261c2,dispatched technician. fixed on site. replaced motor.,resolved,auto
+cfcad75a19999ad5fed268c183bbe80974467a977a99753084e8c27336f50105,issue could not be reproduced. monitoring.,not_reproduced,auto
+e81d3c4b60bd6c860616b11e1339251c3c809c3ff2093268f9af4651d110205d,dispatched technician. fixed on site. replaced thermostat.,resolved,auto
+ea74bdab44ebf50c90e3acdc7dfc24af29ec33a05094c6faee0fdffb3ebd751f,<status> by <person>.,resolved,auto
+ed98e9ffbc500606cbc4863fd036535dd2bec014d7ddeae9fb6f8e91cdd31b2b,dispatched technician. fixed on site. replaced compressor.,resolved,auto

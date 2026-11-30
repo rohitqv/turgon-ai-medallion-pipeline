@@ -47,9 +47,9 @@ rules:
   action: flag
   flag: sla_hours_review
   observed: 566
-  why: The dry run affected 566 rows, matching 557 occurrences of a suspected sentinel
-    and 9 negative durations in sla_hours. Flag rather than overwrite until the sentinel
-    meaning is confirmed; the rule preserves zero-hour values. Proposed by dq_agent.
+  why: 'The supplied dry run affected 566 sla_hours rows: 557 suspected sentinel occurrences
+    and 9 negative durations. Flag rather than overwrite until the sentinel meaning
+    is confirmed; zero-hour values are not flagged. Proposed by dq_agent.'
   proposed_by: dq_agent
   approved_by: roityadav@gmail.com
 - id: parse_ticket_cost
@@ -78,9 +78,9 @@ rules:
   action: flag
   flag: building_flag
   observed: 0
-  why: This defensive guard matched 0 rows in the dry run. It flags future building
-    values that match the catalog's test-record patterns rather than excluding tickets
-    automatically. Proposed by dq_agent.
+  why: This defensive guard matched 0 building rows in the supplied dry run. Flag
+    future matches for review rather than assuming they are confirmed test tickets.
+    Proposed by dq_agent.
   proposed_by: dq_agent
   approved_by: roityadav@gmail.com
 - id: terminal_resolution_required
@@ -100,9 +100,246 @@ rules:
   action: flag
   flag: resolution_presence_flag
   observed: 100
-  why: Both the dry run and the SQL presence check identified 100 rows with terminal
-    status and missing or placeholder resolved_at. Flag for review rather than inventing
-    a timestamp or changing status. This test establishes presence, not parse validity.
+  why: The supplied dry run and SQL presence check both found 100 terminal-status
+    rows with missing or placeholder resolved_at. Run after status and timestamp normalization
+    and verify how parse failures are treated. Do not invent a resolution date. Proposed
+    by dq_agent.
+  proposed_by: dq_agent
+  approved_by: roityadav@gmail.com
+- id: canonicalize_category
+  type: enum_map
+  columns:
+  - category
+  params:
+    seed: category_map
+    seed_key: raw_value
+    seed_value: canonical
+    output_column: category_canonical
+  action: fix
+  observed: 113
+  why: The supplied seed-lookup dry run reported 113 unmapped category rows. This
+    is an estimate of unmapped rows, not a count of canonicalized labels. Write category_canonical
+    separately to preserve category. Proposed by dq_agent.
+  proposed_by: dq_agent
+  approved_by: roityadav@gmail.com
+- id: parse_resolved_at
+  type: parse_timestamp
+  columns:
+  - resolved_at
+  params:
+    formats:
+    - yyyy-MM-dd'T'HH:mm:ss
+    - yyyy-MM-dd HH:mm:ss
+    - yyyy-MM-dd
+    - MM/dd/yyyy hh:mm a
+    - MM/dd/yyyy
+    - dd-MMM-yyyy HH:mm
+    - MM-dd-yyyy HH:mm:ss
+    epoch: true
+    excel_serial: true
+  action: flag
+  flag: resolved_at_parse_review
+  observed: 6
+  why: The supplied flag-only dry run affected 6 resolved_at rows; the profile separately
+    shows 16 placeholders. Before approving dependent checks, verify on staged output
+    that the supported formats produce typed timestamps and that placeholders and
+    parse failures do not enter timestamp comparisons. Proposed by dq_agent.
+  proposed_by: dq_agent
+  approved_by: roityadav@gmail.com
+- id: check_date_order
+  type: field_order
+  columns:
+  - created_at
+  - resolved_at
+  params:
+    before: created_at
+    after: resolved_at
+    flag_column: date_order_flag
+    flag_value: resolution_before_creation
+  action: flag
+  flag: date_order_flag
+  observed: 2351
+  why: The supplied bronze dry run affected 2,351 rows but included false positives.
+    This is a raw comparison count, not a measured count of reversed dates. Hold approval
+    until the rule is retested on successfully parsed timestamp pairs. Proposed by
+    dq_agent.
+  proposed_by: dq_agent
+  approved_by: roityadav@gmail.com
+- id: active_status_resolution_date
+  type: conditional_presence
+  columns:
+  - status
+  - resolved_at
+  params:
+    if_column: status
+    in_values:
+    - Open
+    - In Progress
+    - Pending Vendor
+    - Escalated
+    then_column: resolved_at
+    expect: absent
+    flag_column: status_date_conflict
+    flag_value: active_with_resolution_date
+  action: flag
+  flag: status_date_conflict
+  observed: 2127
+  why: The supplied bronze dry run found 2,127 active-status rows with populated resolved_at.
+    This measures presence, not validity. Recount after status normalization and timestamp
+    handling; the flag does not determine which field is wrong. Proposed by dq_agent.
+  proposed_by: dq_agent
+  approved_by: roityadav@gmail.com
+- id: active_status_notes_conflict
+  type: conditional_presence
+  columns:
+  - status
+  - notes_implied_status
+  params:
+    if_column: status
+    in_values:
+    - Open
+    - In Progress
+    - Pending Vendor
+    - Escalated
+    then_column: notes_implied_status
+    expect: absent
+    flag_column: notes_status_conflict
+    flag_value: active_with_notes_status
+  action: flag
+  flag: notes_status_conflict
+  observed: 0
+  why: This defensive draft cannot be dry-run because notes_implied_status is an enrichment
+    output. Three completion-like resolution_notes templates account for an estimated
+    2,379 rows, but their overlap with active status is unmeasured; 0 is not a conflict
+    count. Hold approval until staged validation shows the enrichment is populated
+    only for outcomes this presence rule should flag. Proposed by dq_agent.
+  proposed_by: dq_agent
+  approved_by: roityadav@gmail.com
+- id: extract_duplicate_claim
+  type: reference_extract
+  columns:
+  - resolution_notes
+  - ticket_id
+  params:
+    source_column: resolution_notes
+    regex: (?i)\bduplicate\s+of\s+ticket\s+#?(\d+)\b
+    output_column: claimed_duplicate_of
+    key_column: ticket_id
+    prefix: TKT-
+  action: fix
+  observed: 0
+  why: The supplied dry run reported 0 affected rows, so this remains a defensive
+    draft until staged output is inspected. The masked profile shows 821 rows in one
+    claim template, and a separate SQL probe found 823 matches with a simpler expression.
+    Neither establishes how many values the rule writes. Verify extraction and key
+    normalization; a populated reference records a claim, not a verified duplicate.
     Proposed by dq_agent.
+  proposed_by: dq_agent
+  approved_by: roityadav@gmail.com
+- id: tier_duplicate_claim
+  type: corroborate
+  columns:
+  - claimed_duplicate_of
+  - ticket_id
+  - building
+  - category
+  params:
+    reference_column: claimed_duplicate_of
+    key_column: ticket_id
+    signals:
+    - kind: equal
+      column: building
+    - kind: equal
+      column: category
+    confirmed_min: 2
+    plausible_min: 1
+    output_column: duplicate_claim_tier
+  action: fix
+  observed: 0
+  why: This defensive draft has no standalone affected count because the supplied
+    test could not read claimed_duplicate_of before extraction. In a separate masked
+    SQL probe, all 823 matches had a distinct target, and only 1 matched both building
+    and category under the probe's normalization. That is not a staged tier count.
+    Keep incident merging disabled until staged tests verify that confirmation requires
+    a distinct existing target and two nonmissing, nonplaceholder agreements. Also
+    check whether category spelling variants suppress valid agreements. Proposed by
+    dq_agent.
+  proposed_by: dq_agent
+  approved_by: roityadav@gmail.com
+- id: canonicalize_priority
+  type: enum_map
+  columns:
+  - priority
+  params:
+    mapping:
+      low: Low
+      lo: Low
+      medium: Medium
+      med: Medium
+      normal: Medium
+      high: High
+      hi: High
+      critical: Critical
+      crit: Critical
+      unknown: Unknown
+    unknown: Unknown
+  action: fix
+  observed: 7034
+  why: The bronze dry run affected 7,034 priority rows. The SQL breakdown attributes
+    7,006 to casing or mapped aliases and 28 to unmapped inputs. Approve the alias
+    mapping with the workflow owner; do not infer a severity for unmapped values.
+    SQL NULLs remain NULL under this rule. Proposed by dq_agent.
+  proposed_by: dq_agent
+  approved_by: roityadav@gmail.com
+- id: canonicalize_status
+  type: enum_map
+  columns:
+  - status
+  params:
+    mapping:
+      open: Open
+      in progress: In Progress
+      resolved: Resolved
+      closed: Closed
+      escalated: Escalated
+      pending vendor: Pending Vendor
+      unknown: Unknown
+    unknown: Unknown
+  action: fix
+  observed: 20
+  why: 'The bronze dry run affected 20 status rows: 6 casing changes and 14 unmapped
+    placeholders. Run this before status consistency checks. SQL NULLs remain NULL;
+    if upstream null-token normalization handles the placeholders first, they also
+    remain NULL and the staged affected count will differ. Proposed by dq_agent.'
+  proposed_by: dq_agent
+  approved_by: roityadav@gmail.com
+- id: cost_scale_review
+  type: range
+  columns:
+  - cost
+  params:
+    max: 1000000
+  action: flag
+  flag: cost_scale_flag
+  observed: 0
+  why: This defensive scale guard affected 0 rows in the bronze dry run. The ceiling
+    is for review, not a business limit. Since cost includes formatted strings, verify
+    the guard on parsed amounts before approval; the bronze test does not prove coverage
+    of formatted amounts. Proposed by dq_agent.
+  proposed_by: dq_agent
+  approved_by: roityadav@gmail.com
+- id: sla_scale_review
+  type: range
+  columns:
+  - sla_hours
+  params:
+    max: 8760
+  action: flag
+  flag: sla_scale_flag
+  observed: 0
+  why: This defensive scale guard affected 0 rows in the bronze dry run. Flag targets
+    above one year for review after numeric parsing; this is not a contractual maximum
+    and does not replace the separate sentinel and negative-duration check. Proposed
+    by dq_agent.
   proposed_by: dq_agent
   approved_by: roityadav@gmail.com

@@ -1,0 +1,97 @@
+raw_value,canonical,confidence,approved_by
+???,Uncategorized,0.99,auto
+a/c,HVAC,0.98,auto
+ac,HVAC,0.98,auto
+access control,Security And Access,0.99,auto
+air conditioning,HVAC,0.99,auto
+asdf,Uncategorized,0.99,auto
+badge/access,Security And Access,0.94,auto
+bird droppings on parking garage entrance canopy. looks unpr,Janitorial,0.82,human
+breaker keeps tripping in server room 696. critical — affect,Electrical,0.99,auto
+bugs in office remote site beta,Pest Control,0.96,auto
+cleaning,Janitorial,0.98,auto
+climate control,HVAC,0.98,auto
+cold,HVAC,0.76,human
+connectivity,IT And Network,0.94,auto
+delete me,Uncategorized,0.99,auto
+elec,Electrical,0.91,auto
+electrical,Electrical,0.99,auto
+electrical systems,Electrical,0.98,auto
+elevator,Vertical Transport,0.99,auto
+elevator a-001 stuck between floors 4 and 12. no one inside,Vertical Transport,1.0,auto
+elevator buttons for floor 1 not responding. hq floor 1.,Vertical Transport,1.0,auto
+elevator e-048 stuck between floors 2 and 9. no one inside (,Vertical Transport,1.0,auto
+elevator making grinding noise. annex east main elevator.,Vertical Transport,1.0,auto
+elevator making grinding noise. annex west main elevator.,Vertical Transport,1.0,auto
+elevator out of order again parking garage,Vertical Transport,1.0,auto
+elevator/escalator,Vertical Transport,0.99,auto
+"emergency exit sign burnt out, hq floor 2 6 floor east stair",Fire And Life Safety,0.99,auto
+"emergency exit sign burnt out, main office 8 floor east stai",Fire And Life Safety,0.99,auto
+exterminator,Pest Control,0.97,auto
+faucet in remote site alpha kitchen won't turn off completel,Plumbing,0.99,auto
+fire alarm,Fire And Life Safety,0.99,auto
+"fire extinguisher expired in hallway near room 470, tower b.",Fire And Life Safety,0.99,auto
+fire safety,Fire And Life Safety,0.97,auto
+fire/safety,Fire And Life Safety,0.97,auto
+furniture request — need 3 additional chairs for room 778.,General Facilities,0.99,auto
+general,Uncategorized,0.96,auto
+general maintenance,General Facilities,0.92,auto
+heating cooling,HVAC,0.97,auto
+heating/cooling,HVAC,0.98,auto
+hot water not working in annex east. multiple sinks affected,Plumbing,0.99,auto
+hot water not working in building 7. multiple sinks affected,Plumbing,0.99,auto
+hot water not working in cafeteria block. multiple sinks aff,Plumbing,0.99,auto
+hot water not working in tower b. multiple sinks affected.,Plumbing,0.99,auto
+housekeeping,Janitorial,0.98,auto
+hvac,HVAC,0.99,auto
+it,IT And Network,0.88,human
+it support,IT And Network,0.94,auto
+it/network,IT And Network,0.99,auto
+janitorial,Janitorial,0.99,auto
+lift,Vertical Transport,0.96,auto
+maintenance,General Facilities,0.72,human
+misc,Uncategorized,0.99,auto
+need access card programmed for new employee starting monday,Security And Access,0.99,auto
+need more outlets in conf room 387,Electrical,0.99,auto
+need more outlets in conf room 861,Electrical,0.99,auto
+network,IT And Network,0.92,auto
+network jack at desk 301 not active. new hire needs connecti,IT And Network,0.99,auto
+null,Uncategorized,0.99,auto
+other,Uncategorized,0.99,auto
+pest,Pest Control,0.91,auto
+pest control,Pest Control,0.99,auto
+pipe burst,Plumbing,0.99,auto
+plumbing,Plumbing,0.99,auto
+plumbing issue,Plumbing,0.99,auto
+power,Electrical,0.84,human
+power issue,Electrical,0.92,auto
+restrooms on 2 floor haven't been serviced today.,Janitorial,0.99,auto
+restrooms on 7 floor haven't been serviced today.,Janitorial,0.99,auto
+security,Security And Access,0.91,auto
+security camera a-040 offline since yesterday. covers parkin,Security And Access,0.99,auto
+security camera e-049 offline since yesterday. covers parkin,Security And Access,0.99,auto
+security systems,Security And Access,0.93,auto
+smoke detector beeping tower a,Fire And Life Safety,0.99,auto
+sprinkler,Fire And Life Safety,0.96,auto
+temperature control issue in conference room 379. the thermo,HVAC,0.99,auto
+temperature control issue in conference room 618. the thermo,HVAC,0.99,auto
+the ac unit on 6 floor is not working. room temp is around 5,HVAC,0.99,auto
+toilet in 7 floor men's restroom is overflowing. urgent.,Plumbing,0.99,auto
+trash overflowing in kitchen area annex west,Janitorial,0.99,auto
+trash overflowing in kitchen area cafeteria block,Janitorial,0.99,auto
+trash overflowing in kitchen area hq floor 1,Janitorial,0.99,auto
+unit c-050 cycling on and off every few minutes. coils might,HVAC,0.94,auto
+unit h-008 cycling on and off every few minutes. coils might,HVAC,0.94,auto
+unknown,Uncategorized,0.99,auto
+vertical transport,Vertical Transport,0.99,auto
+vpn issues from hq floor 1 conference room. can't connect to,IT And Network,0.99,auto
+vpn issues from remote site alpha conference room. can't con,IT And Network,0.99,auto
+vpn issues from warehouse north conference room. can't conne,IT And Network,0.99,auto
+"wasp nest forming on hq floor 3 exterior, near entrance.",Pest Control,0.99,auto
+water issue,Plumbing,0.79,human
+"water leak detected in ceiling tiles, building 7 room 805. a",Plumbing,0.92,auto
+water/plumbing,Plumbing,0.99,auto
+wheelchair-accessible elevator in annex east has expired ins,Vertical Transport,0.99,auto
+wifi,IT And Network,0.99,auto
+"wifi down on 4 floor, building 7. multiple users affected.",IT And Network,0.99,auto
+window cracked hq floor 2 6 floor,General Facilities,0.96,auto

@@ -1,0 +1,284 @@
+rules:
+- id: canonicalize_category
+  type: enum_map
+  columns:
+  - category
+  params:
+    seed: category_map
+    seed_key: raw_value
+    seed_value: canonical
+    output_column: category_canonical
+  action: fix
+  observed: 113
+  why: The corrected seed lookup dry run reported 113 unmapped category rows. That
+    is the unmapped count, not the number of labels canonicalized. Write category_canonical
+    separately so the source label remains available for review. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: parse_resolved_at
+  type: parse_timestamp
+  columns:
+  - resolved_at
+  params:
+    formats:
+    - yyyy-MM-dd'T'HH:mm:ss
+    - yyyy-MM-dd HH:mm:ss
+    - yyyy-MM-dd
+    - MM/dd/yyyy hh:mm a
+    - MM/dd/yyyy
+    - dd-MMM-yyyy HH:mm
+    - MM-dd-yyyy HH:mm:ss
+    epoch: true
+    excel_serial: true
+  action: nullify
+  observed: 4268
+  why: The profile shows 16 placeholder rows in resolved_at. The dry run reported
+    4,268 affected rows but included parseable timestamps without error reasons, so
+    4,268 is not a verified nullification count. Hold approval until a staged test
+    confirms that valid timestamps are retained and only invalid values are nullified.
+    Run timestamp checks on the parsed output. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: check_date_order
+  type: field_order
+  columns:
+  - created_at
+  - resolved_at
+  params:
+    before: created_at
+    after: resolved_at
+    flag_column: date_order_flag
+    flag_value: resolution_before_creation
+  action: flag
+  flag: date_order_flag
+  observed: 2351
+  why: The bronze dry run flagged 2,351 rows, but examples included resolved_at timestamps
+    that were actually later than created_at. This is the raw comparison count, not
+    the number of chronology violations. Hold approval until both columns are parsed
+    and the rule is retested on timestamps. Flag rather than change either date. Proposed
+    by dq_agent.
+  proposed_by: dq_agent
+- id: active_status_resolution_date
+  type: conditional_presence
+  columns:
+  - status
+  - resolved_at
+  params:
+    if_column: status
+    in_values:
+    - Open
+    - In Progress
+    - Pending Vendor
+    - Escalated
+    then_column: resolved_at
+    expect: absent
+    flag_column: status_date_conflict
+    flag_value: active_with_resolution_date
+  action: flag
+  flag: status_date_conflict
+  observed: 2127
+  why: The bronze dry run flagged 2,127 rows with an active status and a populated
+    resolved_at. This test measured presence, not timestamp validity. Recount after
+    parsing resolved_at; flag for review rather than assuming either field is wrong.
+    Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: active_status_notes_conflict
+  type: conditional_presence
+  columns:
+  - status
+  - notes_implied_status
+  params:
+    if_column: status
+    in_values:
+    - Open
+    - In Progress
+    - Pending Vendor
+    - Escalated
+    then_column: notes_implied_status
+    expect: absent
+    flag_column: notes_status_conflict
+    flag_value: active_with_notes_status
+  action: flag
+  flag: notes_status_conflict
+  observed: 0
+  why: 'Defensive pending validation: no affected-row count is available because notes_implied_status
+    is an enrichment output and cannot be dry-run on bronze. The profile shows 821,
+    803, and 755 rows in three completion-like resolution_notes templates, but does
+    not show their overlap with active status. Before approval, verify that the enrichment
+    only populates notes_implied_status for the note outcomes this flag is intended
+    to catch. Proposed by dq_agent.'
+  proposed_by: dq_agent
+- id: extract_duplicate_claim
+  type: reference_extract
+  columns:
+  - resolution_notes
+  - ticket_id
+  params:
+    source_column: resolution_notes
+    regex: (?i)\bduplicate\s+of\s+ticket\s+#?(\d+)\b
+    output_column: claimed_duplicate_of
+    key_column: ticket_id
+    prefix: TKT-
+  action: fix
+  observed: 0
+  why: 'Defensive pending validation: test_rule reported 0 affected rows, while the
+    profile shows 821 resolution_notes rows in a duplicate-claim template. The dry-run
+    metric did not establish how many output references were written. Verify the populated
+    claimed_duplicate_of count and key normalization before approval. A captured reference
+    is a claim, not a verified duplicate. Proposed by dq_agent.'
+  proposed_by: dq_agent
+- id: tier_duplicate_claim
+  type: corroborate
+  columns:
+  - claimed_duplicate_of
+  - ticket_id
+  - building
+  - category
+  params:
+    reference_column: claimed_duplicate_of
+    key_column: ticket_id
+    signals:
+    - kind: equal
+      column: building
+    - kind: equal
+      column: category
+    confirmed_min: 2
+    plausible_min: 1
+    output_column: duplicate_claim_tier
+  action: fix
+  observed: 0
+  why: 'Defensive, blocked draft: test_rule rejected claimed_duplicate_of because
+    it was not available as an upstream rule output, and the SQL join check was rejected.
+    The 821 candidate notes establish no target-existence or agreement count; 0 denotes
+    an unavailable measurement, not zero matches. Stage extraction first, then verify
+    missing targets, self-references, and rows meeting one or both building and category
+    signals before permitting confirmed tiers to drive incident grouping. Test whether
+    category spelling differences split otherwise matching claims. Proposed by dq_agent.'
+  proposed_by: dq_agent
+findings:
+- title: Required ticket identifiers are missing
+  level: column
+  evidence: ticket_id has 8 SQL NULLs and 14 null-token rows. The existing key rule
+    dry run affected 22 rows.
+  observed: 22
+- title: Creation timestamp parsing failures
+  level: column
+  evidence: The existing created_at parser dry run reported 18 invalid rows. The profile
+    includes an invalid date placeholder on 8 rows and a non-date label on 6 rows;
+    those examples may already be counted in the 18.
+  observed: 18
+- title: Creation timestamp requirement has an enforcement gap
+  level: column
+  evidence: created_at has 7 SQL NULLs whose rejection was not established by the
+    parser dry run. The two existing tested quarantine rules sum to 40 of 10,280 rows
+    (0.39%); this draft adds no quarantine rules.
+  observed: 7
+- title: Resolution timestamp placeholders
+  level: column
+  evidence: resolved_at has 16 profiled placeholder rows. The new parser dry run reported
+    4,268 affected rows, including parseable examples, so the full invalid count remains
+    unverified.
+  observed: 16
+- title: Category spelling and casing variation
+  level: column
+  evidence: Three visible category label families contain spelling, punctuation, or
+    case variants totaling 1,308 rows. This is the number of rows in those families,
+    not the number requiring a rewrite.
+  observed: 1308
+- title: Category seed coverage gap
+  level: column
+  evidence: The corrected category_map lookup dry run reported 113 unmapped category
+    rows in the masked view. This is an estimate where masking changes the label seen
+    by the lookup.
+  observed: 113
+- title: Priority abbreviation variants
+  level: column
+  evidence: Four visible abbreviation variants in priority account for 2,174 rows.
+    Case and other spelling variants also appear; no complete mapping was tested.
+  observed: 2174
+- title: Status placeholders
+  level: column
+  evidence: Two profiled null-token forms in status account for 14 rows. A separate
+    unknown-state label occurs on 6 rows and is not included in that count.
+  observed: 14
+- title: Cost null tokens
+  level: column
+  evidence: Three profiled null-token forms in cost account for 984 rows, separate
+    from SQL NULLs and numeric zero.
+  observed: 984
+- title: Negative cost sentinel candidates
+  level: column
+  evidence: Two negative amounts account for 195 cost rows. Their sentinel meaning
+    is unconfirmed; verify whether negative adjustments are legitimate before nullifying
+    them.
+  observed: 195
+- title: Malformed cost text
+  level: column
+  evidence: cost has 12 malformed text rows outside the listed null tokens. The existing
+    money parser reported 3,513 affected rows, including valid-looking amounts, so
+    its reported impact is not a verified nullification count.
+  observed: 12
+- title: SLA duration null tokens
+  level: column
+  evidence: Two profiled null-token forms in sla_hours account for 1,046 rows.
+  observed: 1046
+- title: SLA sentinel candidates and negative durations
+  level: column
+  evidence: sla_hours has 557 suspected sentinel rows and 9 negative duration rows.
+    The existing range-rule dry run flagged 566 rows and preserves zero-hour values.
+  observed: 566
+- title: No building test records matched
+  level: column
+  evidence: The existing defensive building test-record rule matched 0 rows. This
+    does not establish whether other columns contain test records.
+  observed: 0
+- title: Raw date order comparison produced false positives
+  level: cross_column
+  evidence: The raw created_at and resolved_at dry run flagged 2,351 rows, including
+    examples in which the resolution was actually later. The SQL check did not run,
+    so the true chronology violation count is unknown.
+  observed: 2351
+- title: Active status with populated resolution date
+  level: cross_column
+  evidence: The raw presence dry run flagged 2,127 rows with an active status and
+    populated resolved_at. The count after timestamp parsing is unknown.
+  observed: 2127
+- title: Terminal status without a resolution date
+  level: cross_column
+  evidence: The existing dry run and SQL check found 100 rows with a terminal status
+    and missing or placeholder resolved_at. A populated but invalid timestamp may
+    not have been counted.
+  observed: 100
+- title: Duplicate claims in notes remain unverified
+  level: cross_row
+  evidence: The masked profile shows 821 resolution_notes rows in a duplicate-claim
+    template. The extraction dry run reported 0 affected rows and the self-join check
+    did not execute. Target existence, self-reference, and agreement on building and
+    category are unmeasured.
+  observed: 821
+- title: No repeated valid ticket keys
+  level: cross_row
+  evidence: The profile reports 0 duplicate ticket_id rows after null-token exclusion.
+    No key-based deduplication is justified by this profile.
+  observed: 0
+- title: Near-duplicate row count unavailable
+  level: cross_row
+  evidence: The profile reports 198 near-duplicate groups but not the number of distinct
+    member rows. The observed value is an unavailable-count placeholder, not a finding
+    of zero near duplicates. Do not merge tickets based on repeated text alone.
+  observed: 0
+- title: Notes and workflow status overlap unmeasured
+  level: cross_row
+  evidence: Three completion-like resolution_notes templates contain 821, 803, and
+    755 rows, respectively, in the masked view. The profile does not show how many
+    have an active status. The observed value is an unavailable-count placeholder,
+    not a finding of zero conflicts.
+  observed: 0
+- title: Additional defensive guards deferred
+  level: column
+  evidence: No additional affected rows were established for defensive guards. After
+    parsing is verified, test a nonnegative cost range flag if the business confirms
+    negative adjustments are invalid. Retain the existing sla_hours range and building
+    test-record guards. Test control-character sanitization for description and resolution_notes
+    before proposing it, and do not infer identifier formats from masked submitted_by
+    or assigned_to values.
+  observed: 0
+replaces_existing_rules: []

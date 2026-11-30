@@ -43,8 +43,18 @@ class RowConservationError(Exception):
     """rows_out + rows_quarantined != rows_in: a rule lost or duplicated rows."""
 
 
+_CONVERTING = {"parse_timestamp", "parse_money", "parse_number"}
+
+
+def _converter(rule: Rule) -> Rule:
+    """nullify copy of a flag/quarantine parse rule: those actions keep the raw string, which the final
+    contract cast would otherwise null silently (e.g. every non-ISO date), so convert right after it."""
+    return rule.model_copy(update={"id": f"{rule.id}.convert", "action": "nullify", "flag": None})
+
+
 def effective_rules(contract: SchemaContract, ruleset: RuleSet) -> list[Rule]:
-    """Defaults (contract column order) minus those replaced by an explicit rule, then explicit rules in file order."""
+    """Defaults (contract column order) minus those replaced by an explicit rule, then explicit rules in
+    file order. An explicit flag/quarantine parse rule is followed by its nullify converter."""
     replaced = {(r.type, c) for r in ruleset.rules for c in rule_targets(r)}
     out: list[Rule] = []
     for spec in contract.columns:
@@ -54,7 +64,11 @@ def effective_rules(contract: SchemaContract, ruleset: RuleSet) -> list[Rule]:
                 continue  # only the contract key is quarantined when missing
             if (rule.type, spec.name) not in replaced:
                 out.append(rule)
-    return out + list(ruleset.rules)
+    for rule in ruleset.rules:
+        out.append(rule)
+        if rule.type in _CONVERTING and rule.action in ("flag", "quarantine"):
+            out.append(_converter(rule))
+    return out
 
 
 def resolve_aliases(df: DataFrame, contract: SchemaContract) -> DataFrame:

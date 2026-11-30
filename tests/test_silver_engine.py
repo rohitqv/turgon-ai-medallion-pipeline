@@ -96,6 +96,42 @@ def test_explicit_rule_overrides_default(contract, ruleset):
     assert sum(1 for i in ids if ".key" in i) == 1 and "default.identifier.ticket_id.key" in ids
 
 
+def _with_rule(contract, ruleset, **kw):
+    from pipeline.silver.contracts import Rule
+    rule = Rule(why="t", proposed_by="t", **kw)
+    return RuleSet(rules=[r for r in ruleset.rules if (r.type, r.columns) != (rule.type, rule.columns)] + [rule])
+
+
+@pytest.mark.parametrize("action", ["flag", "quarantine"])
+def test_non_converting_parse_rule_keeps_a_converter(contract, ruleset, action):
+    # a flag/quarantine parse rule leaves the value as a string; without a converter the final
+    # cast silently nulls every non-ISO value (e.g. 03/05/2024) with no flag
+    rs = _with_rule(contract, ruleset, id="ts", type="parse_timestamp", columns=["created_at"],
+                    params={"formats": ["MM/dd/yyyy", "yyyy-MM-dd HH:mm:ss"]}, action=action)
+    rules = effective_rules(contract, rs)
+    ids = [r.id for r in rules]
+    i = ids.index("ts")
+    conv = rules[i + 1]
+    assert conv.id == "ts.convert" and conv.type == "parse_timestamp" and conv.action == "nullify"
+    assert conv.columns == ["created_at"] and conv.params == rules[i].params
+    assert not any(x.startswith("default.timestamp.created_at.parse_timestamp") for x in ids)
+
+
+def test_writing_parse_rule_needs_no_converter(contract, ruleset):
+    rs = _with_rule(contract, ruleset, id="ts", type="parse_timestamp", columns=["created_at"],
+                    params={"formats": ["MM/dd/yyyy"]}, action="nullify")
+    assert "ts.convert" not in [r.id for r in effective_rules(contract, rs)]
+
+
+def test_quarantine_parse_rule_still_types_non_iso_dates(spark, contract, ruleset):
+    rs = _with_rule(contract, ruleset, id="ts", type="parse_timestamp", columns=["created_at"],
+                    params={"formats": ["MM/dd/yyyy", "yyyy-MM-dd HH:mm:ss"]}, action="quarantine")
+    _build(spark, contract, rs)
+    rows = _by_id(spark)
+    assert rows["T-2"].created_at is not None and rows["T-2"].created_at.date() == date(2024, 3, 5)
+    assert "T-12" not in rows  # unparseable "garbage" is quarantined by the explicit rule
+
+
 def test_unseen_description_pending(spark, contract, ruleset):
     _build(spark, contract, ruleset)
     rows = _by_id(spark)

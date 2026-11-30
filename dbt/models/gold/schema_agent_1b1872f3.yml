@@ -1,0 +1,87 @@
+version: 2
+models:
+- name: mart_site_incident_service_pressure
+  description: Building, canonical category, case-normalized priority and opening-month
+    incident cohorts with SLA breaches, resolution timing and current backlog. Incidents
+    without a root remain in an unknown slice. Date, resolution-presence and target
+    flags exclude observations from affected metrics, not incident counts. Priority
+    and status flags make those fields unavailable, and status/date conflicts are
+    counted separately. Other flags do not filter incidents.
+  columns:
+  - name: service_slice_key
+    tests:
+    - unique
+    - not_null
+  - name: is_undated_cohort
+    description: "True for the explicit undated cohort: incidents whose root has a flagged or missing creation date (opened_month is null)."
+    tests:
+    - not_null
+  - name: building_key
+    tests:
+    - not_null
+    - relationships:
+        to: ref('dim_building')
+        field: building_key
+  - name: category_key
+    tests:
+    - not_null
+    - relationships:
+        to: ref('dim_category')
+        field: category_key
+  - name: snapshot_at
+    tests:
+    - not_null
+  - name: incident_count
+    tests:
+    - not_null
+  - name: sla_coverage_pct
+    tests:
+    - not_null
+  - name: resolution_timing_coverage_pct
+    tests:
+    - not_null
+  - name: opened_date_coverage_pct
+    tests:
+    - not_null
+  - name: workflow_coverage_pct
+    tests:
+    - not_null
+- name: mart_site_capital_repair_screen
+  description: Annual site-category capital screening by incident starts, months with
+    starts and known ticket spend. Linked tickets remain in spend and coverage denominators.
+    Flagged or missing creation dates remain in an undated bucket. Flagged and invalid
+    costs count as unknown. Unflagged zero is known, and other quality flags do not
+    filter tickets.
+  columns:
+  - name: capital_slice_key
+    tests:
+    - unique
+    - not_null
+  - name: is_undated_bucket
+    description: "True for the explicit undated bucket: tickets with a flagged or missing creation date (opened_year is null)."
+    tests:
+    - not_null
+  - name: building_key
+    tests:
+    - not_null
+    - relationships:
+        to: ref('dim_building')
+        field: building_key
+  - name: category_key
+    tests:
+    - not_null
+    - relationships:
+        to: ref('dim_category')
+        field: category_key
+  - name: ticket_count
+    tests:
+    - not_null
+  - name: unknown_cost_ticket_count
+    tests:
+    - not_null
+  - name: cost_coverage_pct
+    tests:
+    - not_null
+  - name: site_category_opened_date_coverage_pct
+    tests:
+    - not_null

@@ -22,7 +22,7 @@ def contract_with(c, **types):
 
 def test_interface_lists_gold_columns():
     req = load_gold_interface(REPO_SOURCES, "tickets")
-    assert len(req) == 22 and {r.name for r in req} >= {"ticket_id", "incident_id", "category_canonical", "_run_id"}
+    assert len(req) == 29 and {r.name for r in req} >= {"ticket_id", "incident_id", "category_canonical", "_run_id"}
     assert {r.provided_by for r in req} == {"contract", "rules", "enrichment", "incidents", "engine"}
 
 
@@ -110,7 +110,8 @@ def test_interface_declares_accepted_values():
 def test_missing_normalization_reported():
     assert interface_errors(REQ, E2E_CONTRACT, without("priority_canonical"), {"rules"}) == [
         "gold needs silver column 'priority' with values in [Low, Medium, High, Critical, Unknown] "
-        "(provided by rules): no in-place enum_map rule normalizes it"]
+        "(provided by rules): no in-place enum_map rule normalizes it",
+        "gold needs silver column 'priority_flag' (provided by rules): no rule produces it"]
 
 
 def test_mapping_to_unaccepted_value_reported():
