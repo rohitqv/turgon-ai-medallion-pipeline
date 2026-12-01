@@ -215,8 +215,32 @@ def _inline(text, limit: int = 500) -> str:
     return f"`{t}`"
 
 
+def _block(text, indent: int = 4) -> list[str]:
+    """LLM free text in full as an indented code block: every line is indented, so nothing in it
+    can start a heading, list item or fence. Backticks are neutralised as in _inline."""
+    pad = " " * indent
+    body = str(text).replace("`", "'").expandtabs(4).strip("\n").splitlines() or [""]
+    return ["", *(pad + l.rstrip() if l.strip() else "" for l in body), ""]
+
+
+def _proposal_outline(proposal: dict, artifact: str | None) -> list[str]:
+    """Shape of the proposal (counts and ids per section); the artifact file has the full content."""
+    lines = [f"- full proposal: {_inline(artifact)}"] if artifact else []
+    for key, val in proposal.items():
+        if isinstance(val, list):
+            ids = [str(v["id"]) for v in val if isinstance(v, dict) and v.get("id") is not None]
+            lines.append(f"- {_inline(key)}: {len(val)} item(s)"
+                         + (f": {_inline(', '.join(ids), 2000)}" if ids else ""))
+        elif isinstance(val, dict):
+            lines.append(f"- {_inline(key)}: {len(val)} field(s)")
+        else:
+            lines.append(f"- {_inline(key)}: {_inline(val, 200)}")
+    return lines
+
+
 def _summary_md(proposal_id: str, spec: AgentSpec, state: dict, status: str,
-                error: str | None = None, rejected: dict | None = None) -> str:
+                error: str | None = None, rejected: dict | None = None,
+                artifact: str | None = None) -> str:
     """Fixed layout; structured fields come from validated models, free text goes via _inline."""
     lines = [f"# Proposal {proposal_id}", "", f"- agent: {spec.name}", f"- status: {status}",
              f"- regenerations: {state['attempt']}", ""]
@@ -226,16 +250,18 @@ def _summary_md(proposal_id: str, spec: AgentSpec, state: dict, status: str,
     if error:
         lines += ["## Error", "", f"- {_inline(error, 300)}", ""]
     if state.get("proposal") is not None:
-        lines += ["## Proposal summary", "", f"- {_inline(json.dumps(state['proposal']))}", ""]
+        lines += ["## Proposal summary", "", *_proposal_outline(state["proposal"], artifact), ""]
     lines += ["## Validator results", ""]
     lines += [f"- {_inline(e)}" for e in state["errors"]] if state["errors"] else ["- all checks passed"]
     rev = state.get("review")
     lines += ["", "## Review", ""]
     if rev:
         res = ReviewResult.model_validate(rev)
-        lines += [f"- verdict: {res.verdict}", f"- notes: {_inline(res.notes)}", "", "### Risk flags", ""]
-        lines += [f"- [{f.severity}] item: {_inline(f.item)} reason: {_inline(f.reason)}"
-                  for f in res.risk_flags] or ["- none"]
+        lines += [f"- verdict: {res.verdict}", "- notes:", *_block(res.notes, 6), "### Risk flags", ""]
+        for f in res.risk_flags:  # reason sits in a code block inside the list item (6 = 2 + 4)
+            lines += [f"- [{f.severity}] item: {_inline(f.item)}", *_block(f.reason, 6)]
+        if not res.risk_flags:
+            lines.append("- none")
     else:
         lines.append("- not available")
     return "\n".join(lines) + "\n"
@@ -307,7 +333,8 @@ def _run(spec, settings, conn, saver, llm_mid, llm_review, pid, rejected, feedba
     if artifact == summary:  # a Markdown artifact (gold) must not be overwritten by the summary
         artifact = out_dir / f"{pid}.proposal.{suffix}"
     artifact.write_text(content)
-    summary.write_text(_summary_md(pid, spec, state, status, rejected=rejected))
+    summary.write_text(_summary_md(pid, spec, state, status, rejected=rejected,
+                                   artifact=str(artifact.relative_to(settings.root))))
     flags = (state.get("review") or {}).get("risk_flags", [])
     state_db.set_proposal(conn, pid, status=status,
                           artifact_path=str(artifact.relative_to(settings.root)),

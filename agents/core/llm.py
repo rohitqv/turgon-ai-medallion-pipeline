@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Callable, Literal, TypeVar
@@ -24,6 +25,12 @@ T = TypeVar("T", bound=BaseModel)
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "llm.yml"
 DEFAULT_TIMEOUT_SECONDS = 180  # per HTTP request; used when llm.yml has no timeout_seconds
+
+
+def _progress(msg: str) -> None:
+    """One progress line on stderr per model call, so a long run never looks frozen.
+    Metadata only (agent, model, timing, cost): never prompt or response text."""
+    print(f"[llm] {msg}", file=sys.stderr, flush=True)
 
 
 def cost_cap() -> float:
@@ -82,6 +89,8 @@ class LLM:
         self.conn = conn
         self.cost_cap_usd = cost_cap_usd
         self._spent = 0.0  # running total used when no proposal_id is given
+        self._calls = 0  # numbers the progress lines
+        self._label: str | None = None  # progress label of the call in flight
         if chat_factory is None:
             if not os.environ.get("OPENAI_API_KEY"):
                 raise MissingApiKey("OPENAI_API_KEY not set")
@@ -110,8 +119,18 @@ class LLM:
         if spent >= self.cost_cap_usd:
             raise CostCapExceeded(f"cost {spent:.4f} USD >= cap {self.cost_cap_usd:.4f} USD")
 
+    def _start(self, agent: str) -> str:
+        """Announce a call; returns its label for the matching end line."""
+        self._calls += 1
+        label = f"{agent} call {self._calls} ({self.model})"
+        _progress(f"{label}: waiting for model...")
+        return label
+
     def _log(self, *, agent, proposal_id, phash, messages, output, in_tok, out_tok, cost,
              started, status) -> None:
+        if self._label is not None:
+            _progress(f"{self._label}: {status} in {time.monotonic() - started:.1f}s, "
+                      f"${cost:.4f}")
         self._spent += cost
         state_db.log_call(
             self.conn, agent=agent, proposal_id=proposal_id, model=self.model, prompt_hash=phash,
@@ -134,6 +153,8 @@ class LLM:
             except ValidationError:
                 result = None  # stale cache entry for a changed schema: fall through to a call
             if result is not None:
+                self._calls += 1
+                self._label = f"{agent} call {self._calls} ({self.model})"
                 self._log(agent=agent, proposal_id=proposal_id, phash=phash, messages=messages,
                           output=json.dumps(cached), in_tok=0, out_tok=0, cost=0.0,
                           started=started, status="cache_hit")
@@ -141,6 +162,7 @@ class LLM:
 
         runnable = self.chat.with_structured_output(
             schema, method="json_schema", strict=True, include_raw=True)
+        self._label = self._start(agent)
         convo = list(messages)
         in_tok = out_tok = 0
         last_error: BaseException | str | None = None
@@ -156,6 +178,8 @@ class LLM:
                 out = runnable.invoke(convo)
             except TIMEOUT_ERRORS as e:
                 last_error, kind = e, "timeout"
+                if attempt + 1 < MAX_ATTEMPTS:
+                    _progress(f"{self._label}: timed out, retrying ({attempt + 2}/{MAX_ATTEMPTS})...")
                 continue
             except Exception as e:  # non-retryable API failure (rate limit, auth, ...)
                 self._finish_failed(agent, proposal_id, phash, messages, in_tok, out_tok,
@@ -180,6 +204,7 @@ class LLM:
                      HumanMessage(content=f"Your previous output was invalid: {last_error}. "
                                           "Return corrected JSON matching the schema.")]
             if attempt == 0 and kind == "parse":
+                _progress(f"{self._label}: invalid JSON, asking the model to fix it...")
                 continue
             break
         self._finish_failed(agent, proposal_id, phash, messages, in_tok, out_tok, started,
@@ -201,13 +226,16 @@ class LLM:
         phash = prompt_hash(_messages_text(messages))
         bound = self.chat.bind_tools(tools)
         started = time.monotonic()
+        self._label = self._start(agent)
         last_error: BaseException | None = None
-        for _ in range(MAX_ATTEMPTS):
+        for attempt in range(MAX_ATTEMPTS):
             self._check_cap(proposal_id)
             try:
                 msg = bound.invoke(messages)
             except TIMEOUT_ERRORS as e:
                 last_error = e
+                if attempt + 1 < MAX_ATTEMPTS:
+                    _progress(f"{self._label}: timed out, retrying ({attempt + 2}/{MAX_ATTEMPTS})...")
                 continue
             except Exception as e:  # non-retryable API failure
                 self._log(agent=agent, proposal_id=proposal_id, phash=phash, messages=messages,
