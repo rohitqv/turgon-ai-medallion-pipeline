@@ -234,12 +234,29 @@ description:  "Breaker keeps tripping in server room 391. Critical — affects p
 
 ## What changes at 100x scale
 
-At 1M+ rows a day with incremental loads, most of the current design is shaped for a full rebuild of a 10K-row file:
+At 1M+ rows a day with incremental loads, I'd move the platform to Databricks. The design ideas carry over (medallion layers, rules as config, quarantine, agents that only propose), but most of today's plumbing is built for a full rebuild of one 10K-row file on a laptop.
 
-- **Loads become incremental end to end.** Bronze already skips files it has seen; partition it by ingest date and discover new files incrementally instead of listing a folder. Silver today rebuilds the whole table and swaps it in atomically. At scale, process only the new batch and `MERGE` into silver by `ticket_id`, with late updates handled as upserts. Gold models move from `materialized: table` to dbt incremental models, partitioned by month.
-- **Postgres stops being the warehouse.** It's fine for 10K rows and for serving. At 100x, keep silver and gold in the lakehouse (Delta or Iceberg) and run dbt against the engine that holds them, with Postgres left as a serving layer at most. Spark moves from local mode to a cluster.
-- **Cross-row rules need state.** Duplicate detection, duplicate-claim matching and key uniqueness currently see the whole table. With batches they need a persistent key index and window-bounded checks, or they silently miss pairs that cross batches.
+| Today | On Databricks |
+|---|---|
+| Spark in local mode inside one container | Jobs compute, or serverless, sized per task |
+| `run_pipeline` (plain Python, run by `make run`) | **Lakeflow Jobs**: a task graph of bronze → silver → gold → alerts, with retries, schedules or file-arrival triggers, backfills and failure notifications |
+| Bronze reads a folder and skips files by sha256 | **Auto Loader** into a bronze streaming table: it discovers only new files, saves the bad records it can't parse instead of failing, and handles schema evolution. That replaces the file manifest |
+| Silver rebuilt in full, then swapped into Postgres | **Lakeflow Declarative Pipelines** (formerly Delta Live Tables) processing each batch incrementally. Updates to existing tickets are upserted with `AUTO CDC` (formerly `APPLY CHANGES`), or `MERGE` on `ticket_id` |
+| `silver_rules.yml` actions: quarantine / flag | Pipeline **expectations**: `expect_or_drop` with the dropped rows routed to a quarantine table, plain `expect` for flags. Each run's pass/fail counts are recorded in the pipeline's event log |
+| Gold built by dbt in Postgres as full tables | dbt on a **SQL warehouse** (`dbt-databricks`) with incremental models, or materialized views in the same pipeline. Large facts use liquid clustering |
+| Postgres roles, column grants, a PII-masked view for agents | **Unity Catalog** (below) |
+| Agent state in a Postgres schema | **Lakebase**, Databricks' managed Postgres, under the same governance |
+| LLM calls straight to OpenAI | Through the **AI Gateway**: per-endpoint rate limits, usage tracking and payload logging, and one place to swap models. Bulk classification can run as `ai_query` over only the new distinct values |
+| Deployed by `docker compose` and `make` | **Databricks Asset Bundles**: jobs, pipelines and permissions defined in the repo and deployed per environment from CI |
+
+**Unity Catalog and governance.** This is the biggest gain over today's hand-rolled roles:
+- **One catalog per environment** (dev, staging, prod), with `bronze`, `silver`, `gold` and `agent` schemas. The grants mirror today's roles: the pipeline's identity writes silver, the dbt identity writes gold, the proposal identity reads gold only, and analysts read gold.
+- **PII protection as column masks**, instead of a separate masked view and per-column grants re-applied on every swap. Only `submitted_by` and `assigned_to` are tagged PII today, and the free-text columns may contain PII. The `semantic_type` and `sensitivity` already in `silver_schema.yml` become Unity Catalog **tags**, and masks are applied by tag. The agents then read silver through the same masks as everyone else.
+- **Lineage** comes from Unity Catalog automatically, column-level from bronze to the gold marts. That replaces the custom `make trace`.
+- **Audit and cost** come from the system tables: who read or changed what, plus the spend per job and per warehouse. Agent approvals could also be logged there.
+
+**What doesn't come for free with the platform:**
+- **Cross-row rules need state.** Duplicate detection, duplicate-claim matching and key uniqueness see the whole table today. With batches they need a persistent key table and window-bounded checks, or they silently miss pairs that cross batches.
 - **Quarantine and the circuit breaker work per batch.** The 5% breaker should trip on a bad batch, not on history. Quarantined rows need a replay path once a rule is fixed.
-- **Seeds become tables.** The classification results are committed CSVs (4,612 description rows already). They become tables keyed by hash, and only new distinct values are sent to the LLM. Cost already scales with distinct values, not rows, so this part scales well.
-- **Agents move off the load path.** They run on drift or on a schedule over a sampled, incrementally maintained profile, not per load. Approvals go through pull requests rather than a CLI. The per-run cost cap and the human gate stay.
-- **Orchestration.** The plain-Python `run_pipeline` becomes an Airflow or Dagster job with retries, backfills, freshness SLAs and alerts routed to on-call, instead of a summary printed at the end of a run.
+- **Seeds become Delta tables.** The classification results are committed CSVs today (4,612 description rows already). They become tables keyed by hash, and only new distinct values are sent to the LLM. Cost already scales with distinct values, not rows.
+- **Agents move off the load path.** They run on drift or on a schedule, over a sampled profile that's kept up to date incrementally, not on every load. Approvals become pull requests deployed through the bundle. The per-run cost cap and the human gate stay.
