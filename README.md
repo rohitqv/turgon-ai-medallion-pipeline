@@ -139,9 +139,9 @@ Prompts can be large (the gold agent's run to 100 KB), so pipe them to `less` or
 
 ## Agent assessment
 
-All numbers come from the agents' own records (`make agent-report`, the `agent.proposals` table and `evals/`), as of 2026-12-01. Total LLM spend for the whole build: **$4.24 over 186 calls**. Approval outcomes and reasons are in `proposals/<agent>/`.
+Each proposal, with its outcome and the reason for any rejection, is kept in `proposals/<agent>/`.
 
-Every agent also runs an **AI review** step: a different model family checks the proposal against the profile and attaches risk flags. Across all agents it cost $1.40, the largest single line. Its flags were sometimes right: it marked the cost rule that would have nulled 34% of rows as high risk. They were sometimes wrong: both gold high-severity flags checked below were false positives. Treat it as a second reader that needs a human, not as a gate.
+Every agent also runs an **AI review** step: a different model family checks the proposal against the profile and attaches risk flags. Its flags were sometimes right: it marked the cost rule that would have nulled 34% of rows as high risk. They were sometimes wrong: both gold high-severity flags described below were false positives. Treat it as a second reader that needs a human, not as a gate.
 
 ### Schema agent: proposes the silver contract
 
@@ -156,12 +156,7 @@ Every agent also runs an **AI review** step: a different model family checks the
             "MM/dd/yyyy hh:mm a", "MM/dd/yyyy", "dd-MMM-yyyy HH:mm", "MM-dd-yyyy HH:mm:ss"]
 ```
 
-**Record.**
-- 1 proposal approved. 2 runs failed before proposing anything, because bronze didn't exist yet.
-- $0.08.
-- Offline eval of the first draft alone (without its tool loop): 0.82 type accuracy, but 0% format compliance. The test tools and validator are what turned drafts into a usable contract.
-
-**Verdict.** Worth it for the format discovery: seven timestamp formats in one column is exactly the tedious, error-prone part. For typing 13 mostly obvious columns it was roughly break-even with writing the YAML by hand, once the framework existed. The drift mode is the better long-term case for it.
+**Honest take.** Worth it for the format discovery: seven timestamp formats in one column is exactly the tedious, error-prone part. Its first drafts weren't usable on their own, though: the read-only test tools and the validator are what turned them into a correct contract. For typing 13 mostly obvious columns it was roughly break-even with writing the YAML by hand, once the framework existed. The drift mode is the better long-term case for it.
 
 ### DQ agent: proposes silver data-quality rules
 
@@ -179,16 +174,7 @@ Every agent also runs an **AI review** step: a different model family checks the
   observed: 207           # 2.0% of 10,280 rows flagged, values kept
 ```
 
-**Record.**
-- 10 runs; 4 approved. The current rules file holds 17 rules.
-- Of the 6 rejected:
-  - 2 failed on API or output-format errors.
-  - 2 were smoke tests during the Postgres move that hit LLM timeouts.
-  - 2 were real rejections, and both for the same reason: the agent chose to **nullify** values a human wanted **flagged**. One was a `resolved_at` parse; the other would have nulled the cost of 34% of rows.
-- $1.24 plus review.
-- Offline eval of the first draft alone: recall 0.08 against the expected-issue list, 33% judge pass rate.
-
-**Verdict.** Useful drafting, not a time-saver on review. It found cross-column and cross-row checks (date order, status vs resolution date, duplicate claims parsed from notes). Each rule arrives with dry-run counts and the breaker arithmetic already done. But its default leans towards destroying data, and every approved version needed careful reading. The policy calls (flag or nullify, quarantine or keep) stayed human.
+**Honest take.** Useful drafting, not a time-saver on review. It found cross-column and cross-row checks (date order, status vs resolution date, duplicate claims parsed from notes). Each rule arrives with dry-run counts and the breaker arithmetic already done. But its default leans towards destroying data: both real rejections were for nulling values that should only have been flagged, once for `resolved_at` and once for the cost of 34% of rows. Every approved version needed careful reading. The policy calls (flag or nullify, quarantine or keep) stayed human.
 
 ### Classification agent: maps messy text to labels
 
@@ -197,7 +183,7 @@ Every agent also runs an **AI review** step: a different model family checks the
 - `description`: free-text description → inferred category, urgency signal, floor and area.
 - `notes`: resolution-note templates → implied status.
 
-Results above a confidence threshold are stored automatically. The rest go to a human queue (CSV). Approved results are exported to `config/seeds/*.csv`, which silver joins. Only distinct values are sent, deduplicated and cached, so cost scales with new distinct values, not rows.
+Results above a confidence threshold are stored automatically. The rest go to a human queue (CSV). Approved results are exported to `config/seeds/*.csv`, which silver joins. Only distinct values are sent, deduplicated and cached, so only new distinct values ever reach the LLM.
 
 **Sample.**
 
@@ -208,14 +194,7 @@ description:  "Breaker keeps tripping in server room 391. Critical — affects p
               → inferred_category=Electrical, urgency_signal=critical, location_area="server room 391"
 ```
 
-**Record.**
-- 96 categories: 90 auto, 6 human.
-- 4,612 descriptions: 4,364 auto, 248 human.
-- 37 note templates.
-- $0.27 in total.
-- No accuracy figure: the eval's labelled set (`evals/fixtures/classify/golden.csv`) was never filled in, so quality rests on spot checks and the human queue.
-
-**Verdict.** The clearest win. Mapping 4,612 free-text descriptions by hand isn't something anyone would have done, and it cost 27 cents. The caveat is real, though: without a labelled set, nobody has measured how often the auto-approved 95% is wrong.
+**Honest take.** The clearest win. Mapping 96 messy categories and 4,612 free-text descriptions by hand isn't something anyone would have done; about 95% were confident enough to store automatically, and the rest went to a human queue. The caveat is real, though: the eval's labelled set was never filled in, so nobody has measured how often the automatic 95% is wrong.
 
 ### Gold agent: proposes dbt models
 
@@ -223,14 +202,7 @@ description:  "Breaker keeps tripping in server room 391. Critical — affects p
 
 **Sample.** Input: the silver columns, including the DQ agent's `claimed_duplicate_of` and `duplicate_claim_tier`, and the rule in `config/domain.md`: "'Duplicate of ticket #N' notes are unproven claims. Report them as a claimed-duplicate rate; never drop the tickets." Output: `mart_duplicate_claim_review_queue` (823 rows). It has one row per claiming ticket with a `claim_review_state` (`target_not_found`, `self_reference`, `target_opened_later`, `check_opening_dates`, `already_linked`, `separate_incidents_review`) and per-building coverage, plus `not_null`, `unique` and `relationships` tests.
 
-**Record.**
-- 5 runs; 3 approved, adding 5 marts.
-- 2 were rejected as obsolete when gold moved from Spark to Postgres.
-- $1.24 plus review.
-- The AI review raised a high-severity flag on each of the last two approved proposals, and both were false positives when checked against the SQL. One claimed `cost` was text when it is `double precision`. The other flagged a NULL month that is the model's deliberate "undated" bucket.
-- No offline eval (no gold fixtures).
-
-**Verdict.** Good scaffolding: complete marts with grain, coverage columns, tests and documented screening logic, which is the boring 70%. Every model still had to be read line by line, because metric definitions and grain are where the judgment is. For a domain I already understood, the saving was modest.
+**Honest take.** Good scaffolding: complete marts with grain, coverage columns, tests and documented screening logic, which is the boring 70%. Every model still had to be read line by line, because metric definitions and grain are where the judgment is. The AI review didn't remove that work: its high-severity flags on both recent proposals were false positives (it said `cost` was text when it's `double precision`, and flagged the model's deliberate "undated" bucket). For a domain I already understood, the saving was modest.
 
 ## What changes at 100x scale
 
