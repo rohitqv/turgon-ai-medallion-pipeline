@@ -233,3 +233,16 @@ def test_cache_key_differs_by_model_and_message(conn, tmp_path):
     llm_mid = make(conn, chat, tier="mid")
     llm_mid.call_json(MSG, Out, agent="t", proposal_id=None)
     assert chat.calls == 3  # different model -> miss
+
+
+def test_request_timeout_comes_from_config(conn, monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    cfg = tmp_path / "llm.yml"
+    cfg.write_text("tiers: {cheap: a, mid: b, judge: c}\ntimeout_seconds: 123\n")
+    assert LLM("mid", conn, 1.0, config_path=cfg).chat.request_timeout == 123
+
+
+def test_default_request_timeout_fits_long_generate_calls(conn, monkeypatch):
+    # dq/gold generate calls have taken ~60s; the old 60s limit made them time out.
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    assert LLM("mid", conn, 1.0).chat.request_timeout == 180

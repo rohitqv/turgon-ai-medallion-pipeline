@@ -3,6 +3,9 @@
 # cheap: high-volume batched classification. mid: agent generate steps (tools + structured output).
 # judge: AI review node and eval judge — deliberately a different model family from the candidates
 #   (gpt-5.1 replaced gpt-6.2-astra on 2026-11-30: ~80% cheaper; reviews are input-heavy).
+# Per-request timeout. dq/gold generate calls with ~4-5K output tokens have taken ~60s,
+# so the former 60s limit made them time out (2026-11-30, 2026-12-01).
+timeout_seconds: 180
 tiers:
   cheap: gpt-6-luna
   mid: gpt-6.2-sol
