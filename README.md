@@ -25,7 +25,6 @@ Day-to-day commands:
 | `make agent name=dq` | Run one agent (`schema`, `dq`, `classify`, `gold`); needs `OPENAI_API_KEY` in `.env` |
 | `make review` / `make approve id=…` / `make reject id=… reason="…"` | List, approve or reject agent proposals. Approve and reject need `APPROVER` in `.env` (or `--by` when calling `agents.cli.approve` directly) |
 | `make agent-report` | LLM cost, token and acceptance totals per agent |
-| `make llm-call [id=…] [proposal=…]` | List logged LLM calls, or show one call's full prompt and output |
 | `make drift-demo` | Run the drift check on a sample file with schema drift, then the schema agent in drift mode |
 
 To use the agents, `cp .env.example .env` and set `OPENAI_API_KEY` (and `APPROVER`, the name recorded on approvals).
@@ -121,21 +120,20 @@ The schema, DQ and gold agents run on one shared LangGraph `StateGraph`, built i
 
 The classify agent (`agents/silver/classify.py`) does not use the graph. It calls the LLM client directly. Its taxonomy proposal waits for `make approve-taxonomy id=…`. Its labels are applied automatically when confidence is at least 0.9, the label is in the label set and the value has no mapping yet. All other labels go to a review file, applied with `make approve-classify file=…`.
 
-### Seeing LLM prompts and outputs
+### Prompt versions, traces and cost
 
-Every LLM call is logged in the `agent.llm_calls` table, including cache hits and failed calls. Each row stores the full prompt (`input_json`: the list of messages, each with a `type` and `content`) and the full response (`output_json`), plus `agent`, `proposal_id`, `model`, tokens, `cost_usd`, `latency_ms` and `status` (`ok`, `cache_hit`, `failed`, `cost_cap`). Tool-loop calls store the model's reply as `{"content", "tool_calls"}`. The tool results appear as `tool` messages in the next call's input.
+**What's built in:**
+- **Prompt versions.** Prompts are versioned files in `agents/prompts/<agent>/*.md`, tracked in git. Every LLM call records the hash of the exact prompt it sent. Eval results are stored per prompt-set hash (`evals/results/<hash>.json`), and `make eval-promote` keeps the last good set as a baseline, so a prompt change can be compared with the version before it.
+- **Call log and cost.** Every LLM call is logged in the `agent.llm_calls` table, including cache hits and failures. Each row holds the agent, the proposal, the model, tokens, cost (priced from `config/llm.yml`), latency and status. `make agent-report` totals them per agent, and a cost cap per proposal stops a run that gets too expensive.
+- **Run state.** Each LangGraph run is checkpointed in Postgres, so a paused run's state can be inspected and resumed.
 
-To read them:
+**Full tracing with LangSmith (not set up).** LangGraph and LangChain send traces to LangSmith, LangChain's observability platform, when `LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY` are set. The client library is already installed. That would add:
+- one trace per agent run, showing each graph step (generate, tool calls, validate, ai_review) with its prompts, outputs and latency;
+- token and cost totals per run and per step;
+- the prompt hub, for versioned prompts with tags;
+- datasets and evaluations, alongside the run that produced them.
 
-```bash
-make llm-call                                # the 50 most recent calls (limit=N for more)
-make llm-call proposal=gold-20261201-6d12    # one proposal's calls, in order
-make llm-call id=186                         # one call: every input message, then the output
-```
-
-Only the `agent` role can read the schema, and Postgres publishes no port, so the command runs in the app container like the other `make` targets (`docker compose run --rm app python -m agents.cli.llm_call --id 186` without `make`).
-
-Prompts can be large (the gold agent's run to 100 KB), so pipe them to `less` or a file. Use `make agent-report` for totals per agent. Prompt templates live in `agents/prompts/<agent>/`.
+The catch is that traces contain the prompts: masked profiles and ticket text. To keep that data in-house, use a self-hosted LangSmith. On Databricks, the native option is **MLflow Tracing**: `mlflow.langchain.autolog()` traces LangGraph runs into Unity Catalog, under the same governance as the data.
 
 ## Agent assessment
 
