@@ -40,40 +40,7 @@ To use the agents, `cp .env.example .env` and set `OPENAI_API_KEY` (and `APPROVE
 
 ## Architecture
 
-```
-                         data/raw/raw_tickets.csv
-                                    │
-  ┌──────────────────────── Spark (local) ────────────────────────────┐
-  │                                 ▼                                 │
-  │  BRONZE   pipeline/bronze   bronze.tickets (Delta)                │
-  │           all STRING + lineage cols; sha256 per file, idempotent  │
-  │                                 │                                 │
-  │  SILVER   pipeline/silver   parse/cast ◄── config/silver_schema.yml
-  │           rules + quarantine         ◄── config/silver_rules.yml  │
-  │           enrichment joins           ◄── config/seeds/*.csv       │
-  │           circuit breaker, row-conservation check                 │
-  └─────────────────────────────────┼─────────────────────────────────┘
-                                    │ JDBC to staging tables, swapped
-                                    ▼ in atomically (one transaction)
-  ┌──────────────────────────── Postgres ─────────────────────────────┐
-  │  silver.tickets, silver.tickets_quarantine      (role: pipeline)  │
-  │        │                                                          │
-  │        ▼  dbt-postgres (pipeline/gold_dbt), standalone            │
-  │  GOLD  gold.dim_* · fct_tickets · fct_incidents · mart_*          │
-  │                                                 (role: dbt_gold)  │
-  │  agent.*  proposals, llm_calls, llm_cache, checkpoints (role: agent)
-  └───────────────────────────────────────────────────────────────────┘
-          run metadata (meta.pipeline_runs, alerts, manifest): Delta
-
-  AGENTS (agents/, run on demand, never inside the pipeline)
-  ┌──────────────────┐   ┌────────────────────────────────────────────┐
-  │ PII-masked bronze│──►│ generate ─► validate (code) ─► AI review ─►│
-  │ profile + tools  │   │ human approve/reject (paused LangGraph run)│
-  └──────────────────┘   └──────────────────────┬─────────────────────┘
-                                                ▼ approved output
-                 config/silver_schema.yml · silver_rules.yml · seeds/*.csv
-                 pipeline/gold_dbt/models/gold/*.sql   (committed to git)
-```
+[![Medallion architecture: raw CSV to bronze Delta and silver processing in local Spark; passing batch checks publishes silver and quarantine tables atomically to Postgres, then dbt builds gold. Failed checks stop before publishing.](docs/images/pipeline-architecture.png)](docs/images/pipeline-architecture.svg)
 
 **Pipeline layout.** Each folder under `pipeline/` is named after the layer its code writes to: `common/` (settings, Spark session, run metadata, lineage trace), `bronze/`, `silver/`, `gold_dbt/` (the dbt project) and `orchestration/` (runs bronze → silver → gold → alerts). `agents/` is split the same way: `core/` (the shared generate → validate → review → approve graph, LLM client, state store), `evidence/` (read-only profiler and tools), `silver/` and `gold/` (the agents) and `cli/`.
 
@@ -89,28 +56,11 @@ To use the agents, `cp .env.example .env` and set `OPENAI_API_KEY` (and `APPROVE
 - Each run has a cost cap (`AGENT_COST_CAP_USD`).
 - Nothing an agent produces reaches the pipeline without a human approval, recorded with the approver's name.
 
-### Agent flow (LangGraph)
+### Shared agent flow (schema, DQ and gold)
 
-The schema, DQ and gold agents run on one shared LangGraph `StateGraph`, built in `agents/core/graph.py`. Each agent supplies its own prompt, tools, validator and promote step through an `AgentSpec`.
+The **schema, DQ and gold agents each run this workflow independently**, using the shared LangGraph `StateGraph` built in `agents/core/graph.py`. Each agent supplies its own prompt, tools, validator and promote step through an `AgentSpec`. The classification agent uses a separate workflow, described below.
 
-```
-  START
-    │
-    ▼
-  generate ──────────► validate (code, no LLM)
-    ▲                     │
-    │  errors, and        │ no errors
-    │  fewer than 2       ▼
-    │  retries so far   ai_review ──► human_review ── interrupt() ──┐
-    │                     ▲                                         │ run paused,
-    └─── errors ──────────┘                                         │ checkpoint saved
-         (else → needs_human → END)                                 │
-                                       make approve id=…  ──────────┤
-                                       make reject id=… reason=…    │
-                                                                    ▼
-                                                approve → promote → END
-                                                reject  → END
-```
+[![Shared workflow for schema, DQ and gold agents, each run independently: generate, validate with up to two retries, AI review, checkpointed human approval, then promote or end without changes. Classification follows a separate workflow.](docs/images/agent-workflow.png)](docs/images/agent-workflow.svg)
 
 - **generate.** A tool loop with the mid-tier model: at most 8 read-only tool calls (`profile_column`, `run_sql`, `test_cast`, `test_rule`), then one structured JSON call that returns the proposal. On a retry it gets the original context, its last proposal and the validation errors. When the agent's previous proposal was rejected, the rejection reason is passed in as feedback.
 - **validate.** Plain code. The proposal must load against the committed contract, and gold SQL must pass the static guard and run as `dbt_proposal`. After 2 failed retries the run ends as `needs_human`.

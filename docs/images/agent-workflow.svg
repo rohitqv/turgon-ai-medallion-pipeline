@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1450" viewBox="0 0 1200 1450" role="img" aria-labelledby="title desc">
+<title id="title">Shared proposal and approval workflow for Schema, DQ and Gold agents</title>
+<desc id="desc">Schema, DQ and gold agents each run this shared LangGraph workflow independently, with agent-specific prompts, tools, validators and outputs. Masked evidence and read-only tools feed generation and code validation. Valid proposals go to independent AI review and checkpointed human review. Invalid proposals retry generation at most twice, then end as needs_human. Human approval promotes config or SQL and ends the run; rejection ends without promotion. The classification agent uses a separate taxonomy approval and confidence-based label mapping process.</desc>
+<defs>
+  <marker id="arrow" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M2 1 L7 4.5 L2 8" fill="none" stroke="#8a8a8a" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></marker>
+</defs>
+<style>
+  text { font-family: Arial, Helvetica, sans-serif; fill: #7b3211; text-anchor: middle; }
+  .node { fill: #ffe7da; stroke: #e6d5cc; stroke-width: 1.4; }
+  .decision { fill: #fff5ef; stroke: #e7cbbb; stroke-width: 1.4; stroke-dasharray: 3 3; }
+  .group { fill: #f3f3f3; stroke: #dedede; stroke-width: 1.4; }
+  .group-title { fill: #171717; font-size: 23px; font-weight: 400; }
+  .node-label { font-size: 22px; font-weight: 600; }
+  .detail { font-size: 19px; font-weight: 400; }
+  .edge { fill: none; stroke: #8a8a8a; stroke-width: 1.35; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#arrow); }
+  .edge-label { font-size: 20px; font-weight: 600; }
+</style>
+<rect width="1200" height="1450" fill="white"/>
+<text x="600" y="44" style="fill:#171717;font-size:29px;font-weight:600">Shared workflow for Schema, DQ and Gold</text>
+<text x="600" y="80" class="detail">Each agent runs independently, with its own prompt, tools, validator and output.</text>
+
+<g transform="translate(0 100)">
+<rect class="group" x="40" y="170" width="1120" height="1090"/>
+<text class="group-title" x="270" y="194">Shared LangGraph · One agent per run</text>
+<path class="edge" d="M630 120 V212"/>
+<path class="edge" d="M630 300 V352"/>
+<path class="edge" d="M630 440 V492"/>
+<path class="edge" d="M450 540 H348"/>
+<path class="edge" d="M215 500 V270 Q215 260 225 260 H442"/>
+<path class="edge" d="M215 580 V672"/>
+<path class="edge" d="M630 580 V672"/>
+<path class="edge" d="M630 760 V812"/>
+<path class="edge" d="M630 920 V972"/>
+<path class="edge" d="M810 1020 H892"/>
+<path class="edge" d="M630 1060 V1142"/>
+<rect class="node" x="450" y="40" width="360" height="80" rx="22"/>
+<text class="node-label" x="630.0" y="75.0">Masked profile +</text>
+<text class="node-label" x="630.0" y="101.0">read-only tools</text>
+<rect class="node" x="450" y="220" width="360" height="80" rx="22"/>
+<text class="node-label" x="630.0" y="268.0">Generate proposal</text>
+<rect class="node" x="450" y="360" width="360" height="80" rx="22"/>
+<text class="node-label" x="630.0" y="408.0">Validate · Code checks</text>
+<rect class="decision" x="450" y="500" width="360" height="80" rx="22"/>
+<text class="node-label" x="630.0" y="548.0">Validation passes?</text>
+<rect class="decision" x="90" y="500" width="250" height="80" rx="22"/>
+<text class="node-label" x="215.0" y="548.0">Retries left? (max 2)</text>
+<rect x="367.0" y="521" width="56" height="36" rx="18" fill="#fff5ef" stroke="#e7cbbb" stroke-width="1.3"/>
+<text class="edge-label" x="395" y="546">No</text>
+<rect x="184.0" y="371" width="62" height="36" rx="18" fill="#fff5ef" stroke="#e7cbbb" stroke-width="1.3"/>
+<text class="edge-label" x="215" y="396">Yes</text>
+<rect x="187.0" y="606" width="56" height="36" rx="18" fill="#fff5ef" stroke="#e7cbbb" stroke-width="1.3"/>
+<text class="edge-label" x="215" y="631">No</text>
+<rect x="599.0" y="606" width="62" height="36" rx="18" fill="#fff5ef" stroke="#e7cbbb" stroke-width="1.3"/>
+<text class="edge-label" x="630" y="631">Yes</text>
+<rect class="node" x="90" y="680" width="250" height="80" rx="22"/>
+<text class="node-label" x="215.0" y="715.0">needs_human</text>
+<text class="node-label" x="215.0" y="741.0">→ END</text>
+<rect class="node" x="450" y="680" width="360" height="80" rx="22"/>
+<text class="node-label" x="630.0" y="715.0">AI review · Independent</text>
+<text class="node-label" x="630.0" y="741.0">model + risk flags</text>
+<rect class="node" x="450" y="820" width="360" height="100" rx="22"/>
+<text class="node-label" x="630.0" y="865.0">Human review · Pause</text>
+<text class="node-label" x="630.0" y="891.0">Postgres checkpoint</text>
+<rect class="decision" x="450" y="980" width="360" height="80" rx="22"/>
+<text class="node-label" x="630.0" y="1028.0">Human approves?</text>
+<rect x="827.0" y="1001" width="56" height="36" rx="18" fill="#fff5ef" stroke="#e7cbbb" stroke-width="1.3"/>
+<text class="edge-label" x="855" y="1026">No</text>
+<rect x="599.0" y="1081" width="62" height="36" rx="18" fill="#fff5ef" stroke="#e7cbbb" stroke-width="1.3"/>
+<text class="edge-label" x="630" y="1106">Yes</text>
+<rect class="node" x="900" y="980" width="220" height="80" rx="22"/>
+<text class="node-label" x="1010.0" y="1015.0">Reject</text>
+<text class="node-label" x="1010.0" y="1041.0">→ END</text>
+<rect class="node" x="450" y="1150" width="360" height="80" rx="22"/>
+<text class="node-label" x="630.0" y="1185.0">Promote config / SQL</text>
+<text class="node-label" x="630.0" y="1211.0">→ END</text>
+</g>
+<text x="600" y="1410" class="detail">Classification runs separately: taxonomy approval + confidence-based label mapping.</text>
+</svg>
