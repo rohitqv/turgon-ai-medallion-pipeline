@@ -1,6 +1,6 @@
 # AI-assisted medallion pipeline
 
-A bronze → silver → gold pipeline for 10,280 messy facilities-maintenance tickets, built for the [data engineering take-home assessment](docs/superpowers/brief/problem-statement.md). Four agents help propose schemas, data-quality rules, text classifications and analytical models. The pipeline executes committed configuration and mapping seeds.
+A bronze → silver → gold pipeline for 10,280 messy facilities-maintenance tickets, built for the [data engineering take-home assessment](docs/problem-statement.md). Four agents help propose schemas, data-quality rules, text classifications and analytical models. The pipeline executes committed configuration and mapping seeds.
 
 Schema, DQ and gold proposals require human approval before promotion. Classification uses a human-approved taxonomy, automatically accepts eligible high-confidence results, and queues the rest for review.
 
