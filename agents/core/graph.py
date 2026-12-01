@@ -302,7 +302,10 @@ def _run(spec, settings, conn, saver, llm_mid, llm_review, pid, rejected, feedba
     status = "needs_human" if state["errors"] else "proposed"
     model = spec.output_model.model_validate(state["proposal"])
     suffix, content = spec.render_artifact(model)
-    artifact = out_dir / f"{pid}.{suffix.lstrip('.')}"
+    suffix = suffix.lstrip(".")
+    artifact = out_dir / f"{pid}.{suffix}"
+    if artifact == summary:  # a Markdown artifact (gold) must not be overwritten by the summary
+        artifact = out_dir / f"{pid}.proposal.{suffix}"
     artifact.write_text(content)
     summary.write_text(_summary_md(pid, spec, state, status, rejected=rejected))
     flags = (state.get("review") or {}).get("risk_flags", [])
