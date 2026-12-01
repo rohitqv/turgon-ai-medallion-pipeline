@@ -139,6 +139,12 @@ Prompts can be large (the gold agent's run to 100 KB), so pipe them to `less` or
 
 ## Agent assessment
 
+**Where the saving comes from: reuse.** None of the pipeline code names a ticket column. The silver engine, the rule-type catalogue and the profiler are generic; everything specific to this dataset lives in `config/`. For a new source, a person writes only two short files:
+- `config/domain.md`: who uses the data and what they ask (27 lines here);
+- `config/labels.yml`: the target taxonomy (45 lines).
+
+The agents propose the rest: the schema contract, the data-quality rules, the label mappings and the gold models. Each proposal is reviewed before it lands. Profiling a new source and writing its contract and rules by hand is the slow, repetitive part of onboarding data, and it's what the schema and DQ agents take over, again on every schema drift. On this single dataset, building the framework took longer than writing these configs by hand would have. The payoff starts with the second source.
+
 Each proposal, with its outcome and the reason for any rejection, is kept in `proposals/<agent>/`.
 
 Every agent also runs an **AI review** step: a different model family checks the proposal against the profile and attaches risk flags. Its flags were sometimes right: it marked the cost rule that would have nulled 34% of rows as high risk. They were sometimes wrong: both gold high-severity flags described below were false positives. Treat it as a second reader that needs a human, not as a gate.
@@ -156,7 +162,9 @@ Every agent also runs an **AI review** step: a different model family checks the
             "MM/dd/yyyy hh:mm a", "MM/dd/yyyy", "dd-MMM-yyyy HH:mm", "MM-dd-yyyy HH:mm:ss"]
 ```
 
-**Honest take.** Worth it for the format discovery: seven timestamp formats in one column is exactly the tedious, error-prone part. Its first drafts weren't usable on their own, though: the read-only test tools and the validator are what turned them into a correct contract. For typing 13 mostly obvious columns it was roughly break-even with writing the YAML by hand, once the framework existed. The drift mode is the better long-term case for it.
+**What it replaced.** Profiling 13 all-STRING columns by hand: distinct values, null tokens and sentinels, and spotting seven different timestamp formats in a single column. Then writing the contract with types, semantic types, PII sensitivity and parse formats. In drift mode it repeats that work when a new file changes shape.
+
+**Where it still needed a human.** Its first drafts weren't usable on their own: the read-only test tools and the validator are what turned them into a correct contract. For the obviously typed columns, reviewing its output took about as long as writing them would have.
 
 ### DQ agent: proposes silver data-quality rules
 
@@ -174,7 +182,9 @@ Every agent also runs an **AI review** step: a different model family checks the
   observed: 207           # 2.0% of 10,280 rows flagged, values kept
 ```
 
-**Honest take.** Useful drafting, not a time-saver on review. It found cross-column and cross-row checks (date order, status vs resolution date, duplicate claims parsed from notes). Each rule arrives with dry-run counts and the breaker arithmetic already done. But its default leans towards destroying data: both real rejections were for nulling values that should only have been flagged, once for `resolved_at` and once for the cost of 34% of rows. Every approved version needed careful reading. The policy calls (flag or nullify, quarantine or keep) stayed human.
+**What it replaced.** Hunting for data-quality issues column by column and across columns, writing the 17 rules, and dry-running each one to know how many rows it touches. It found cross-column and cross-row checks: date order, status against resolution date, and duplicate claims parsed from notes. Each rule arrives with its dry-run counts and the circuit-breaker arithmetic already done.
+
+**Where it still needed a human.** The policy calls: flag or nullify, quarantine or keep. Its default leans towards destroying data. Both real rejections were for nulling values that should only have been flagged, once for `resolved_at` and once for the cost of 34% of rows. Every approved version needed careful reading.
 
 ### Classification agent: maps messy text to labels
 
@@ -194,7 +204,9 @@ description:  "Breaker keeps tripping in server room 391. Critical — affects p
               → inferred_category=Electrical, urgency_signal=critical, location_area="server room 391"
 ```
 
-**Honest take.** The clearest win. Mapping 96 messy categories and 4,612 free-text descriptions by hand isn't something anyone would have done; about 95% were confident enough to store automatically, and the rest went to a human queue. The caveat is real, though: the eval's labelled set was never filled in, so nobody has measured how often the automatic 95% is wrong.
+**What it replaced.** Mapping 96 messy categories, 4,612 free-text descriptions and 37 note templates to labels. Nobody would have done the descriptions by hand. About 95% were confident enough to store automatically.
+
+**Where it still needed a human.** The other 5% (254 items) went to a review queue. The eval's labelled set was never filled in, so nobody has measured how often the automatic 95% is wrong.
 
 ### Gold agent: proposes dbt models
 
@@ -202,7 +214,9 @@ description:  "Breaker keeps tripping in server room 391. Critical — affects p
 
 **Sample.** Input: the silver columns, including the DQ agent's `claimed_duplicate_of` and `duplicate_claim_tier`, and the rule in `config/domain.md`: "'Duplicate of ticket #N' notes are unproven claims. Report them as a claimed-duplicate rate; never drop the tickets." Output: `mart_duplicate_claim_review_queue` (823 rows). It has one row per claiming ticket with a `claim_review_state` (`target_not_found`, `self_reference`, `target_opened_later`, `check_opening_dates`, `already_linked`, `separate_incidents_review`) and per-building coverage, plus `not_null`, `unique` and `relationships` tests.
 
-**Honest take.** Good scaffolding: complete marts with grain, coverage columns, tests and documented screening logic, which is the boring 70%. Every model still had to be read line by line, because metric definitions and grain are where the judgment is. The AI review didn't remove that work: its high-severity flags on both recent proposals were false positives (it said `cost` was text when it's `double precision`, and flagged the model's deliberate "undated" bucket). For a domain I already understood, the saving was modest.
+**What it replaced.** The scaffolding of each mart: grain, joins, coverage columns, `schema.yml` tests and documented screening logic. That's the boring 70% of writing a model.
+
+**Where it still needed a human.** Metric definitions and grain, where the judgment is, so every model was read line by line. The AI review didn't remove that work: its high-severity flags on both recent proposals were false positives. It said `cost` was text when it's `double precision`, and it flagged the model's deliberate "undated" bucket. For a domain already understood, the saving here was modest.
 
 ## What changes at 100x scale
 
@@ -218,7 +232,7 @@ At 1M+ rows a day with incremental loads, I'd move the platform to Databricks. T
 | Gold built by dbt in Postgres as full tables | dbt on a **SQL warehouse** (`dbt-databricks`) with incremental models, or materialized views in the same pipeline. Large facts use liquid clustering |
 | Postgres roles, column grants, a PII-masked view for agents | **Unity Catalog** (below) |
 | Agent state in a Postgres schema | **Lakebase**, Databricks' managed Postgres, under the same governance |
-| LLM calls straight to OpenAI | Through the **AI Gateway**: per-endpoint rate limits, usage tracking and payload logging, and one place to swap models. Bulk classification can run as `ai_query` over only the new distinct values |
+| LLM calls straight to OpenAI | Through **Unity Gateway** (formerly AI Gateway): per-endpoint rate limits, usage tracking and payload logging, and one place to swap models. Bulk classification can run as `ai_query` over only the new distinct values |
 | Deployed by `docker compose` and `make` | **Databricks Asset Bundles**: jobs, pipelines and permissions defined in the repo and deployed per environment from CI |
 
 **Unity Catalog and governance.** This is the biggest gain over today's hand-rolled roles:
