@@ -1,7 +1,7 @@
 import psycopg2.errors
 import pytest
 
-from pipeline.common.db import ROLES, SCHEMA_OWNERS, bootstrap, connect, reset_schema
+from pipeline.common.db import ROLES, SCHEMA_OWNERS, SchemaOwnerError, bootstrap, connect, reset_schema
 from pipeline.common.settings import get_settings
 
 OWNERS_SQL = (
@@ -159,3 +159,26 @@ def test_agent_schema_isolated(agent_settings, role):
         with conn.cursor() as cur:
             cur.execute("select * from agent.secret")
     conn.close()
+
+
+def _set_owner(settings, schema, role):
+    conn = connect(settings)
+    conn.autocommit = True
+    with conn.cursor() as cur:
+        cur.execute(f'alter schema "{schema}" owner to "{role}"')
+    conn.close()
+
+
+@pytest.mark.parametrize("schema", sorted(SCHEMA_OWNERS))
+def test_bootstrap_refuses_schema_with_wrong_owner(settings, schema):
+    # `create schema if not exists ... authorization` keeps an existing schema's owner, so a
+    # schema pre-created by another role would silently stay theirs.
+    owner = SCHEMA_OWNERS[schema]
+    wrong = "dbt_gold" if owner == "pipeline" else "pipeline"
+    _set_owner(settings, schema, wrong)
+    try:
+        with pytest.raises(SchemaOwnerError, match=f"schema {schema} is owned by {wrong}, expected {owner}"):
+            bootstrap(settings)
+    finally:
+        _set_owner(settings, schema, owner)
+        bootstrap(settings)
