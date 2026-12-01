@@ -15,28 +15,28 @@ That one command builds the image, starts Postgres, creates the database roles a
 
 `--exit-code-from app` makes the command finish on its own once the pipeline is done, and return the pipeline's exit code (0 on success). Without it, Postgres keeps running and `docker compose up` stays attached until you press Ctrl-C. The flag also stops Postgres at the end. Its data stays in the `pgdata` volume, and the `make` commands below start it again on demand.
 
-**On Windows** (not tested; based on how the repo is built):
-- **The one command above works as is** in PowerShell, with Docker Desktop on its WSL 2 backend (the default).
-- **The `make` commands need a Linux shell.** Windows has no `make`, and the Makefile also uses `grep`. Use WSL 2: in an Ubuntu shell, run `sudo apt install make git`, and clone the repo inside the Linux filesystem (e.g. `~/code/...`, not `/mnt/c/...`). Cloning there also keeps Spark and the test suite fast, because the repo folder is mounted into the containers.
-- **Without WSL 2, call Docker Compose directly**, since each `make` target is a thin wrapper:
-  - `docker compose run --rm app python -m pipeline.orchestration.run_pipeline` instead of `make run`
-  - `docker compose run --rm app pytest -v` instead of `make test`
-
 Day-to-day commands:
 
 | Command | What it does |
 |---|---|
-| `make run` | Re-run the whole pipeline (idempotent: an already-ingested file is skipped) |
+| `make run` | Re-run the whole pipeline. Bronze skips a file it has already ingested; silver and gold are rebuilt |
 | `make test` | Full test suite, about 7 minutes. Run `make dev-up` once first for faster repeat runs |
 | `make dbt cmd="test --select fct_tickets"` | Run dbt on its own against the same Postgres |
 | `make agent name=dq` | Run one agent (`schema`, `dq`, `classify`, `gold`); needs `OPENAI_API_KEY` in `.env` |
-| `make review` / `make approve id=…` / `make reject id=… reason="…"` | List, approve or reject agent proposals. Approve and reject need `APPROVER` in `.env` or `--by` |
+| `make review` / `make approve id=…` / `make reject id=… reason="…"` | List, approve or reject agent proposals. Approve and reject need `APPROVER` in `.env` (or `--by` when calling `agents.cli.approve` directly) |
 | `make agent-report` | LLM cost, token and acceptance totals per agent |
 | `make drift-demo` | Run the drift check on a sample file with schema drift, then the schema agent in drift mode |
 
 To use the agents, `cp .env.example .env` and set `OPENAI_API_KEY` (and `APPROVER`, the name recorded on approvals).
 
 **Don't start with `make agents`.** It runs the agents in sequence and skips only those whose latest proposal is approved in *this machine's* agent database. On a fresh machine that database is empty, so it would pay to re-propose configs that are already approved and committed. The pipeline never needs the agents; run one on purpose with `make agent name=…`.
+
+**On Windows** (not tested; based on how the repo is built):
+- **The one command above works as is** in PowerShell, with Docker Desktop on its WSL 2 backend (the default).
+- **The `make` commands need a Linux shell.** Windows has no `make`, and the Makefile also uses `grep`. Use WSL 2: in an Ubuntu shell, run `sudo apt install make git`, and clone the repo inside the Linux filesystem (e.g. `~/code/...`, not `/mnt/c/...`). Cloning there also keeps Spark and the test suite fast, because the repo folder is mounted into the containers.
+- **Without WSL 2, call Docker Compose directly**, since each `make` target is a thin wrapper:
+  - `docker compose run --rm app python -m pipeline.orchestration.run_pipeline` instead of `make run`
+  - `docker compose run --rm app pytest -v` instead of `make test`
 
 ## Architecture
 
