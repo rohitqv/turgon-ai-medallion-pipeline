@@ -246,3 +246,16 @@ def test_default_request_timeout_fits_long_generate_calls(conn, monkeypatch):
     # dq/gold generate calls have taken ~60s; the old 60s limit made them time out.
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     assert LLM("mid", conn, 1.0).chat.request_timeout == 180
+
+
+def test_progress_lines_on_stderr_without_prompt_text(conn, capsys):
+    llm = make(conn, FakeChat([TimeoutError(), Out(label="a")]))
+    llm.call_json(MSG, Out, agent="dq", proposal_id="p")
+    llm.call_json(MSG, Out, agent="dq", proposal_id="p")  # cache hit
+    cap = capsys.readouterr()
+    lines = cap.err.splitlines()
+    assert lines[0] == f"[llm] dq call 1 ({llm.model}): waiting for model..."
+    assert "timed out, retrying (2/2)" in lines[1]
+    assert lines[2].startswith(f"[llm] dq call 1 ({llm.model}): ok in ")
+    assert lines[3].startswith(f"[llm] dq call 2 ({llm.model}): cache_hit in ")
+    assert cap.out == "" and "classify" not in cap.err

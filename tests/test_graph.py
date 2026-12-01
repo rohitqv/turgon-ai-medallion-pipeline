@@ -346,3 +346,16 @@ def test_rejection_feedback_carries_full_markdown_artifact(env):
     resume(spec, pid, {"action": "reject", "by": "me", "reason": "too broad"}, env)
     feedback = rejection_feedback(last_rejection(conn, "fake", "proposal"), env)
     assert "FULL-SQL good" in feedback and f"# Proposal {pid}" not in feedback
+
+
+def test_summary_keeps_long_review_text_in_full(env):
+    notes = "start " + "word " * 400 + "END_OF_NOTES\nsecond line"
+    reason = "why " * 300 + "END_OF_REASON"
+    rev = ReviewResult(verdict="concerns", notes=notes,
+                       risk_flags=[RiskFlag(item="r", severity="high", reason=reason)])
+    _, pid, conn, _, _ = run(env, FakeChat(json=[Out(value="good")]), FakeChat(json=[rev]))
+    r = row(conn, pid)
+    text = (env.root / r["summary_path"]).read_text()
+    assert "END_OF_NOTES" in text and "END_OF_REASON" in text
+    assert "      second line" in text  # line breaks kept, inside the indented code block
+    assert f"- full proposal: `{r['artifact_path']}`" in text
