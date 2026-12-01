@@ -238,8 +238,3 @@ At 1M+ rows a day with incremental loads, I'd move the platform to Databricks. T
 - **PII protection as column masks**, instead of a separate masked view and per-column grants re-applied on every swap. Only `submitted_by` and `assigned_to` are tagged PII today, and the free-text columns may contain PII. The `semantic_type` and `sensitivity` already in `silver_schema.yml` become Unity Catalog **tags**, and masks are applied by tag. The agents then read silver through the same masks as everyone else.
 - **Lineage** comes from Unity Catalog automatically, column-level from bronze to the gold marts. That replaces the custom `make trace`.
 - **Audit and cost** come from the system tables: who read or changed what, plus the spend per job and per warehouse. Agent approvals could also be logged there.
-
-**Still needs design work, on any platform:**
-- Cross-row rules (duplicates, key uniqueness) need a persistent key table to catch pairs that span batches.
-- The circuit breaker trips per batch, and quarantined rows need a replay path once a rule is fixed.
-- Agents run on drift or a schedule, not on every load; approvals become pull requests.
