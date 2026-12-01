@@ -235,3 +235,7 @@ spark-warehouse/
 metastore_db/
 derby.log
 pipeline/gold_dbt/.user.yml
+
+# eval run outputs (one per prompt hash); the promoted baseline stays trackable
+evals/results/*
+!evals/results/baseline.json

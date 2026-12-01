@@ -1,0 +1,852 @@
+rules:
+- id: required_ticket_id
+  type: key
+  columns:
+  - ticket_id
+  params:
+    column: ticket_id
+  action: quarantine
+  observed: 22
+  why: 'The current dry run affected 22 rows: 8 SQL NULLs and 14 null-token occurrences
+    in ticket_id. A row without its required key is unusable. No format restriction
+    is added. The two quarantine dry runs sum to 40 of 10,280 rows (0.39%), below
+    the 5% breaker. Proposed by dq_agent.'
+  proposed_by: dq_agent
+- id: parse_created_at
+  type: parse_timestamp
+  columns:
+  - created_at
+  params:
+    formats:
+    - yyyy-MM-dd'T'HH:mm:ss
+    - yyyy-MM-dd HH:mm:ss
+    - yyyy-MM-dd
+    - MM/dd/yyyy hh:mm a
+    - MM/dd/yyyy
+    - dd-MMM-yyyy HH:mm
+    - MM-dd-yyyy HH:mm:ss
+    epoch: true
+    excel_serial: true
+  action: quarantine
+  flag: created_at_flag
+  observed: 18
+  why: The current dry run affected 18 rows with invalid created_at values. The contract
+    requires a valid opening timestamp, but the dry run did not establish coverage
+    of the 7 SQL NULLs. Verify missing-value enforcement in staging. The measured
+    quarantine sum is 40 of 10,280 rows (0.39%); even counting the 7 missing timestamps
+    separately would bring that sum to 47 (0.46%). Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: parse_resolved_at
+  type: parse_timestamp
+  columns:
+  - resolved_at
+  params:
+    formats:
+    - yyyy-MM-dd'T'HH:mm:ss
+    - yyyy-MM-dd HH:mm:ss
+    - yyyy-MM-dd
+    - MM/dd/yyyy hh:mm a
+    - MM/dd/yyyy
+    - dd-MMM-yyyy HH:mm
+    - MM-dd-yyyy HH:mm:ss
+    epoch: true
+    excel_serial: true
+  action: flag
+  flag: resolved_at_flag
+  observed: 6
+  why: The current dry run flagged 6 resolved_at rows. The profile separately shows
+    16 placeholders. Verify that successful parses produce typed timestamps, that
+    parse reasons land in resolved_at_flag, and that placeholders and failed parses
+    do not enter date comparisons as valid timestamps. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: canonicalize_priority
+  type: enum_map
+  columns:
+  - priority
+  params:
+    mapping:
+      low: Low
+      lo: Low
+      medium: Medium
+      med: Medium
+      normal: Medium
+      high: High
+      hi: High
+      critical: Critical
+      crit: Critical
+      unknown: Unknown
+    unknown: Unknown
+  action: fix
+  observed: 7034
+  why: 'The retained bronze dry run affected 7,034 priority rows: 7,006 mapped casing
+    or alias changes and 28 unmapped inputs. Keep normalization in place, verify the
+    generated priority_flag for unmapped inputs, and leave SQL NULLs unchanged. Proposed
+    by dq_agent.'
+  proposed_by: dq_agent
+- id: canonicalize_status
+  type: enum_map
+  columns:
+  - status
+  params:
+    mapping:
+      open: Open
+      in progress: In Progress
+      resolved: Resolved
+      closed: Closed
+      escalated: Escalated
+      pending vendor: Pending Vendor
+      unknown: Unknown
+    unknown: Unknown
+  action: fix
+  observed: 20
+  why: 'The retained bronze dry run affected 20 status rows: 6 casing changes and
+    14 unmapped placeholders. Run before status consistency checks and verify the
+    generated status_flag. The affected count may change if upstream null-token handling
+    clears the placeholders first. Proposed by dq_agent.'
+  proposed_by: dq_agent
+- id: canonicalize_category
+  type: enum_map
+  columns:
+  - category
+  params:
+    seed: category_map
+    seed_key: raw_value
+    seed_value: canonical
+    output_column: category_canonical
+  action: fix
+  observed: 113
+  why: The retained seed-lookup dry run reported 113 unmapped category rows, not 113
+    total changes. Preserve category and verify that the category_map seed resolves
+    after migration and writes category_canonical. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: parse_ticket_cost
+  type: parse_money
+  columns:
+  - cost
+  params:
+    allow_negative: false
+  action: nullify
+  flag: cost_flag
+  observed: 3513
+  why: The current dry run reported 3,513 affected cost rows, but its sample includes
+    valid amounts without error reasons. The profile shows 984 null-token occurrences,
+    195 suspected negative sentinels, and 12 other malformed values. Hold approval
+    until a staged smoke test reconciles the count with cost_flag reasons, shows that
+    valid amounts including zero survive, and confirms that negative amounts are not
+    legitimate adjustments. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: validate_sla_hours
+  type: range
+  columns:
+  - sla_hours
+  params:
+    min: 0
+    sentinels:
+    - 999
+  action: flag
+  flag: sla_hours_flag
+  observed: 566
+  why: 'The current dry run flagged 566 sla_hours rows: 557 suspected sentinel occurrences
+    and 9 negative durations. Keep values for review pending confirmation of the sentinel
+    meaning. Verify that the contract flag survives staging and that zero-hour targets
+    are not flagged. Proposed by dq_agent.'
+  proposed_by: dq_agent
+- id: test_building_record
+  type: test_record
+  columns:
+  - building
+  params:
+    columns:
+    - building
+  action: flag
+  flag: building_flag
+  observed: 0
+  why: This defensive guard matched 0 building rows in the retained dry run. Flag
+    future matches for review rather than treating them as confirmed test tickets.
+    Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: cost_scale_review
+  type: range
+  columns:
+  - cost
+  params:
+    max: 1000000
+  action: flag
+  flag: cost_scale_flag
+  observed: 0
+  why: This defensive guard affected 0 rows in the retained bronze dry run. Run it
+    after cost parsing; the bronze test does not show that formatted amounts are covered.
+    The ceiling is a review threshold, not a contractual limit. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: sla_scale_review
+  type: range
+  columns:
+  - sla_hours
+  params:
+    max: 8760
+  action: flag
+  flag: sla_scale_flag
+  observed: 0
+  why: This defensive guard affected 0 rows in the retained bronze dry run. Verify
+    it on numeric sla_hours values. It flags unusually large targets for review without
+    replacing the sentinel and negative-duration check. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: check_date_order
+  type: field_order
+  columns:
+  - created_at
+  - resolved_at
+  params:
+    before: created_at
+    after: resolved_at
+    flag_column: date_order_flag
+    flag_value: resolution_before_creation
+  action: flag
+  flag: date_order_flag
+  observed: 2351
+  why: The retained bronze dry run flagged 2,351 raw comparisons and included false
+    positives. The attempted recount was rejected by the SQL runner, so this is not
+    a measured count of reversed timestamps. Hold approval until the rule is tested
+    on successfully parsed timestamp pairs. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: active_status_resolution_date
+  type: conditional_presence
+  columns:
+  - status
+  - resolved_at
+  params:
+    if_column: status
+    in_values:
+    - Open
+    - In Progress
+    - Pending Vendor
+    - Escalated
+    then_column: resolved_at
+    expect: absent
+    flag_column: status_date_conflict
+    flag_value: active_with_resolution_date
+  action: flag
+  flag: status_date_conflict
+  observed: 2127
+  why: The retained bronze dry run found 2,127 active-status rows with populated resolved_at.
+    It did not establish timestamp validity. Recount after status and timestamp normalization.
+    Flag the conflict without assuming which field is wrong. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: terminal_resolution_required
+  type: conditional_presence
+  columns:
+  - status
+  - resolved_at
+  params:
+    if_column: status
+    in_values:
+    - Closed
+    - Resolved
+    then_column: resolved_at
+    expect: present
+    flag_column: resolution_presence_flag
+    flag_value: terminal_missing_resolution
+  action: flag
+  flag: resolution_presence_flag
+  observed: 100
+  why: The retained dry run and presence probe found 100 terminal-status rows with
+    missing or placeholder resolved_at. Run after normalization and verify whether
+    parse failures count as missing. Do not invent resolution dates. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: active_status_notes_conflict
+  type: conditional_presence
+  columns:
+  - status
+  - notes_implied_status
+  params:
+    if_column: status
+    in_values:
+    - Open
+    - In Progress
+    - Pending Vendor
+    - Escalated
+    then_column: notes_implied_status
+    expect: absent
+    flag_column: notes_status_conflict
+    flag_value: active_with_notes_status
+  action: flag
+  flag: notes_status_conflict
+  observed: 0
+  why: This defensive draft cannot be dry-run because notes_implied_status is an enrichment
+    output. Three completion-like resolution_notes templates cover an estimated 2,379
+    rows, but their overlap with active status is unmeasured. Hold approval until
+    staged validation shows that mere presence of the enrichment is a reliable conflict
+    signal. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: extract_duplicate_claim
+  type: reference_extract
+  columns:
+  - resolution_notes
+  - ticket_id
+  params:
+    source_column: resolution_notes
+    regex: (?i)\bduplicate\s+of\s+ticket\s+#?(\d+)\b
+    output_column: claimed_duplicate_of
+    key_column: ticket_id
+    prefix: TKT-
+  action: fix
+  observed: 0
+  why: This defensive draft returned 0 affected rows in the current dry run, despite
+    an estimated 821 rows in one masked claim template and 823 matches in an earlier,
+    simpler SQL probe. The aggregate does not prove whether output was written. Verify
+    regex escaping after the Postgres round trip and inspect actual extracted keys
+    on staged matches and nonmatches. An extracted reference records a claim, not
+    a verified duplicate. Proposed by dq_agent.
+  proposed_by: dq_agent
+- id: tier_duplicate_claim
+  type: corroborate
+  columns:
+  - claimed_duplicate_of
+  - ticket_id
+  - building
+  - category
+  params:
+    reference_column: claimed_duplicate_of
+    key_column: ticket_id
+    signals:
+    - kind: equal
+      column: building
+    - kind: equal
+      column: category
+    confirmed_min: 2
+    plausible_min: 1
+    output_column: duplicate_claim_tier
+  action: fix
+  observed: 0
+  why: This defensive draft has no standalone affected count because the retained
+    test could not read claimed_duplicate_of before extraction, and the current SQL
+    probe was rejected. An earlier masked probe found distinct existing targets for
+    all 823 matches, but only 1 agreed on both building and category. Keep incident
+    merging disabled until a staged chained test proves confirmation requires a distinct
+    existing target and two nonmissing, nonplaceholder agreements. Check the effect
+    of category aliases on agreement. Proposed by dq_agent.
+  proposed_by: dq_agent
+findings:
+- title: Postgres migration smoke test not yet verified
+  level: cross_row
+  evidence: 'Six rule dry runs returned results against 10,280 rows, but neither SQL
+    probe ran: the runner rejected the timestamp function in one probe and the lateral
+    construct in the other. These results do not prove Postgres persistence or end-to-end
+    execution. The observed count is 0 rows verified end to end, not 0 migration defects.
+    Before approval, save and reload the draft in the migrated environment and verify
+    that rule IDs, decoded parameter objects, regex escaping, actions, output names,
+    counts, and rationale survive unchanged; verify proposed_by is dq_agent and approved_by
+    is unset. Then run the reloaded draft in dependency order, inspect downstream
+    columns and row-level reasons, and confirm that the summed quarantine rate remains
+    strictly below 5%.'
+  observed: 0
+- title: Required ticket identifiers are missing
+  level: column
+  evidence: The current ticket_id dry run found 8 SQL NULLs and 14 null-token occurrences.
+  observed: 22
+- title: Ticket identifiers use more than one shape
+  level: column
+  evidence: The profile shows 4 non-null ticket_id rows with a digit-only shape. The
+    contract does not establish that those identifiers are invalid.
+  observed: 4
+- title: Invalid opening timestamps
+  level: column
+  evidence: The current created_at dry run affected 18 rows with invalid values. The
+    profile includes 8 rows with an impossible calendar placeholder; no separate out-of-range
+    count was verified.
+  observed: 18
+- title: Missing opening timestamps need an enforcement check
+  level: column
+  evidence: The created_at profile indicates 7 SQL NULLs. The parser dry run did not
+    establish that these rows are quarantined.
+  observed: 7
+- title: Malformed resolution timestamps
+  level: column
+  evidence: The current resolved_at parser dry run flagged 6 rows independently of
+    the profiled null-token placeholders.
+  observed: 6
+- title: Resolution timestamp placeholders
+  level: column
+  evidence: The resolved_at profile lists 16 occurrences of a null-token placeholder.
+  observed: 16
+- title: Priority spelling and casing variants
+  level: column
+  evidence: The retained priority breakdown attributes 7,006 rows to mapped aliases
+    or casing, out of 7,034 dry-run changes.
+  observed: 7006
+- title: Unmapped priority inputs
+  level: column
+  evidence: The retained priority breakdown found 28 unmapped inputs.
+  observed: 28
+- title: Status casing variants
+  level: column
+  evidence: The retained status dry run attributed 6 of its 20 changes to casing.
+  observed: 6
+- title: Unmapped status placeholders
+  level: column
+  evidence: The retained status dry run counted 14 placeholders as unmapped.
+  observed: 14
+- title: Category labels have casing variants
+  level: column
+  evidence: Two visibly case-equivalent category label pairs in the profile account
+    for 931 rows across all four spellings. This is a count of rows in the two variant
+    groups, not a count of labels that need rewriting.
+  observed: 931
+- title: Category seed coverage is incomplete
+  level: column
+  evidence: The retained category seed dry run reported 113 unmapped rows.
+  observed: 113
+- title: Cost null tokens
+  level: column
+  evidence: Three profiled cost null-token forms account for 984 rows.
+  observed: 984
+- title: Suspected negative cost sentinels
+  level: column
+  evidence: The cost profile lists 195 rows across two negative sentinel-like amounts.
+    Their business meaning has not been confirmed.
+  observed: 195
+- title: Malformed costs outside the listed null tokens
+  level: column
+  evidence: The cost profile lists 12 malformed rows outside the listed null-token
+    and suspected sentinel groups. The parser dry-run total is not a verified nullification
+    count.
+  observed: 12
+- title: Duration null tokens
+  level: column
+  evidence: Two profiled sla_hours null-token forms account for 1,046 rows.
+  observed: 1046
+- title: Duration sentinel and negative values
+  level: column
+  evidence: The current sla_hours dry run flagged 557 suspected sentinel occurrences
+    and 9 negative durations.
+  observed: 566
+- title: No building test-record matches
+  level: column
+  evidence: The retained test_record dry run matched 0 building rows. This does not
+    establish whether test tickets occur in other fields.
+  observed: 0
+- title: Raw timestamp comparisons overstate date reversals
+  level: cross_column
+  evidence: The retained created_at and resolved_at bronze check flagged 2,351 rows
+    and included false positives. The typed comparison count remains unmeasured.
+  observed: 2351
+- title: Active tickets with a populated resolution field
+  level: cross_column
+  evidence: The retained status and resolved_at bronze dry run found 2,127 rows. This
+    is a presence count before timestamp validation.
+  observed: 2127
+- title: Terminal tickets missing a resolution timestamp
+  level: cross_column
+  evidence: The retained status and resolved_at presence check found 100 rows with
+    missing or placeholder resolution timestamps.
+  observed: 100
+- title: Duplicate claims usually lack both corroborating signals
+  level: cross_row
+  evidence: A prior masked resolution_notes probe found an estimated 823 reference
+    matches, all with distinct existing ticket_id targets. Only 1 matched both building
+    and category under the probe's normalization, leaving 822 without both agreements.
+    This does not measure staged tiers.
+  observed: 822
+- title: No exact duplicates among normalized ticket keys
+  level: cross_row
+  evidence: The profile reports 0 duplicate ticket_id rows after null-token handling.
+    It separately reports 198 near-duplicate groups, not 198 affected rows; membership
+    and same-incident evidence are unmeasured. Do not deduplicate on that group count.
+  observed: 0
+- title: Completion-like notes require a status overlap check
+  level: cross_row
+  evidence: Three completion-like resolution_notes templates cover an estimated 2,379
+    rows in the masked profile. This is the candidate population, not the number contradicting
+    status; the overlap with active status and the staged enrichment output have not
+    been measured.
+  observed: 2379
+replaces_existing_rules:
+- id: required_ticket_id
+  old:
+    type: key
+    action: quarantine
+    params:
+      column: ticket_id
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: key
+    action: quarantine
+    params:
+      column: ticket_id
+- id: parse_created_at
+  old:
+    type: parse_timestamp
+    action: quarantine
+    params:
+      formats:
+      - yyyy-MM-dd'T'HH:mm:ss
+      - yyyy-MM-dd HH:mm:ss
+      - yyyy-MM-dd
+      - MM/dd/yyyy hh:mm a
+      - MM/dd/yyyy
+      - dd-MMM-yyyy HH:mm
+      - MM-dd-yyyy HH:mm:ss
+      epoch: true
+      excel_serial: true
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: parse_timestamp
+    action: quarantine
+    params:
+      formats:
+      - yyyy-MM-dd'T'HH:mm:ss
+      - yyyy-MM-dd HH:mm:ss
+      - yyyy-MM-dd
+      - MM/dd/yyyy hh:mm a
+      - MM/dd/yyyy
+      - dd-MMM-yyyy HH:mm
+      - MM-dd-yyyy HH:mm:ss
+      epoch: true
+      excel_serial: true
+- id: parse_resolved_at
+  old:
+    type: parse_timestamp
+    action: flag
+    params:
+      formats:
+      - yyyy-MM-dd'T'HH:mm:ss
+      - yyyy-MM-dd HH:mm:ss
+      - yyyy-MM-dd
+      - MM/dd/yyyy hh:mm a
+      - MM/dd/yyyy
+      - dd-MMM-yyyy HH:mm
+      - MM-dd-yyyy HH:mm:ss
+      epoch: true
+      excel_serial: true
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: parse_timestamp
+    action: flag
+    params:
+      formats:
+      - yyyy-MM-dd'T'HH:mm:ss
+      - yyyy-MM-dd HH:mm:ss
+      - yyyy-MM-dd
+      - MM/dd/yyyy hh:mm a
+      - MM/dd/yyyy
+      - dd-MMM-yyyy HH:mm
+      - MM-dd-yyyy HH:mm:ss
+      epoch: true
+      excel_serial: true
+- id: canonicalize_priority
+  old:
+    type: enum_map
+    action: fix
+    params:
+      mapping:
+        low: Low
+        lo: Low
+        medium: Medium
+        med: Medium
+        normal: Medium
+        high: High
+        hi: High
+        critical: Critical
+        crit: Critical
+        unknown: Unknown
+      unknown: Unknown
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: enum_map
+    action: fix
+    params:
+      mapping:
+        low: Low
+        lo: Low
+        medium: Medium
+        med: Medium
+        normal: Medium
+        high: High
+        hi: High
+        critical: Critical
+        crit: Critical
+        unknown: Unknown
+      unknown: Unknown
+- id: canonicalize_status
+  old:
+    type: enum_map
+    action: fix
+    params:
+      mapping:
+        open: Open
+        in progress: In Progress
+        resolved: Resolved
+        closed: Closed
+        escalated: Escalated
+        pending vendor: Pending Vendor
+        unknown: Unknown
+      unknown: Unknown
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: enum_map
+    action: fix
+    params:
+      mapping:
+        open: Open
+        in progress: In Progress
+        resolved: Resolved
+        closed: Closed
+        escalated: Escalated
+        pending vendor: Pending Vendor
+        unknown: Unknown
+      unknown: Unknown
+- id: canonicalize_category
+  old:
+    type: enum_map
+    action: fix
+    params:
+      seed: category_map
+      seed_key: raw_value
+      seed_value: canonical
+      output_column: category_canonical
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: enum_map
+    action: fix
+    params:
+      seed: category_map
+      seed_key: raw_value
+      seed_value: canonical
+      output_column: category_canonical
+- id: parse_ticket_cost
+  old:
+    type: parse_money
+    action: nullify
+    params:
+      allow_negative: false
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: parse_money
+    action: nullify
+    params:
+      allow_negative: false
+- id: validate_sla_hours
+  old:
+    type: range
+    action: flag
+    params:
+      min: 0
+      sentinels:
+      - 999
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: range
+    action: flag
+    params:
+      min: 0
+      sentinels:
+      - 999
+- id: test_building_record
+  old:
+    type: test_record
+    action: flag
+    params:
+      columns:
+      - building
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: test_record
+    action: flag
+    params:
+      columns:
+      - building
+- id: cost_scale_review
+  old:
+    type: range
+    action: flag
+    params:
+      max: 1000000
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: range
+    action: flag
+    params:
+      max: 1000000
+- id: sla_scale_review
+  old:
+    type: range
+    action: flag
+    params:
+      max: 8760
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: range
+    action: flag
+    params:
+      max: 8760
+- id: check_date_order
+  old:
+    type: field_order
+    action: flag
+    params:
+      before: created_at
+      after: resolved_at
+      flag_column: date_order_flag
+      flag_value: resolution_before_creation
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: field_order
+    action: flag
+    params:
+      before: created_at
+      after: resolved_at
+      flag_column: date_order_flag
+      flag_value: resolution_before_creation
+- id: active_status_resolution_date
+  old:
+    type: conditional_presence
+    action: flag
+    params:
+      if_column: status
+      in_values:
+      - Open
+      - In Progress
+      - Pending Vendor
+      - Escalated
+      then_column: resolved_at
+      expect: absent
+      flag_column: status_date_conflict
+      flag_value: active_with_resolution_date
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: conditional_presence
+    action: flag
+    params:
+      if_column: status
+      in_values:
+      - Open
+      - In Progress
+      - Pending Vendor
+      - Escalated
+      then_column: resolved_at
+      expect: absent
+      flag_column: status_date_conflict
+      flag_value: active_with_resolution_date
+- id: terminal_resolution_required
+  old:
+    type: conditional_presence
+    action: flag
+    params:
+      if_column: status
+      in_values:
+      - Closed
+      - Resolved
+      then_column: resolved_at
+      expect: present
+      flag_column: resolution_presence_flag
+      flag_value: terminal_missing_resolution
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: conditional_presence
+    action: flag
+    params:
+      if_column: status
+      in_values:
+      - Closed
+      - Resolved
+      then_column: resolved_at
+      expect: present
+      flag_column: resolution_presence_flag
+      flag_value: terminal_missing_resolution
+- id: active_status_notes_conflict
+  old:
+    type: conditional_presence
+    action: flag
+    params:
+      if_column: status
+      in_values:
+      - Open
+      - In Progress
+      - Pending Vendor
+      - Escalated
+      then_column: notes_implied_status
+      expect: absent
+      flag_column: notes_status_conflict
+      flag_value: active_with_notes_status
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: conditional_presence
+    action: flag
+    params:
+      if_column: status
+      in_values:
+      - Open
+      - In Progress
+      - Pending Vendor
+      - Escalated
+      then_column: notes_implied_status
+      expect: absent
+      flag_column: notes_status_conflict
+      flag_value: active_with_notes_status
+- id: extract_duplicate_claim
+  old:
+    type: reference_extract
+    action: fix
+    params:
+      source_column: resolution_notes
+      regex: (?i)\bduplicate\s+of\s+ticket\s+#?(\d+)\b
+      output_column: claimed_duplicate_of
+      key_column: ticket_id
+      prefix: TKT-
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: reference_extract
+    action: fix
+    params:
+      source_column: resolution_notes
+      regex: (?i)\bduplicate\s+of\s+ticket\s+#?(\d+)\b
+      output_column: claimed_duplicate_of
+      key_column: ticket_id
+      prefix: TKT-
+- id: tier_duplicate_claim
+  old:
+    type: corroborate
+    action: fix
+    params:
+      reference_column: claimed_duplicate_of
+      key_column: ticket_id
+      signals:
+      - kind: equal
+        column: building
+      - kind: equal
+        column: category
+      confirmed_min: 2
+      plausible_min: 1
+      output_column: duplicate_claim_tier
+    proposed_by: dq_agent
+    approved_by: roityadav@gmail.com
+  new:
+    type: corroborate
+    action: fix
+    params:
+      reference_column: claimed_duplicate_of
+      key_column: ticket_id
+      signals:
+      - kind: equal
+        column: building
+      - kind: equal
+        column: category
+      confirmed_min: 2
+      plausible_min: 1
+      output_column: duplicate_claim_tier
