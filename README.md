@@ -13,6 +13,15 @@ docker compose up --build --exit-code-from app
 
 That one command builds the image, starts Postgres, creates the database roles and schemas, and runs bronze → silver → gold → alerts. It ends with `Run summary: bronze=10280 silver=10256 quarantined=24`. No `.env` and no API key are needed to run the pipeline: the defaults in `.env.example` are built in.
 
+`--exit-code-from app` makes the command finish on its own once the pipeline is done, and return the pipeline's exit code (0 on success). Without it, Postgres keeps running and `docker compose up` stays attached until you press Ctrl-C. The flag also stops Postgres at the end. Its data stays in the `pgdata` volume, and the `make` commands below start it again on demand.
+
+**On Windows** (not tested; based on how the repo is built):
+- **The one command above works as is** in PowerShell, with Docker Desktop on its WSL 2 backend (the default).
+- **The `make` commands need a Linux shell.** Windows has no `make`, and the Makefile also uses `grep`. Use WSL 2: in an Ubuntu shell, run `sudo apt install make git`, and clone the repo inside the Linux filesystem (e.g. `~/code/...`, not `/mnt/c/...`). Cloning there also keeps Spark and the test suite fast, because the repo folder is mounted into the containers.
+- **Without WSL 2, call Docker Compose directly**, since each `make` target is a thin wrapper:
+  - `docker compose run --rm app python -m pipeline.orchestration.run_pipeline` instead of `make run`
+  - `docker compose run --rm app pytest -v` instead of `make test`
+
 Day-to-day commands:
 
 | Command | What it does |
