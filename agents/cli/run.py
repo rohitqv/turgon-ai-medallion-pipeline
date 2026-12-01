@@ -132,7 +132,7 @@ def _sequence(settings, conn, args) -> None:
             print(f"skip {name}: latest proposal {last['id']} already approved")
             continue
         if name == "gold":
-            print("dq rules approved — run `make run` to rebuild silver before reviewing gold.")
+            print("dq rules approved — run `make silver` to rebuild silver before reviewing gold.")
         _run_graph_agent(name, settings, conn, args)
     print("all agents have approved proposals")
 

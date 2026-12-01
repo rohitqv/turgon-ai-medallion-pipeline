@@ -7,10 +7,20 @@ RUN = docker compose run --rm app
 DEV_UP = $(shell docker compose ps --status running --services 2>/dev/null | grep -qx dev && echo 1)
 PYTEST = $(if $(DEV_UP),docker compose exec dev,docker compose run --rm app) pytest
 
-.PHONY: dev-up dev-down test-file run test agents agent approve-classify approve-taxonomy review approve reject eval eval-promote trace docs drift-demo agent-report llm-call migrate-agent-state db-init dbt
+.PHONY: dev-up dev-down test-file run bronze silver gold test agents agent approve-classify approve-taxonomy review approve reject eval eval-promote trace lineage docs drift-demo agent-report llm-call migrate-agent-state db-init dbt
 
 run:
 	$(RUN) python -m pipeline.orchestration.run_pipeline
+
+# Each layer runs independently; upstream data and approved artifacts are reused.
+bronze:
+	$(RUN) python -m pipeline.orchestration.run_pipeline --stage bronze
+
+silver:
+	$(RUN) python -m pipeline.orchestration.run_pipeline --stage silver
+
+gold:
+	$(RUN) dbt build --project-dir pipeline/gold_dbt --profiles-dir pipeline/gold_dbt
 
 dev-up:
 	docker compose --profile dev up -d dev
@@ -56,6 +66,12 @@ eval-promote:
 
 trace:
 	$(RUN) python -m pipeline.common.trace $(ticket)
+
+# Configured table dependencies; no Spark, Postgres or LLM calls.
+# make lineage [table=silver.tickets] [direction=upstream|downstream|both] [depth=1]
+#              [format=text|json|mermaid|svg] [output=state/lineage.svg]
+lineage:
+	@docker compose run --rm --no-deps -T app python -m pipeline.common.lineage $(if $(table),--table "$(table)") --direction $(or $(direction),upstream) $(if $(depth),--depth $(depth)) --format $(or $(format),text) $(if $(output),--output "$(output)")
 
 # make dbt [cmd="test --select fct_tickets"]  (dbt CLI in the app container, as dbt_gold; default: build)
 dbt:

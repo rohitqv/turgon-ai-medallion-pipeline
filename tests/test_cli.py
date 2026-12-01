@@ -242,7 +242,7 @@ def test_gold_hint_printed_not_enforced(keyed, monkeypatch, capsys):
     calls = fake_agents(monkeypatch, keyed, {})
     monkeypatch.setattr(C, "classify", lambda task, *a, **k: C.ClassifyReport())
     cli.main(["run"], settings=keyed)
-    assert "make run" in capsys.readouterr().out and calls[-1] == "gold"
+    assert "make silver" in capsys.readouterr().out and calls[-1] == "gold"
 
 
 def test_taxonomy_task_skips_when_pending(keyed, monkeypatch, capsys):

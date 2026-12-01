@@ -20,6 +20,10 @@ Day-to-day commands:
 | Command | What it does |
 |---|---|
 | `make run` | Re-run the whole pipeline. Bronze skips a file it has already ingested; silver and gold are rebuilt |
+| `make bronze` | Ingest raw CSVs only. Works before the silver schema exists; enforces schema drift checks when it does exist |
+| `make silver` | Rebuild silver and quarantine from existing bronze using approved config and seeds; run silver quality alerts |
+| `make gold` | Build gold with dbt against existing silver, including seeds and tests |
+| `make lineage table=silver.tickets` | Show configured upstream table and file dependencies, including bronze and mapping seeds |
 | `make test` | Full test suite, about 7 minutes. Run `make dev-up` once first for faster repeat runs |
 | `make dbt cmd="test --select fct_tickets"` | Run dbt on its own against the same Postgres |
 | `make agent name=dq` | Run one agent (`schema`, `dq`, `classify`, `gold`); needs `OPENAI_API_KEY` in `.env` |
@@ -31,11 +35,68 @@ To use the agents, `cp .env.example .env` and set `OPENAI_API_KEY` (and `APPROVE
 
 **Don't start with `make agents`.** It runs the agents in sequence and skips only those whose latest proposal is approved in *this machine's* agent database. On a fresh machine that database is empty, so it would pay to re-propose configs that are already approved and committed. The pipeline never needs the agents; run one on purpose with `make agent name=…`.
 
+### Run one layer at a time
+
+After `docker compose build app`, each layer can be run independently:
+
+```bash
+make bronze
+make silver
+make gold
+```
+
+Each command stops after its selected layer. `make silver` does not ingest pending raw files, and `make gold` does not rebuild silver. Bronze and silver initialize the database roles and schemas automatically. None of these commands calls an LLM. Use `make dbt cmd="build --select fct_tickets"` to select individual gold models.
+
+For an agent-assisted change, run only the affected agent and layer. For example:
+
+```bash
+make agent name=dq
+make review
+# Read the proposal, then approve it using the ID printed above:
+make approve id=<proposal-id>
+make silver
+# Rebuild downstream outputs when needed:
+make gold
+```
+
+If generated artifacts do not exist yet, start with `make bronze`, then run and approve the schema agent. Supply the human-owned enrichment/incident wiring in `config/silver_schema.yml` and business context in `config/domain.md`. Run classification to create any required mapping seeds before asking the DQ agent for rules that use them. Then run `make silver`, run and approve the gold agent, and run `make gold`. A missing taxonomy can be proposed with `make agent name=classify task=taxonomy` and approved with `make approve-taxonomy id=…`; classification review queues use `make approve-classify file=…`.
+
+Bronze requires no silver schema, rules, seeds or gold project. Silver requires bronze, its schema, rules, thresholds and any referenced seeds. Silver can run before a gold interface is declared; once `pipeline/gold_dbt/models/sources.yml` exists it must satisfy that interface. The schema and DQ agents still require this source declaration as project scaffolding. Gold requires existing silver and a configured dbt project with its referenced models and seeds. These commands provide staged execution; they do not generate the human-owned project configuration. There is no automatic `make bootstrap` command.
+
+Bronze and silver stages are recorded in `meta.pipeline_runs`. Silver-only alerts are recorded in `meta.alerts` without replacing the full-run statistics baseline; gold-only execution uses dbt's logs and results. `make run` retains the full bronze → silver → gold → alerts workflow.
+
+### Table lineage
+
+Run this from the repository root to inspect only silver's upstream dependencies:
+
+```bash
+make lineage table=silver.tickets
+```
+
+It follows the current schema and rule configuration, including enrichment and rule lookup seeds. It also follows bronze to the raw CSV file set. To show only direct inputs, use `make lineage table=silver.tickets depth=1`. Quarantine has its own target: `make lineage table=silver.tickets_quarantine`.
+
+```bash
+# Export a diagram that opens directly in a browser:
+make lineage table=silver.tickets format=svg output=state/silver-lineage.svg
+
+# Combine PySpark dependencies with dbt's declared table dependencies:
+make lineage table=gold.fct_tickets
+make lineage table=silver.tickets direction=downstream
+make lineage table=all
+```
+
+Silver-only upstream queries need no dbt manifest. Queries involving gold, downstream dependencies, or the full graph read `state/dbt_target/manifest.json`, produced by a dbt build or docs generation. If it is missing, or after changing dbt models, refresh it with `make dbt cmd="parse"`; this parses the project without rebuilding tables. The command reports the manifest's generation time. Tests and unapproved gold proposal models are excluded from the data-flow graph.
+
+Use `direction=both` for a table's ancestors and descendants. `format=json` exports structured nodes and edges; `format=mermaid` exports a Mermaid diagram. With no `table`, the command defaults to the configured silver table. `table=all` selects the complete graph. No lineage query starts Spark, Postgres or an agent; it reads local configuration and artifacts only.
+
+This is **configured table lineage**, not execution history or a guarantee that a table exists. Raw inputs are shown as the configured `data/raw/*.csv` file set, and seed files are listed even when not yet created. Configuration files are recorded as transformation definitions rather than data inputs. Use `make trace ticket=…` for record lineage and `meta.pipeline_runs` for run history. The combined graph is available through this command and its exports; the native dbt docs graph continues to show dbt-managed dependencies only.
+
 **On Windows** (not tested; based on how the repo is built):
 - **The one command above works as is** in PowerShell, with Docker Desktop on its WSL 2 backend (the default).
 - **The `make` commands need a Linux shell.** Windows has no `make`, and the Makefile also uses `grep`. Use WSL 2: in an Ubuntu shell, run `sudo apt install make git`, and clone the repo inside the Linux filesystem (e.g. `~/code/...`, not `/mnt/c/...`). Cloning there also keeps Spark and the test suite fast, because the repo folder is mounted into the containers.
 - **Without WSL 2, call Docker Compose directly**, since each `make` target is a thin wrapper:
   - `docker compose run --rm app python -m pipeline.orchestration.run_pipeline` instead of `make run`
+  - Add `--stage bronze` or `--stage silver` to run just that layer; use `docker compose run --rm app dbt build --project-dir pipeline/gold_dbt --profiles-dir pipeline/gold_dbt` for gold only
   - `docker compose run --rm app pytest -v` instead of `make test`
 
 ## Architecture

@@ -203,3 +203,107 @@ def test_project_pins_the_session_test_db(tmp_path, settings, monkeypatch):
     (run alone, a test calling get_settings() could bootstrap against `warehouse`)."""
     monkeypatch.setenv("PG_DB", "warehouse")
     assert _project(tmp_path, settings).pg.db == settings.pg.db != "warehouse"
+
+
+def test_bronze_bootstraps_without_downstream_artifacts(tmp_path, settings, spark, monkeypatch):
+    s, sp = _fresh(tmp_path, settings)
+    shutil.rmtree(s.config_dir)
+    s = dataclasses.replace(s, dbt_dir=tmp_path / "no_gold_project")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(run_pipeline, "build_silver", lambda *a, **k: pytest.fail("silver ran"))
+    monkeypatch.setattr(run_pipeline, "run_dbt", lambda *a, **k: pytest.fail("gold ran"))
+
+    assert main(s, stage="bronze") == 0
+    count = sp.table("bronze.tickets").count()
+    assert count > 0
+    assert main(s, stage="bronze") == 0
+    assert sp.table("bronze.tickets").count() == count
+    assert [r["stage"] for r in _stages(sp)] == ["drift", "bronze", "drift", "bronze"]
+    assert _stages(sp)[-1]["rows_out"] == 0
+    assert list_tables(s, "silver") == list_tables(s, "gold") == []
+    assert sp.table("meta.run_stats").count() == 0
+
+
+def test_bronze_still_enforces_existing_contract(tmp_path, settings, spark, caplog):
+    s, sp = _fresh(tmp_path, settings)
+    (s.config_dir / "silver_rules.yml").unlink()
+    (s.config_dir / "thresholds.yml").unlink()
+    (s.raw_dir / "bad.csv").write_text("ticket_id\nTKT-900\n")
+
+    assert main(s, stage="bronze") == 1
+    assert "blocking schema drift" in caplog.text
+    files = [r.source_file for r in sp.table("meta.file_manifest").collect()]
+    assert files and not any(f.endswith("bad.csv") for f in files)
+    assert list_tables(s, "silver") == list_tables(s, "gold") == []
+
+
+def test_silver_reuses_bronze_without_ingesting_or_building_gold(tmp_path, settings, spark, monkeypatch):
+    s, sp = _fresh(tmp_path, settings)
+    assert main(s, stage="bronze") == 0
+    bronze_count = sp.table("bronze.tickets").count()
+    manifest_count = sp.table("meta.file_manifest").count()
+    # A pending raw file must not be considered by a silver-only run.
+    (s.raw_dir / "later.csv").write_text("ticket_id\nTKT-900\n")
+    monkeypatch.setattr(run_pipeline, "ingest", lambda *a, **k: pytest.fail("bronze ran"))
+    monkeypatch.setattr(run_pipeline, "run_dbt", lambda *a, **k: pytest.fail("gold ran"))
+
+    assert main(s, stage="silver") == 0
+    assert sp.table("bronze.tickets").count() == bronze_count
+    assert sp.table("meta.file_manifest").count() == manifest_count
+    assert set(list_tables(s, "silver")) == {"tickets", "tickets_quarantine"}
+    assert list_tables(s, "gold") == []
+    assert [r["stage"] for r in _stages(sp)] == ["drift", "bronze", "silver", "alerts"]
+    assert sp.table("meta.run_stats").count() == 0
+
+
+def test_silver_can_run_before_gold_is_designed(tmp_path, settings, spark):
+    s, sp = _fresh(tmp_path, settings)
+    assert main(s, stage="bronze") == 0
+    s = dataclasses.replace(s, dbt_dir=tmp_path / "no_gold_project")
+    assert main(s, stage="silver") == 0
+    assert "tickets" in list_tables(s, "silver")
+
+
+def test_silver_requires_existing_bronze(tmp_path, settings, spark, caplog):
+    s, sp = _fresh(tmp_path, settings)
+    assert main(s, stage="silver") == 1
+    assert "run `make bronze`" in caplog.text
+    assert not sp.catalog.tableExists("bronze.tickets")
+    assert list_tables(s, "silver") == []
+
+
+def test_silver_rejects_schema_less_bronze_missing_required_columns(tmp_path, settings, spark, caplog):
+    s, sp = _fresh(tmp_path, settings)
+    sp.createDataFrame([("TKT-900",)], "ticket_id STRING").write.format("delta").saveAsTable("bronze.tickets")
+    assert main(s, stage="silver") == 1
+    assert "required columns missing from bronze" in caplog.text
+    assert list_tables(s, "silver") == []
+
+
+@pytest.mark.parametrize("artifact", ["silver_schema.yml", "silver_rules.yml", "thresholds.yml"])
+def test_silver_missing_artifacts_fails_before_spark(tmp_path, settings, monkeypatch, caplog, artifact):
+    s = _project(tmp_path, settings)
+    (s.config_dir / artifact).unlink()
+    monkeypatch.setattr(run_pipeline, "get_spark", lambda *a, **k: pytest.fail("spark started"))
+    assert main(s, stage="silver") == 1
+    assert artifact in caplog.text
+
+
+def test_silver_honours_declared_gold_interface(tmp_path, settings, monkeypatch, caplog):
+    s = _project(tmp_path, settings)
+    drop_rule(s.config_dir / "silver_rules.yml", "resolved_order")
+    monkeypatch.setattr(run_pipeline, "get_spark", lambda *a, **k: pytest.fail("spark started"))
+    assert main(s, stage="silver") == 1
+    assert "gold needs silver column 'date_order_flag'" in caplog.text
+
+
+def test_cli_selects_stage(monkeypatch):
+    stages = []
+    monkeypatch.setattr(run_pipeline, "main", lambda *, stage: stages.append(stage) or 0)
+    assert run_pipeline.cli([]) == 0
+    assert run_pipeline.cli(["--stage", "bronze"]) == 0
+    assert run_pipeline.cli(["--stage", "silver"]) == 0
+    assert stages == ["all", "bronze", "silver"]
+    with pytest.raises(SystemExit) as exc:
+        run_pipeline.cli(["--stage", "invalid"])
+    assert exc.value.code == 2

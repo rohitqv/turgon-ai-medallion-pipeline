@@ -1,6 +1,7 @@
-"""Orchestrated pipeline run: bronze -> drift -> silver -> gold -> alerts (no LLM, no API key)."""
+"""Run the full pipeline, or bronze/silver independently (no LLM, no API key)."""
 from __future__ import annotations
 
+import argparse
 import csv
 import dataclasses
 import json
@@ -59,7 +60,7 @@ def _candidates(spark: SparkSession, raw_dir: Path) -> tuple[list[Path], dict[st
     return new, problems
 
 
-def _check_candidates(spark: SparkSession, contract: SchemaContract, paths: list[Path]):
+def _check_candidates(spark: SparkSession, contract: SchemaContract | None, paths: list[Path]):
     """Drift per candidate file from its own header, before anything is ingested.
 
     Returns (clean paths, problems {file name: reason}, extra columns).
@@ -79,6 +80,9 @@ def _check_candidates(spark: SparkSession, contract: SchemaContract, paths: list
                 clean.append(path)  # zero-byte file: nothing to check, ingest records it
             else:
                 problems[path.name] = "first line is blank; cannot determine CSV header"
+            continue
+        if contract is None:  # first ingestion supplies the evidence for the schema agent
+            clean.append(path)
             continue
         df = spark.createDataFrame([], StructType([StructField(c, StringType()) for c in cols]))
         report = check_drift(spark, df, contract, None)
@@ -125,15 +129,23 @@ def _alerts_stage(spark, log_, run_id, thresholds, stats, extra_alerts, *, persi
     return alerts
 
 
-def main(settings: Settings | None = None) -> int:
+def main(settings: Settings | None = None, *, stage: str = "all") -> int:
+    if stage not in {"all", "bronze", "silver"}:
+        raise ValueError(f"unknown stage: {stage}")
     settings = settings or get_settings()
     cfg = settings.config_dir
+    contract = None
     try:  # fail fast, before any Spark work
-        contract = load_contract(cfg / "silver_schema.yml")
-        rules = load_rules(cfg / "silver_rules.yml", contract)
-        thresholds = load_thresholds(cfg / "thresholds.yml")
-        # gold's declared silver interface: fail here, not in dbt after silver was rewritten
-        interface = interface_errors(load_gold_interface(interface_path(settings), contract.source), contract, rules.rules, ALL_PROVIDERS)
+        if stage != "bronze" or (cfg / "silver_schema.yml").exists():
+            contract = load_contract(cfg / "silver_schema.yml")
+        interface = []
+        if stage != "bronze":
+            rules = load_rules(cfg / "silver_rules.yml", contract)
+            thresholds = load_thresholds(cfg / "thresholds.yml")
+            # Full runs require gold's interface. Silver can be built before gold is designed,
+            # but must honour an interface once one has been declared.
+            if stage == "all" or interface_path(settings).exists():
+                interface = interface_errors(load_gold_interface(interface_path(settings), contract.source), contract, rules.rules, ALL_PROVIDERS)
     except (ContractError, ValueError, OSError) as e:
         log.error("config error: %s", " ".join(str(e).split()))
         return 1
@@ -146,47 +158,58 @@ def main(settings: Settings | None = None) -> int:
     ensure_meta_tables(spark)
     run_id = new_run_id()
     runlog = RunLog(spark, run_id)
-    bronze_t = f"bronze.{contract.source}"
+    bronze_t = f"bronze.{contract.source if contract else 'tickets'}"
     log.info("run %s starting", run_id)
 
     extra_cols: list[str] = []
     problems: dict[str, str] = {}
     clean: list[Path] = []
-    try:
-        with runlog.stage("drift") as rec:
-            new, problems = _candidates(spark, settings.raw_dir)
-            clean, bad, extra_cols = _check_candidates(spark, contract, new)
-            problems.update(bad)
-            rec.message = "no new files" if not (clean or problems) else (
-                f"extra columns: {extra_cols}" if extra_cols else "no drift"
-            )
-            if problems:
-                detail = "; ".join(f"{n}: {r}" for n, r in problems.items())
-                rec.message = "blocked: " + detail
-                raise _StageFailed(f"blocking schema drift, not ingested: {detail}")
-    except _StageFailed as e:
-        log.error("%s", e)
+    if stage != "silver":
+        try:
+            with runlog.stage("drift") as rec:
+                new, problems = _candidates(spark, settings.raw_dir)
+                clean, bad, extra_cols = _check_candidates(spark, contract, new)
+                problems.update(bad)
+                rec.message = "no new files" if not (clean or problems) else (
+                    "no contract yet; ingesting for schema discovery" if contract is None else
+                    f"extra columns: {extra_cols}" if extra_cols else "no drift"
+                )
+                if problems:
+                    detail = "; ".join(f"{n}: {r}" for n, r in problems.items())
+                    rec.message = "blocked: " + detail
+                    raise _StageFailed(f"blocking schema drift, not ingested: {detail}")
+        except _StageFailed as e:
+            log.error("%s", e)
 
-    try:
-        with runlog.stage("bronze") as rec:
-            res = ingest(spark, settings.raw_dir, run_id, root=settings.root, only=clean)
-            rec.rows_out = res.rows
-            rec.delta_versions = _versions(spark, [bronze_t, "meta.file_manifest"])
-            rec.message = f"ingested {len(res.files_ingested)} file(s), skipped {len(res.files_skipped)}"
-    except ValueError as e:
-        log.error("bronze failed: %s", " ".join(str(e).split()))
-        return 1
-    if problems:
-        return 1
+        try:
+            with runlog.stage("bronze") as rec:
+                res = ingest(spark, settings.raw_dir, run_id, root=settings.root, only=clean)
+                rec.rows_out = res.rows
+                rec.delta_versions = _versions(spark, [bronze_t, "meta.file_manifest"])
+                rec.message = f"ingested {len(res.files_ingested)} file(s), skipped {len(res.files_skipped)}"
+        except ValueError as e:
+            log.error("bronze failed: %s", " ".join(str(e).split()))
+            return 1
+        if problems:
+            return 1
 
     if not spark.catalog.tableExists(bronze_t):
-        log.error("no bronze data: nothing to build (raw dir %s has no non-empty CSV files)", settings.raw_dir)
+        log.error("no bronze data: run `make bronze` with non-empty CSV files in %s first", settings.raw_dir)
         return 1
+    if stage == "bronze":
+        print(f"Bronze complete: ingested={len(res.files_ingested)} file(s), "
+              f"skipped={len(res.files_skipped)}, rows_added={res.rows}")
+        return 0
 
     silver_result: SilverResult | None = None
     breaker: CircuitBreakerTripped | None = None
     try:
         with runlog.stage("silver") as rec:
+            if stage == "silver":
+                drift = check_drift(spark, spark.table(bronze_t), contract, None)
+                if drift.missing:
+                    raise _StageFailed(f"required columns missing from bronze: {drift.missing}")
+                extra_cols = drift.extra
             try:
                 silver_result = build_silver(
                     spark, contract, rules, settings.seeds_dir, run_id,
@@ -204,9 +227,21 @@ def main(settings: Settings | None = None) -> int:
             stats = RunStats(res_.rows_in, res_.rows_out, res_.rows_quarantined, {}, res_.parse_rates, res_.unmapped_rates)
             _alerts_stage(spark, runlog, run_id, thresholds, stats, [], persist_stats=False)
         return 1
-    except (RowConservationError, SeedMissingError) as e:
+    except (RowConservationError, SeedMissingError, _StageFailed) as e:
         log.error("silver failed: %s", " ".join(str(e).split()))
         return 1
+
+    if stage == "silver":
+        stats = RunStats(
+            silver_result.rows_in, silver_result.rows_out, silver_result.rows_quarantined,
+            _null_rates(spark, settings, "silver", contract.source),
+            silver_result.parse_rates, silver_result.unmapped_rates,
+        )
+        alerts = _alerts_stage(
+            spark, runlog, run_id, thresholds, stats, _drift_alerts(extra_cols),
+            persist_stats=False,  # incomplete runs must not replace the full-run comparison baseline
+        )
+        return 1 if any(a.severity == "fail" for a in alerts) else 0
 
     dbt_failures: list[str] = []
     try:
@@ -229,12 +264,15 @@ def main(settings: Settings | None = None) -> int:
         unmapped_rates=silver_result.unmapped_rates,
         dbt_failures=dbt_failures,
     )
-    extra_alerts = [
+    alerts = _alerts_stage(spark, runlog, run_id, thresholds, stats, _drift_alerts(extra_cols))
+    return 1 if any(a.severity == "fail" for a in alerts) else 0
+
+
+def _drift_alerts(extra_cols: list[str]) -> list[Alert]:
+    return [
         Alert(f"drift_extra:{c}", "warn", 1.0, 0.0, f"column {c!r} is not in the schema contract")
         for c in extra_cols
     ]
-    alerts = _alerts_stage(spark, runlog, run_id, thresholds, stats, extra_alerts)
-    return 1 if any(a.severity == "fail" for a in alerts) else 0
 
 
 def _gold_row_count(settings: Settings) -> int:
@@ -251,6 +289,13 @@ def _gold_row_count(settings: Settings) -> int:
         conn.close()
 
 
+def cli(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", choices=("all", "bronze", "silver"), default="all")
+    args = parser.parse_args(argv)
+    return main(stage=args.stage)
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    sys.exit(main())
+    sys.exit(cli())
