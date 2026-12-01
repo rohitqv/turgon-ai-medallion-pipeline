@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import unicodedata
 
 import psycopg
 from psycopg.rows import dict_row
@@ -18,6 +19,15 @@ from pipeline.common.settings import Settings, get_settings
 
 LIST_COLS = ("id", "created_at", "agent", "proposal_id", "model", "status",
              "input_tokens", "output_tokens", "cost_usd", "latency_ms")
+
+
+def _safe(text: str) -> str:
+    """Show control and format characters (ESC, BEL, bidi overrides...) as visible escapes so stored
+    ticket text or model output can't drive the terminal. Newlines and tabs are kept."""
+    return "".join(
+        ch if ch in "\n\t" or unicodedata.category(ch) not in ("Cc", "Cf")
+        else (f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
+        for ch in text)
 
 
 def _connect(settings: Settings):
@@ -48,7 +58,7 @@ def render_list(rows: list[dict]) -> str:
     if not rows:
         return "no LLM calls found"
     table = [list(LIST_COLS)] + [
-        [("" if r[c] is None else f"{r[c]:.4f}" if c == "cost_usd" else str(r[c])) for c in LIST_COLS]
+        [("" if r[c] is None else f"{r[c]:.4f}" if c == "cost_usd" else _safe(str(r[c]))) for c in LIST_COLS]
         for r in rows]
     widths = [max(len(row[i]) for row in table) for i in range(len(LIST_COLS))]
     return "\n".join("  ".join(v.ljust(widths[i]) for i, v in enumerate(row)).rstrip() for row in table)
@@ -79,7 +89,7 @@ def render_call(r: dict) -> str:
             content = json.dumps(content, indent=2, ensure_ascii=False)
         out += ["", f"=== input message {i}/{len(messages)} ({m.get('type')})", content]
     out += ["", "=== output", _pretty(r["output_json"])]
-    return "\n".join(out)
+    return _safe("\n".join(out))
 
 
 def main(argv: list[str] | None = None, settings: Settings | None = None) -> int:
