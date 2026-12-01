@@ -254,3 +254,10 @@ def test_rejected_queue_item_requeued_on_resume(keyed, monkeypatch, capsys):
     monkeypatch.setattr(C, "classify", classify)
     cli.main(["run"], settings=keyed)
     assert runs == ["category"] and "make approve-classify" in capsys.readouterr().out
+
+
+def test_cost_cap_reads_env(monkeypatch):
+    from agents.core import graph, llm
+    monkeypatch.setenv("AGENT_COST_CAP_USD", "2.5")
+    assert llm.cost_cap() == 2.5
+    assert not hasattr(graph, "_cap")

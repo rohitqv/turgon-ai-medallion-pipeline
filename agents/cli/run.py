@@ -19,7 +19,8 @@ from pathlib import Path
 
 from agents.silver import classify as classify_agent
 from agents.core import state_db
-from agents.core.graph import _cap, run_agent
+from agents.core.graph import run_agent
+from agents.core.llm import cost_cap
 from agents.core.registry import AGENT_SPECS
 from pipeline.common.settings import Settings, get_settings
 from pipeline.common.spark import LazySpark
@@ -37,7 +38,7 @@ class Stop(Exception):
 
 def _llm(conn):
     from agents.core.llm import LLM
-    return LLM("cheap", conn, cost_cap_usd=_cap())
+    return LLM("cheap", conn, cost_cap_usd=cost_cap())
 
 
 def _drift_for(settings: Settings, path: Path):
@@ -144,7 +145,7 @@ def _safe_error(e: Exception) -> str:
     if isinstance(e, MissingApiKey):
         return MISSING_KEY
     if isinstance(e, CostCapExceeded):
-        return f"error: CostCapExceeded: run cost reached the cap of {_cap():.2f} USD (AGENT_COST_CAP_USD)"
+        return f"error: CostCapExceeded: run cost reached the cap of {cost_cap():.2f} USD (AGENT_COST_CAP_USD)"
     if isinstance(e, LLMCallFailed):
         return f"error: LLMCallFailed: {hint}"
     if isinstance(e, ContractError):

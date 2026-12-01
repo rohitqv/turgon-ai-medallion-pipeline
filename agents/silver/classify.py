@@ -35,7 +35,7 @@ from pydantic import BaseModel
 from pyspark.sql import functions as F
 
 from agents.core import state_db
-from agents.core.graph import _cap
+from agents.core.llm import cost_cap
 from agents.evidence.profiler import VIEW, masked_bronze, resolve_pii
 from agents.core.render import load_prompt, render
 from pipeline.silver.contracts import SchemaContract, load_contract
@@ -557,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     conn = state_db.connect(settings.agent_db)
     if args.cmd in ("taxonomy", "run"):
-        llm = LLM("cheap", conn, cost_cap_usd=_cap())
+        llm = LLM("cheap", conn, cost_cap_usd=cost_cap())
         spark = LazySpark(settings, "classify_agent")
         if args.cmd == "taxonomy":
             print(propose_taxonomy(spark, llm, conn, settings))

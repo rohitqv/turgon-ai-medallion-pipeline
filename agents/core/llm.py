@@ -23,6 +23,11 @@ log = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "llm.yml"
+
+
+def cost_cap() -> float:
+    """Per-run LLM budget in USD (`AGENT_COST_CAP_USD`, default 1.0)."""
+    return float(os.environ.get("AGENT_COST_CAP_USD", "1.0"))
 TIMEOUT_ERRORS = (openai.APITimeoutError, httpx.TimeoutException, TimeoutError)
 MAX_ATTEMPTS = 2
 

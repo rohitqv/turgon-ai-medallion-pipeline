@@ -1,4 +1,5 @@
 """Pins the medallion folder layout; fails if any old module or path reference survives."""
+import ast
 import importlib
 import re
 from pathlib import Path
@@ -110,3 +111,44 @@ def test_prompts_dir_unchanged():
 
 def test_no_modules_left_at_agents_top_level():
     assert sorted(p.name for p in (ROOT / "agents").glob("*.py")) == ["__init__.py"]
+
+
+# package -> agents.* packages it may import, pipeline.* packages it may import (None = any)
+BOUNDARIES = {
+    "core": ({"core"}, {"common"}),
+    "evidence": ({"core", "evidence"}, {"common", "silver", "bronze"}),
+    "silver": ({"core", "evidence", "silver"}, None),
+    "gold": ({"core", "evidence", "gold"}, None),
+    "cli": (None, None),
+}
+
+
+def _imports(path):
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Import):
+            yield from (a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            yield node.module
+
+
+@pytest.mark.parametrize("pkg", sorted(BOUNDARIES))
+def test_agent_import_boundaries(pkg):
+    allowed_agents, allowed_pipeline = BOUNDARIES[pkg]
+    bad = []
+    for f in sorted((ROOT / "agents" / pkg).rglob("*.py")):
+        for mod in _imports(f):
+            top, _, rest = mod.partition(".")
+            sub = rest.split(".")[0]
+            if top == "agents" and allowed_agents is not None and sub not in allowed_agents:
+                bad.append(f"{f.relative_to(ROOT)}: {mod}")
+            if top == "pipeline" and allowed_pipeline is not None and sub not in allowed_pipeline:
+                bad.append(f"{f.relative_to(ROOT)}: {mod}")
+    assert bad == []
+
+
+def test_registrations_load_from_new_paths(monkeypatch):
+    from agents.cli.approve import _load_registrations
+    from agents.core.registry import AGENT_SPECS
+    monkeypatch.delenv("AGENT_MODULES", raising=False)
+    _load_registrations()
+    assert {"schema", "dq", "gold"} <= set(AGENT_SPECS)
