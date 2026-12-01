@@ -1,31 +1,198 @@
 # turgon-ai-medallion-pipeline
 Agentic Accelerated Data Pipeline
 
-## Pipeline layout
+A bronze → silver → gold pipeline for facilities maintenance tickets: 10,280 messy CSV rows with mixed date formats, free-text categories, sentinel values and duplicate claims. The pipeline itself is plain, deterministic code driven by config. LLM agents only *propose* that config (schema contract, data-quality rules, label mappings, gold models). A human approves each proposal before it reaches the pipeline.
 
-Each folder under `pipeline/` is named after the layer its code writes to.
+## How to run
 
-```
-pipeline/
-  common/         settings, Spark session, run metadata, lineage trace
-  bronze/         raw CSV -> bronze.tickets (Delta, all STRING + lineage columns)
-  silver/         bronze -> silver.tickets in Postgres via config-driven Spark rules (+ quarantine)
-  gold_dbt/       dbt-postgres project: silver -> gold.* in Postgres (dimensions, facts and marts)
-  orchestration/  runs bronze -> silver -> gold -> alerts; starts dbt in-process
+You need Docker (Docker Desktop on macOS: keep the repo under a folder Docker can share, such as `/Users/...`). From a fresh clone:
+
+```bash
+docker compose up --build --exit-code-from app
 ```
 
-**Storage:** bronze and run metadata (`meta.*`) live in Delta; silver and gold live in Postgres, and so does LLM-agent state (proposals, call log, cache, LangGraph checkpoints) in the `agent` schema. dbt also runs standalone: `make dbt` (default `build`; `make dbt cmd="test --select fct_tickets"` for another command), which is `docker compose run --rm app dbt build --project-dir pipeline/gold_dbt --profiles-dir pipeline/gold_dbt`. That plain `dbt ...` command works inside the app container only: Postgres is reachable as host `postgres` on the compose network (no port is published), and `profiles.yml` reads the `PG_*` settings from `.env` (or `DBT_PG_*`, which take precedence).
+That one command builds the image, starts Postgres, creates the database roles and schemas, and runs bronze → silver → gold → alerts. It ends with `Run summary: bronze=10280 silver=10256 quarantined=24`. No `.env` and no API key are needed to run the pipeline: the defaults in `.env.example` are built in.
 
-**Upgrading from SQLite agent state:** agent state used to live in `state/agents.db`. After pulling this change, run once:
+Day-to-day commands:
+
+| Command | What it does |
+|---|---|
+| `make run` | Re-run the whole pipeline (idempotent: an already-ingested file is skipped) |
+| `make test` | Full test suite, about 7 minutes. Run `make dev-up` once first for faster repeat runs |
+| `make dbt cmd="test --select fct_tickets"` | Run dbt on its own against the same Postgres |
+| `make agent name=dq` | Run one agent (`schema`, `dq`, `classify`, `gold`); needs `OPENAI_API_KEY` in `.env` |
+| `make review` / `make approve id=…` / `make reject id=… reason="…"` | List, approve or reject agent proposals. Approve and reject need `APPROVER` in `.env` or `--by` |
+| `make agent-report` | LLM cost, token and acceptance totals per agent |
+| `make drift-demo` | Run the drift check on a sample file with schema drift, then the schema agent in drift mode |
+
+To use the agents, `cp .env.example .env` and set `OPENAI_API_KEY` (and `APPROVER`, the name recorded on approvals).
+
+**Don't start with `make agents`.** It runs the agents in sequence and skips only those whose latest proposal is approved in *this machine's* agent database. On a fresh machine that database is empty, so it would pay to re-propose configs that are already approved and committed. The pipeline never needs the agents; run one on purpose with `make agent name=…`.
+
+## Architecture
+
+```
+                         data/raw/raw_tickets.csv
+                                    │
+  ┌──────────────────────── Spark (local) ────────────────────────────┐
+  │                                 ▼                                 │
+  │  BRONZE   pipeline/bronze   bronze.tickets (Delta)                │
+  │           all STRING + lineage cols; sha256 per file, idempotent  │
+  │                                 │                                 │
+  │  SILVER   pipeline/silver   parse/cast ◄── config/silver_schema.yml
+  │           rules + quarantine         ◄── config/silver_rules.yml  │
+  │           enrichment joins           ◄── config/seeds/*.csv       │
+  │           circuit breaker, row-conservation check                 │
+  └─────────────────────────────────┼─────────────────────────────────┘
+                                    │ JDBC to staging tables, swapped
+                                    ▼ in atomically (one transaction)
+  ┌──────────────────────────── Postgres ─────────────────────────────┐
+  │  silver.tickets, silver.tickets_quarantine      (role: pipeline)  │
+  │        │                                                          │
+  │        ▼  dbt-postgres (pipeline/gold_dbt), standalone            │
+  │  GOLD  gold.dim_* · fct_tickets · fct_incidents · mart_*          │
+  │                                                 (role: dbt_gold)  │
+  │  agent.*  proposals, llm_calls, llm_cache, checkpoints (role: agent)
+  └───────────────────────────────────────────────────────────────────┘
+          run metadata (meta.pipeline_runs, alerts, manifest): Delta
+
+  AGENTS (agents/, run on demand, never inside the pipeline)
+  ┌──────────────────┐   ┌────────────────────────────────────────────┐
+  │ PII-masked bronze│──►│ generate ─► validate (code) ─► AI review ─►│
+  │ profile + tools  │   │ human approve/reject (paused LangGraph run)│
+  └──────────────────┘   └──────────────────────┬─────────────────────┘
+                                                ▼ approved output
+                 config/silver_schema.yml · silver_rules.yml · seeds/*.csv
+                 pipeline/gold_dbt/models/gold/*.sql   (committed to git)
+```
+
+**Pipeline layout.** Each folder under `pipeline/` is named after the layer its code writes to: `common/` (settings, Spark session, run metadata, lineage trace), `bronze/`, `silver/`, `gold_dbt/` (the dbt project) and `orchestration/` (runs bronze → silver → gold → alerts). `agents/` is split the same way: `core/` (the shared generate → validate → review → approve graph, LLM client, state store), `evidence/` (read-only profiler and tools), `silver/` and `gold/` (the agents) and `cli/`.
+
+**Storage.** Bronze and run metadata live in Delta. Silver, gold and agent state live in Postgres. dbt runs standalone with `make dbt`, which is `docker compose run --rm app dbt build --project-dir pipeline/gold_dbt --profiles-dir pipeline/gold_dbt`. That command works inside the app container only: Postgres is reachable as host `postgres` on the compose network (no port is published), and `profiles.yml` reads the `PG_*` settings from `.env` (or `DBT_PG_*`, which take precedence).
+
+**Database roles.** `pipeline` owns silver. `dbt_gold` reads silver and owns gold. `dbt_proposal` reads gold and only the non-PII columns of `silver.tickets`, and owns `gold_proposal`, where the gold agent's LLM-written SQL is validated; it cannot write gold. `agent` owns the agent schema; no other role can read it. Bootstrap refuses to run if any of these schemas is owned by the wrong role.
+
+**Guardrails on the agents.** These are enforced in code, not in prompts:
+- Agents see a PII-masked view of bronze and a deterministic profile, never raw rows.
+- Their tools are read-only. `test_rule` and `test_cast` dry-run a proposal on the masked view and report counts.
+- Every proposal must load against the committed contract before a human sees it.
+- LLM-written gold SQL passes a static guard: one `SELECT`, and only `ref()`, `source()` and `dim_key()` as Jinja. It then runs as the `dbt_proposal` role with a 60 s statement timeout.
+- Each run has a cost cap (`AGENT_COST_CAP_USD`).
+- Nothing an agent produces reaches the pipeline without a human approval, recorded with the approver's name.
+
+## Agent assessment
+
+All numbers come from the agents' own records (`make agent-report`, the `agent.proposals` table and `evals/`), as of 2026-12-01. Total LLM spend for the whole build: **$4.24 over 186 calls**. Approval outcomes and reasons are in `proposals/<agent>/`.
+
+Every agent also runs an **AI review** step: a different model family checks the proposal against the profile and attaches risk flags. Across all agents it cost $1.40, the largest single line. Its flags were sometimes right: it marked the cost rule that would have nulled 34% of rows as high risk. They were sometimes wrong: both gold high-severity flags checked below were false positives. Treat it as a second reader that needs a human, not as a gate.
+
+### Schema agent: proposes the silver contract
+
+**What it does.** Reads the profile of the all-STRING bronze table and proposes `config/silver_schema.yml`: each column's type, semantic type, sensitivity (PII), and the date formats to parse. In drift mode it proposes a migration when a new file's columns differ.
+
+**Sample.** Input: the `created_at` profile, with values like `2024-10-24 14:32:10`, `2024-07-25T18:27:44`, `28-Feb-2024 17:03` and `02/14/2025 08:16 AM`. Output:
+
+```yaml
+- name: created_at
+  type: timestamp
+  formats: ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd",
+            "MM/dd/yyyy hh:mm a", "MM/dd/yyyy", "dd-MMM-yyyy HH:mm", "MM-dd-yyyy HH:mm:ss"]
+```
+
+**Record.**
+- 1 proposal approved. 2 runs failed before proposing anything, because bronze didn't exist yet.
+- $0.08.
+- Offline eval of the first draft alone (without its tool loop): 0.82 type accuracy, but 0% format compliance. The test tools and validator are what turned drafts into a usable contract.
+
+**Verdict.** Worth it for the format discovery: seven timestamp formats in one column is exactly the tedious, error-prone part. For typing 13 mostly obvious columns it was roughly break-even with writing the YAML by hand, once the framework existed. The drift mode is the better long-term case for it.
+
+### DQ agent: proposes silver data-quality rules
+
+**What it does.** Proposes `config/silver_rules.yml` from a fixed catalogue of rule types: key, parse, enum map, range, field order, conditional presence, reference extraction and more. Each rule gets an action (quarantine, fix or flag) and a `why`. Every rule is dry-run on the masked bronze view, and the summed quarantine rate must stay under the 5% circuit breaker.
+
+**Sample.** Input: the `cost` profile, where besides plain numbers the values include `N/A` (494 rows), `TBD` (484), `-1` (192), `error`, `-999` and `$4432.08`. Output, as approved:
+
+```yaml
+- id: parse_ticket_cost
+  type: parse_money
+  columns: [cost]
+  params: {allow_negative: false}
+  action: flag            # earlier draft: nullify, rejected
+  flag: cost_flag
+  observed: 207           # 2.0% of 10,280 rows flagged, values kept
+```
+
+**Record.**
+- 10 runs; 4 approved. The current rules file holds 17 rules.
+- Of the 6 rejected:
+  - 2 failed on API or output-format errors.
+  - 2 were smoke tests during the Postgres move that hit LLM timeouts.
+  - 2 were real rejections, and both for the same reason: the agent chose to **nullify** values a human wanted **flagged**. One was a `resolved_at` parse; the other would have nulled the cost of 34% of rows.
+- $1.24 plus review.
+- Offline eval of the first draft alone: recall 0.08 against the expected-issue list, 33% judge pass rate.
+
+**Verdict.** Useful drafting, not a time-saver on review. It found cross-column and cross-row checks (date order, status vs resolution date, duplicate claims parsed from notes). Each rule arrives with dry-run counts and the breaker arithmetic already done. But its default leans towards destroying data, and every approved version needed careful reading. The policy calls (flag or nullify, quarantine or keep) stayed human.
+
+### Classification agent: maps messy text to labels
+
+**What it does.** Three batched, cached tasks:
+- `category`: raw category text → canonical taxonomy.
+- `description`: free-text description → inferred category, urgency signal, floor and area.
+- `notes`: resolution-note templates → implied status.
+
+Results above a confidence threshold are stored automatically. The rest go to a human queue (CSV). Approved results are exported to `config/seeds/*.csv`, which silver joins. Only distinct values are sent, deduplicated and cached, so cost scales with new distinct values, not rows.
+
+**Sample.**
+
+```
+category:     "a/c" → HVAC (0.98)        "asdf" → Uncategorized (0.99)
+              "access control" → Security And Access (0.99)
+description:  "Breaker keeps tripping in server room 391. Critical — affects production systems."
+              → inferred_category=Electrical, urgency_signal=critical, location_area="server room 391"
+```
+
+**Record.**
+- 96 categories: 90 auto, 6 human.
+- 4,612 descriptions: 4,364 auto, 248 human.
+- 37 note templates.
+- $0.27 in total.
+- No accuracy figure: the eval's labelled set (`evals/fixtures/classify/golden.csv`) was never filled in, so quality rests on spot checks and the human queue.
+
+**Verdict.** The clearest win. Mapping 4,612 free-text descriptions by hand isn't something anyone would have done, and it cost 27 cents. The caveat is real, though: without a labelled set, nobody has measured how often the auto-approved 95% is wrong.
+
+### Gold agent: proposes dbt models
+
+**What it does.** Reads the silver contract, the gold interface and `config/domain.md`, and proposes new marts as dbt SQL plus `schema.yml` tests. The SQL guard checks them, `dbt build` runs them as `dbt_proposal` in a sandbox schema, and the AI review checks them before a human approves. Approval copies the models into `pipeline/gold_dbt/models/gold/` and never overwrites existing ones.
+
+**Sample.** Input: the silver columns, including the DQ agent's `claimed_duplicate_of` and `duplicate_claim_tier`, and the rule in `config/domain.md`: "'Duplicate of ticket #N' notes are unproven claims. Report them as a claimed-duplicate rate; never drop the tickets." Output: `mart_duplicate_claim_review_queue` (823 rows). It has one row per claiming ticket with a `claim_review_state` (`target_not_found`, `self_reference`, `target_opened_later`, `check_opening_dates`, `already_linked`, `separate_incidents_review`) and per-building coverage, plus `not_null`, `unique` and `relationships` tests.
+
+**Record.**
+- 5 runs; 3 approved, adding 5 marts.
+- 2 were rejected as obsolete when gold moved from Spark to Postgres.
+- $1.24 plus review.
+- The AI review raised a high-severity flag on each of the last two approved proposals, and both were false positives when checked against the SQL. One claimed `cost` was text when it is `double precision`. The other flagged a NULL month that is the model's deliberate "undated" bucket.
+- No offline eval (no gold fixtures).
+
+**Verdict.** Good scaffolding: complete marts with grain, coverage columns, tests and documented screening logic, which is the boring 70%. Every model still had to be read line by line, because metric definitions and grain are where the judgment is. For a domain I already understood, the saving was modest.
+
+## What changes at 100x scale
+
+At 1M+ rows a day with incremental loads, most of the current design is shaped for a full rebuild of a 10K-row file:
+
+- **Loads become incremental end to end.** Bronze already skips files it has seen; partition it by ingest date and discover new files incrementally instead of listing a folder. Silver today rebuilds the whole table and swaps it in atomically. At scale, process only the new batch and `MERGE` into silver by `ticket_id`, with late updates handled as upserts. Gold models move from `materialized: table` to dbt incremental models, partitioned by month.
+- **Postgres stops being the warehouse.** It's fine for 10K rows and for serving. At 100x, keep silver and gold in the lakehouse (Delta or Iceberg) and run dbt against the engine that holds them, with Postgres left as a serving layer at most. Spark moves from local mode to a cluster.
+- **Cross-row rules need state.** Duplicate detection, duplicate-claim matching and key uniqueness currently see the whole table. With batches they need a persistent key index and window-bounded checks, or they silently miss pairs that cross batches.
+- **Quarantine and the circuit breaker work per batch.** The 5% breaker should trip on a bad batch, not on history. Quarantined rows need a replay path once a rule is fixed.
+- **Seeds become tables.** The classification results are committed CSVs (4,612 description rows already). They become tables keyed by hash, and only new distinct values are sent to the LLM. Cost already scales with distinct values, not rows, so this part scales well.
+- **Agents move off the load path.** They run on drift or on a schedule over a sampled, incrementally maintained profile, not per load. Approvals go through pull requests rather than a CLI. The per-run cost cap and the human gate stay.
+- **Orchestration.** The plain-Python `run_pipeline` becomes an Airflow or Dagster job with retries, backfills, freshness SLAs and alerts routed to on-call, instead of a summary printed at the end of a run.
+
+## Upgrading an existing checkout from SQLite agent state
+
+Agent state used to live in `state/agents.db`. If your checkout has that file, after pulling run once:
 
 1. `docker compose --profile dev build` (plain `docker compose build` skips the profile-gated dev service)
 2. `make db-init`
-3. `make migrate-agent-state`
+3. `make migrate-agent-state`, before running any agent on the new code.
 
-Run `make migrate-agent-state` BEFORE running any agent on the new code: if agents already wrote rows to the `agent` schema, the migration refuses ("target tables already have rows") and the SQLite history stays only in `state/agents.db` (kept as a backup).
-
-The migration copies the SQLite data into the `agent` schema and refuses to run if any proposal is still `proposed` or `needs_human` (decide them first with `make approve`/`make reject`, or pass `abandon=1` to mark them rejected), or if the `agent` tables already have rows. `state/agents.db` is opened read-only and kept as a backup; delete it once you are satisfied.
-
-**Database roles:** `pipeline` owns silver; `dbt_gold` reads silver and owns gold; `dbt_proposal` reads gold and only the non-PII columns of `silver.tickets` (column grants re-applied on every silver swap; nothing in quarantine) and owns `gold_proposal` (it cannot write gold); the gold agent uses it to validate proposals.
-
-Run the whole pipeline with `make run`, and the tests with `make test`.
+If agents have already written rows to the `agent` schema, the migration refuses ("target tables already have rows"), and the SQLite history stays only in `state/agents.db`. The migration also refuses while any proposal is still `proposed` or `needs_human`. Decide those first with `make approve`/`make reject`, or pass `abandon=1` to mark them rejected. `state/agents.db` is opened read-only and kept as a backup; delete it once you're satisfied. A fresh clone has no `state/agents.db` and skips this section.
