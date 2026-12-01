@@ -1,0 +1,63 @@
+version: 2
+models:
+- name: mart_active_incident_dispatch_queue
+  description: Active incident roots for dispatch or data review, with elapsed-time
+    target screening and building-level coverage. Timing and workflow flags can suppress
+    the dispatch clock without removing an active incident from the queue.
+  columns:
+  - name: incident_id
+    tests:
+    - unique
+    - not_null
+    - relationships:
+        to: ref('fct_incidents')
+        field: incident_id
+  - name: building_key
+    tests:
+    - relationships:
+        to: ref('dim_building')
+        field: building_key
+  - name: category_key
+    tests:
+    - relationships:
+        to: ref('dim_category')
+        field: category_key
+  - name: dispatch_state
+    tests:
+    - not_null
+    - accepted_values:
+        values:
+        - check_workflow_dates
+        - check_opened_at
+        - check_target
+        - at_or_past_target
+        - before_target
+  - name: building_dispatch_clock_coverage_pct
+    tests:
+    - not_null
+- name: mart_ticket_cost_reconciliation_queue
+  description: Ticket-level cost exceptions for month-end follow-up. Cost flags route
+    tickets to review, while unusable creation timestamps stay in an undated cohort.
+    Coverage uses all tickets before the exception filter.
+  columns:
+  - name: ticket_id
+    tests:
+    - unique
+    - not_null
+    - relationships:
+        to: ref('fct_tickets')
+        field: ticket_id
+  - name: cost_review_reason
+    tests:
+    - not_null
+    - accepted_values:
+        values:
+        - flagged_cost
+        - missing_cost
+        - invalid_cost
+  - name: cohort_cost_coverage_pct
+    tests:
+    - not_null
+  - name: site_category_opened_date_coverage_pct
+    tests:
+    - not_null
