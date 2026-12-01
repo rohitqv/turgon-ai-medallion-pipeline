@@ -8,4 +8,4 @@ select
 from v
 left join {{ ref('vendor_type') }} t on lower(trim(t.vendor)) = lower(trim(v.assigned_to))
 union
-select {{ dim_key("cast(null as string)", 'Unassigned') }}, 'Unassigned', 'unknown'
+select {{ dim_key("cast(null as text)", 'Unassigned') }}, 'Unassigned', 'unknown'

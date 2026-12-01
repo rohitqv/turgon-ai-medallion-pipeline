@@ -2,15 +2,18 @@ import dataclasses
 import json
 import shutil
 
+import psycopg2
 import pytest
 import yaml
 
 from agents import gold_agent as G
+from agents import gold_sql_guard as GG
 from agents.registry import AGENT_SPECS
 from agents.render import load_prompt, prompt_tokens, render
+from gold_fixture import write_fixture_silver
+from pipeline.common.db import connect, list_tables
 from pipeline.silver.contracts import ColumnSpec, SchemaContract, save_contract
 from snapshot import assert_snapshot
-from test_gold import ROWS, SILVER_SCHEMA
 
 
 def col(name, type_="string", sem="identifier", **kw):
@@ -188,6 +191,34 @@ ATTACKS = {
     "func_input_file_name": "select input_file_name() as f from " + S,
     "subst_sql": "select '${env:OPENAI_API_KEY}' as k from " + S,
     "subst_comment": "-- ${env:OPENAI_API_KEY}\nselect status from " + S,
+    # Spark-only syntax and built-ins are rejected on the Postgres guard
+    "lateral_view": "select x from " + S + " lateral view explode(array(1)) t as x",
+    "explode": "select explode(array(1)) as x from " + S,
+    "nvl": "select nvl(status, 'x') as s from " + S,
+    # parser differential: anything Postgres could lex differently from the guard
+    "dollar_quote": "select $$x$$ as s from " + S,
+    "dollar_tag_quote": "select $q$x$q$ as s from " + S,
+    "dollar_hides_code": "select $$ ' $$ as s, pg_read_file('/etc/passwd') as t from " + S,
+    "escape_string_upper": "select E'x' as s from " + S,
+    "escape_string_lower": "select e'x' as s from " + S,
+    "escape_string_after_literal": "select 'a'e'\\'' as s from " + S,
+    "backslash_in_literal": "select 'a\\' as s from " + S,
+    "nested_comment": "select status /* /* */ , pg_read_file('/x') */ from " + S,
+    "unicode_escape_string": "select U&'\\0041' as s from " + S,
+    "unicode_escape_uescape": "select U&'!0041' uescape '!' as s from " + S,
+    "carriage_return_comment": "select status -- c\r, pg_read_file('/x') as f\nfrom " + S,
+    "nonascii_whitespace": "select status\u00a0from " + S,
+    "quoted_function_name": "select \"lower\"(status) as s from " + S,
+    "cast_regclass": "select cast(status as regclass) as s from " + S,
+    "cast_xml": "select status::xml as s from " + S,
+    "for_update": "select status from " + S + " for update",
+    "select_into": "select status into evil from " + S,
+    "keyword_call_format": "select format('%s', status) as f from " + S,
+    "comment_before_paren": "select pg_read_file /* c */ ('/x') as f from " + S,
+    # Postgres B''/X'' strings have no '' escape: the guard and Postgres would split this differently
+    "bit_string_no_double_quote": "select B'1'' , pg_read_file(''/x'') as f, ''' as z from " + S,
+    # Postgres reads `/*/` inside a comment as a nested opener
+    "slash_star_slash_nests": "select status /* a /*/ , pg_read_file('/x') /* */ */ from " + S,
 }
 
 
@@ -207,9 +238,164 @@ def test_valid_shapes_pass_guard():
         "select status from " + S + " union all select status from " + S,
         "select -- a comment\n 'update' as u, round(avg(cost), 2) as c, date_trunc('month', created_at) as m from " + S + " group by 1, 3",
         "select sum(case when sla_hours > 1 then 1 else 0 end) over (partition by status) as w from " + S,
+        "select status from " + S + " t where exists (select 1 from " + S + " u where u.status = t.status)",
+        "select status, sum(cost) as c from " + S + " group by grouping sets ((status), ())",
+        "select string_agg(distinct status, ', ' order by status) as s, "
+        "mode() within group (order by status) as m from " + S,
     ]
     for sql in ok:
         assert G.static_errors(prop(model(sql=sql)), CONTRACT) == [], sql
+
+
+PG_OK = [
+    "percentile_disc(0.5) within group (order by sla_hours)",
+    "count(*) filter (where status = 'Open')",
+    "extract(epoch from (resolved_at - created_at)) / 3600.0",
+    "to_char(created_at, 'YYYY-MM')",
+    "date_trunc('month', created_at)",
+    "cast(sla_hours as double precision)",
+    "sla_hours::numeric",
+    "{{ dim_key('building') }}",
+]
+
+
+@pytest.mark.parametrize("expr", PG_OK)
+def test_guard_accepts_postgres_idioms(expr):
+    sql = f"select {expr} as v from {S}"
+    assert GG.sql_errors("m", sql, G.pii_names(CONTRACT)) == [], sql
+
+
+PG_SERVER = ["pg_read_file('/etc/passwd')", "pg_ls_dir('.')", "lo_import('/x')", "dblink('h','q')",
+             "set_config('a','b',false)", "current_setting('a')", "query_to_xml('select 1',true,true,'')",
+             "generate_series(1,3)", "pg_sleep(1)"]
+
+
+@pytest.mark.parametrize("expr", PG_SERVER)
+def test_guard_rejects_pg_server_functions(expr):
+    errs = GG.sql_errors("m", f"select {expr} as v from {S}", [])
+    assert any("is not allowed" in e for e in errs), (expr, errs)
+
+
+@pytest.mark.parametrize("name", ["pg_read_file", "query_to_xml", "query_to_xml_and_xmlschema", "current_setting",
+                                  "set_config", "dblink_exec", "lo_export"])
+def test_denied_names_rejected_even_if_allow_listed(monkeypatch, name):
+    monkeypatch.setattr(GG, "GOLD_FUNCS", GG.GOLD_FUNCS | {name})
+    errs = GG.sql_errors("m", f"select {name}('x') as v from {S}", [])
+    assert any("is not allowed" in e for e in errs), errs
+
+
+WHOLE_ROW = ["{r} as x", "cast({r} as text) as x", "concat({r}) as x", "string_agg({r}::text, ',') as x",
+             "row_to_json({r}) as x", "to_jsonb({r}) as x", "concat({r}.*) as x", "({r}).submitted_by as x",
+             "({r}).status as x", "{r}.* ", "{r}.row_to_json as x", "{r}.to_jsonb as x", "{r}.concat as x"]
+
+
+@pytest.mark.parametrize("expr", WHOLE_ROW)
+@pytest.mark.parametrize("shape", ["alias", "cte", "bare_source"])
+def test_guard_rejects_whole_row_references(expr, shape):
+    if shape == "alias":
+        sql = f"select {expr.format(r='t')} from {S} t"
+    elif shape == "cte":
+        sql = f"with q as (select status, cost from {S}) select {expr.format(r='q')} from q"
+    else:  # dbt renders the source as "db"."silver"."tickets": its row is named `tickets`
+        sql = f"select {expr.format(r='tickets')} from {S}"
+    assert GG.sql_errors("m", sql, []), sql
+
+
+@pytest.mark.parametrize("name", ["row_to_json", "to_json", "to_jsonb", "json_build_object", "jsonb_build_object",
+                                  "row", "hstore"])
+def test_row_serialisers_denied_even_if_allow_listed(monkeypatch, name):
+    assert name not in GG.GOLD_FUNCS
+    monkeypatch.setattr(GG, "GOLD_FUNCS", GG.GOLD_FUNCS | {name})
+    assert any("is not allowed" in e for e in GG.sql_errors("m", f"select {name}(status) as v from {S}", [])), name
+
+
+ATTR_AGG = [  # Postgres reads `t.f` as `f(t)`, aggregates included: the whole row (PII too) as one value
+    f"select t.jsonb_agg as x from {S} t",
+    f"select t.json_agg as x from {S} t",
+    f"select t.json_agg_strict as x from {S} t",
+    f"select tickets.jsonb_agg from {S}",
+    f"select site, t.jsonb_agg as x from {S} t group by site",
+    f"select t.jsonb_agg_strict as x from {S} t",
+    f"select t.any_value as x from {S} t",  # PG16 any_value(anyelement) returns the row itself
+    f"select t.record_send as x from {S} t",  # binary row
+    f"select t.xmlagg as x from {S} t",
+    f"select t.array_to_json as x from {S} t",
+    f"with q as (select status, cost from {S}) select q.jsonb_agg as x from q",
+]
+
+
+@pytest.mark.parametrize("sql", ATTR_AGG)
+def test_guard_rejects_attribute_notation_aggregates(sql):
+    errs = GG.sql_errors("m", sql, G.pii_names(CONTRACT))
+    assert any("attribute-notation" in e for e in errs), (sql, errs)
+
+
+def test_guard_accepts_qualified_real_column():
+    assert GG.sql_errors("m", f"select t.status from {S} t", G.pii_names(CONTRACT)) == []
+
+
+def test_whole_row_check_does_not_reject_plain_columns():
+    for sql in (f"select status, t.cost, lower(building) as building from {S} t",
+                f"with q as (select status from {S}) select q.status, count(*) as n from q group by q.status"):
+        assert GG.sql_errors("m", sql, []) == [], sql
+
+
+LONG_A, LONG_B = "r" * 63 + "a", "r" * 63 + "b"  # Postgres truncates both to the same 63-byte name
+
+
+@pytest.mark.parametrize("sql", [
+    f"select {LONG_A}::text as row_text from {S} {LONG_B}",
+    f"with {LONG_B} as (select status, cost from {S}) select {LONG_A}::text as row_text from {LONG_B}",
+    f'select "{LONG_A}"::text as row_text from {S} "{LONG_B}"',
+    "select status as \"" + "é" * 32 + "\" from " + S,  # 32 two-byte characters = 64 bytes
+])
+def test_guard_rejects_identifiers_over_63_bytes(sql):
+    errs = G.static_errors(prop(model(sql=sql)), CONTRACT)
+    assert any("identifier longer than 63 bytes is not allowed" in e for e in errs), errs
+
+
+def test_guard_accepts_63_byte_identifier():
+    name = "r" * 63
+    assert GG.sql_errors("m", f"select {name}.status as {name} from {S} {name}", []) == []
+
+
+def test_guard_rejects_pg_catalog_and_public():
+    for sql in ("select relname from pg_catalog.pg_class", "select a from public.t",
+                'select a from "public"."t"', "select a from gold_proposal.t", "select a from pg_temp.t"):
+        assert GG.sql_errors("m", sql, []), sql
+
+
+def test_guard_rejects_spark_only_functions():
+    for expr in ("percentile_approx(sla_hours, 0.5)", "count_if(status = 'Open')", "nvl(status, 'x')"):
+        errs = GG.sql_errors("m", f"select {expr} as v from {S}", [])
+        assert any("is not allowed" in e for e in errs), (expr, errs)
+
+
+@pytest.mark.parametrize("sql", [
+    "select $$x$$ as s from " + S,
+    "select $tag$x$tag$ as s from " + S,
+])
+def test_guard_rejects_dollar_quoted_strings(sql):
+    assert any("$" in e for e in GG.sql_errors("m", sql, [])), sql
+
+
+@pytest.mark.parametrize("sql", ["select E'x' as s from " + S, "select e'x' as s from " + S])
+def test_guard_rejects_escape_strings(sql):
+    assert any("escape string" in e for e in GG.sql_errors("m", sql, [])), sql
+
+
+def test_guard_rejects_backslash_in_string_literal():
+    assert any("backslash" in e for e in GG.sql_errors("m", "select 'a\\b' as s from " + S, []))
+
+
+def test_guard_rejects_nested_block_comments():
+    errs = GG.sql_errors("m", "select status /* /* */ */ from " + S, [])
+    assert any("nested" in e for e in errs), errs
+
+
+def test_guard_allows_plain_literals_and_comments():
+    sql = ("-- note: it's fine\nselect 'it''s' as a, '$5' is null as b, /* c */ status as \"Status Label\" from " + S)
+    assert GG.sql_errors("m", sql, []) == [], sql
 
 
 def test_existing_gold_models_pass_the_guard():
@@ -332,46 +518,12 @@ def test_unexpected_guard_exception_becomes_value_free_error(monkeypatch):
 
 def test_substitution_toggle_shares_one_lock():
     import agents.tools as T
-    import pipeline.orchestration.dbt_runner as PG
     import pipeline.common.spark as PS
-    assert T.no_variable_substitution is PS.no_variable_substitution is PG.no_variable_substitution
+    assert T.no_variable_substitution is PS.no_variable_substitution
 
 
 def test_description_substitution_rejected():
     assert any("description" in e for e in G.static_errors(prop(model(description="${env:K}")), CONTRACT))
-
-
-def test_run_dbt_disables_spark_variable_substitution_and_restores(spark, cfg_settings, monkeypatch):
-    import pipeline.orchestration.dbt_runner as PG
-    seen = {}
-
-    class FakeRunner:
-        def invoke(self, args):
-            seen["during"] = spark.conf.get("spark.sql.variable.substitute")
-            raise RuntimeError("stop")
-
-    monkeypatch.setattr(PG, "dbtRunner", FakeRunner)
-    spark.conf.set("spark.sql.variable.substitute", "true")
-    with pytest.raises(RuntimeError):
-        PG.run_dbt(spark, cfg_settings, ["build"])
-    assert seen["during"] == "false"
-    assert spark.conf.get("spark.sql.variable.substitute") == "true"
-
-
-def test_agent_validation_runs_dbt_with_substitution_off(spark, silver, cfg_settings, monkeypatch):
-    import pipeline.orchestration.dbt_runner as PG
-    seen = {}
-    real = PG.dbtRunner
-
-    class Spy:
-        def invoke(self, args):
-            seen["during"] = spark.conf.get("spark.sql.variable.substitute")
-            return real().invoke(args)
-
-    monkeypatch.setattr(PG, "dbtRunner", Spy)
-    G.gold_spec(cfg_settings).validate(prop())
-    assert seen["during"] == "false"
-    assert spark.conf.get("spark.sql.variable.substitute") == "true"
 
 
 def test_description_with_jinja_rejected():
@@ -384,23 +536,27 @@ def test_yaml_description_with_jinja_rejected():
     assert any(e.startswith("schema_yml") for e in G.static_errors(prop(schema_yml=yml), CONTRACT))
 
 
-def test_built_output_columns_checked_for_pii(spark, silver, cfg_settings):
-    spark.sql("DROP TABLE IF EXISTS silver.tickets_pii_probe")
+def test_built_output_columns_checked_for_pii(silver, cfg_settings):
     sneaky = model("mart_sneaky", "select status as Requester_Name2 from " + S)  # passes static checks
     # a PII-named OUTPUT column slipping past the static layer is caught after the build
     assert G._output_pii(["ticket_id", "SUBMITTED_BY"], G.pii_names(CONTRACT)) == ["SUBMITTED_BY"]
     assert G._output_pii(["ticket_id"], G.pii_names(CONTRACT)) == []
     assert G.static_errors(prop(sneaky), CONTRACT) == []
+    pii = G.pii_names(CONTRACT) + ["requester_name2"]  # pretend the contract named it: Postgres folds case
+    errs = G._dbt_errors(prop(sneaky), cfg_settings, {"mart_sneaky": "mart_sneaky"}, pii)
+    assert any("mart_sneaky" in e and "PII" in e for e in errs), errs
+    assert list_tables(cfg_settings, "gold_proposal") == []
 
 
-def test_proposals_not_built_by_a_plain_dbt_build(spark, silver, cfg_settings):
+def test_proposals_not_built_by_a_plain_dbt_build(silver, cfg_settings):
     from pipeline.orchestration.dbt_runner import run_dbt
     ws = cfg_settings.dbt_dir / "models" / "proposals"
     ws.mkdir(parents=True, exist_ok=True)
     try:
         (ws / "leftover_probe.sql").write_text("select status from " + S)
-        run_dbt(spark, cfg_settings, ["build", "--select", "leftover_probe"])
-        assert not spark.catalog.tableExists("gold_proposal.leftover_probe")
+        run_dbt(cfg_settings, ["build", "--select", "leftover_probe"])
+        assert "leftover_probe" not in list_tables(cfg_settings, "gold_proposal")
+        assert "leftover_probe" not in list_tables(cfg_settings, "gold")
     finally:
         shutil.rmtree(ws, ignore_errors=True)
 
@@ -435,23 +591,65 @@ def test_errors_are_value_free(spec):
 # ---- dbt build on fixture silver ----
 
 @pytest.fixture(scope="module")
-def silver(spark):
-    df = spark.createDataFrame([[r.get(f.name) for f in SILVER_SCHEMA] for r in ROWS], SILVER_SCHEMA)
-    spark.sql("DROP TABLE IF EXISTS silver.tickets")
-    df.write.format("delta").saveAsTable("silver.tickets")
+def silver(spark, settings):
+    write_fixture_silver(spark, settings)
 
 
-def test_validator_runs_dbt_build(spark, silver, cfg_settings, spec):
+def test_validator_runs_dbt_build(silver, cfg_settings, spec):
     yml = ("version: 2\nmodels:\n  - name: mart_status_counts\n    columns:\n      - name: status\n"
            "        tests: [not_null]\n")
     second = model("mart_status_top", "select status from {{ ref('mart_status_counts') }} order by n desc limit 1")
     assert spec.validate(prop(model(), second, schema_yml=yml)) == []
     proposals = cfg_settings.dbt_dir / "models" / "proposals"
     assert not proposals.exists()
-    assert spark.catalog.tableExists("gold_proposal.mart_status_counts") is False  # trial tables dropped
+    assert list_tables(cfg_settings, "gold_proposal") == []  # trial tables dropped
 
 
-def test_failed_dbt_build_is_value_free_error_and_cleans_up(spark, silver, cfg_settings, spec):
+def test_validate_proposal_takes_no_spark(silver, cfg_settings):
+    assert G.validate_proposal(prop(), cfg_settings) == []
+
+
+def test_validation_leaves_no_proposal_tables(silver, cfg_settings):
+    bad = model("bad_model", "select no_such_col_xyz from {{ source('silver','tickets') }}")
+    for p, ok in ((prop(), True), (prop(model(), bad), False)):
+        errs = G.validate_proposal(p, cfg_settings)
+        assert (errs == []) is ok, errs
+        assert list_tables(cfg_settings, "gold_proposal") == []
+
+
+def test_validation_fails_closed_when_cleanup_fails(silver, cfg_settings, monkeypatch):
+    real = G.reset_schema
+    calls = []
+
+    def flaky(settings, schema):
+        calls.append(schema)
+        if len(calls) > 1:  # the cleanup after the build
+            raise RuntimeError("cleanup-secret")
+        real(settings, schema)
+    monkeypatch.setattr(G, "reset_schema", flaky)
+    errs = G.validate_proposal(prop(), cfg_settings)
+    assert errs and not any("cleanup-secret" in e for e in errs), errs
+    assert calls == ["gold_proposal", "gold_proposal"]
+    real(cfg_settings, "gold_proposal")
+
+
+def test_proposal_build_cannot_touch_gold(silver, cfg_settings):
+    yml = ("version: 2\nmodels:\n  - name: mart_status_counts\n    config:\n"
+           "      post_hook: \"drop table gold.fct_tickets\"\n")
+    errs = G.validate_proposal(prop(schema_yml=yml), cfg_settings)
+    assert any("config" in e for e in errs), errs
+    conn = connect(cfg_settings, "dbt_proposal")
+    try:
+        with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+            with conn.cursor() as cur:
+                cur.execute("create table gold.evil (a int)")
+    finally:
+        conn.rollback()
+        conn.close()
+    assert "evil" not in list_tables(cfg_settings, "gold")
+
+
+def test_failed_dbt_build_is_value_free_error_and_cleans_up(silver, cfg_settings, spec):
     bad = model("bad_model", "select no_such_col_xyz from {{ source('silver','tickets') }}")
     errs = spec.validate(prop(bad))
     assert errs and any("bad_model" in e for e in errs)
@@ -459,13 +657,13 @@ def test_failed_dbt_build_is_value_free_error_and_cleans_up(spark, silver, cfg_s
     assert not (cfg_settings.dbt_dir / "models" / "proposals").exists()
 
 
-def test_failing_dbt_test_names_the_node(spark, silver, spec):
+def test_failing_dbt_test_names_the_node(silver, spec):
     yml = ("version: 2\nmodels:\n  - name: mart_dupes\n    columns:\n      - name: status\n        tests: [unique]\n")
     errs = spec.validate(prop(model("mart_dupes", "select status from {{ source('silver','tickets') }}"), schema_yml=yml))
     assert any("unique_mart_dupes_status" in e for e in errs)
 
 
-def test_workspace_removed_even_if_dbt_raises(spark, cfg_settings, monkeypatch):
+def test_workspace_removed_even_if_dbt_raises(cfg_settings, monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("kaboom")
     monkeypatch.setattr(G, "run_dbt", boom)
@@ -566,15 +764,16 @@ def test_registered_and_context_matches_prompt(spark, silver, cfg_settings, monk
     save_contract(CONTRACT.model_copy(update={"columns": [col("ticket_id"), col("assigned_to", sensitivity="pii")]}),
                   cfg_settings.config_dir / "silver_schema.yml")  # PII column must exist in the fixture silver
     ctx = G.gold_spec(cfg_settings).build_context()
-    assert "assigned_to" not in ctx["silver_columns"] and "ticket_id: string" in ctx["silver_columns"]
+    assert "assigned_to" not in ctx["silver_columns"] and "ticket_id: text" in ctx["silver_columns"]
     assert sorted(ctx) == sorted(prompt_tokens("gold", "generate"))
     assert "profile" in ctx
     render(load_prompt("gold", "generate"), **ctx)
     spark.catalog.dropTempView("bronze_agent")
+    spark.catalog.dropTempView("silver_src")  # a lingering JDBC temp view breaks catalog.listTables(db)
 
 
 def test_prompt_snapshot():
-    ctx = {"profile": '{"row_count": 100}', "contract": "version: 1\n", "silver_columns": "status: string\n",
+    ctx = {"profile": '{"row_count": 100}', "contract": "version: 1\n", "silver_columns": "status: text\n",
            "existing_models": "dim_vendor: select 1\n", "domain": "# Domain\n",
            "output_schema": json.dumps(G.GoldProposal.model_json_schema(), indent=2)}
     assert sorted(ctx) == sorted(prompt_tokens("gold", "generate"))
@@ -585,3 +784,45 @@ def test_domain_md_has_headings_only():
     from pathlib import Path
     text = (Path(G.__file__).resolve().parents[1] / "config" / "domain.md").read_text()
     assert "## Users" in text and "## Decisions" in text
+
+
+def test_database_blocks_whole_row_proposal_even_if_guard_misses(silver, cfg_settings, monkeypatch):
+    """Defence in depth: with the static guard switched off, the F1 payload (every silver column,
+    PII included, as JSON under an innocent name) still fails, because dbt_proposal holds SELECT
+    only on the non-PII silver columns."""
+    monkeypatch.setattr(G, "sql_errors", lambda *a, **k: [])
+    seen = []
+    real = G.run_dbt
+
+    def spy(*a, **k):
+        res = real(*a, **k)
+        seen.append(res)
+        return res
+    monkeypatch.setattr(G, "run_dbt", spy)
+    sneaky = model("mart_row_dump", "select t.jsonb_agg as x from {{ source('silver','tickets') }} t")
+    assert G.static_errors(prop(sneaky), CONTRACT) == []  # the guard is really bypassed
+    errs = G.validate_proposal(prop(sneaky), cfg_settings)
+    assert any("mart_row_dump" in e for e in errs), errs
+    assert seen and not seen[-1].success
+    assert any("permission denied" in f.lower() for f in seen[-1].failures), seen[-1].failures
+    assert list_tables(cfg_settings, "gold_proposal") == []
+
+
+def test_prompt_lists_only_columns_dbt_proposal_can_read(silver, cfg_settings):
+    """The prompt must not offer silver columns outside dbt_proposal's column grants (a proposal
+    using one would only fail the build with a permission error)."""
+    def admin(stmt):
+        conn = connect(cfg_settings)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(stmt)
+            conn.commit()
+        finally:
+            conn.close()
+    admin("revoke select (urgency_signal) on silver.tickets from dbt_proposal")
+    try:
+        listed = G._silver_columns(cfg_settings, [])
+        assert "urgency_signal" not in listed and "status: text" in listed
+        assert "assigned_to" not in listed  # never granted by the fixture either
+    finally:
+        admin("grant select (urgency_signal) on silver.tickets to dbt_proposal")

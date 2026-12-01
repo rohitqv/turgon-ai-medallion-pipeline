@@ -1,4 +1,17 @@
 services:
+  postgres:
+    image: postgres:16.4
+    environment:
+      POSTGRES_USER: ${PG_ADMIN_USER:-postgres}
+      POSTGRES_PASSWORD: ${PG_ADMIN_PASSWORD:-postgres}
+      POSTGRES_DB: ${PG_DB:-warehouse}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U ${PG_ADMIN_USER:-postgres}"]
+      interval: 2s
+      retries: 30
+
   app:
     build: .
     env_file:
@@ -6,6 +19,10 @@ services:
         required: false
     environment:
       PROJECT_ROOT: /app
+      PG_HOST: postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
     volumes:
       - .:/app
     command: python -m pipeline.orchestration.run_pipeline
@@ -19,6 +36,13 @@ services:
         required: false
     environment:
       PROJECT_ROOT: /app
+      PG_HOST: postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
     volumes:
       - .:/app
     command: sleep infinity
+
+volumes:
+  pgdata:

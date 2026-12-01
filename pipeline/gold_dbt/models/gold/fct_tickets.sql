@@ -13,7 +13,7 @@ m as (
                  and date_order_flag is null
                  and created_at is not null
                  and resolved_at is not null
-            then (unix_timestamp(resolved_at) - unix_timestamp(created_at)) / 3600
+            then cast(extract(epoch from (resolved_at - created_at)) as double precision) / 3600
         end as resolution_hours
     from t
 )
@@ -23,7 +23,7 @@ select
     {{ dim_key('building') }} as building_key,
     {{ dim_key('category_canonical') }} as category_key,
     {{ dim_key('assigned_to', 'Unassigned') }} as vendor_key,
-    to_date(created_at) as created_date,
+    cast(created_at as date) as created_date,
     created_at,
     resolved_at,
     priority,

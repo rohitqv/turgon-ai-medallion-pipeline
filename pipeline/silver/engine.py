@@ -9,8 +9,11 @@ from pathlib import Path
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
+from pipeline.common.db import write_tables_atomic
 from pipeline.common.meta import ensure_meta_tables
-from pipeline.silver.contracts import Rule, RuleSet, SchemaContract
+from pipeline.common.settings import Settings
+from pipeline.silver.contracts import ContractError, Rule, RuleSet, SchemaContract
+from pipeline.silver.interface import ENGINE_COLUMNS, interface_path, load_gold_interface
 from pipeline.silver.defaults import DEFAULT_RULES_BY_SEMANTIC_TYPE, rule_targets
 from pipeline.silver.enrich import check_seeds, entity_values, join_enrichments, load_seeds
 from pipeline.silver.incidents import resolve_incidents
@@ -157,6 +160,7 @@ def build_silver(
     run_id: str,
     run_date: date,
     quarantine_fail_rate: float,
+    settings: Settings,
 ) -> SilverResult:
     bronze_t, silver_t = f"bronze.{contract.source}", f"silver.{contract.source}"
     quarantine_t = f"{silver_t}_quarantine"
@@ -230,24 +234,40 @@ def build_silver(
             f"quarantine rate {rows_q / rows_in:.3f} exceeds {quarantine_fail_rate:.3f} ({rows_q}/{rows_in})", result
         )
 
-    _write(spark, silver_df, silver_t)
-    _write(spark, q_df, quarantine_t)
-    _write_tags_and_comments(spark, contract, silver_t)
+    comments = {c.name: c.description for c in contract.columns if c.description}
+    write_tables_atomic(
+        spark, settings, "silver",
+        {contract.source: silver_df, f"{contract.source}_quarantine": q_df},
+        comments={contract.source: comments},
+        column_grants={contract.source: {"dbt_proposal": proposal_columns(
+            contract, silver_df.columns, _interface_names(settings, contract.source))}},
+    )
+    _write_tags(spark, contract, silver_t)
     return result
 
 
-def _write(spark: SparkSession, df: DataFrame, table: str) -> None:
-    df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable(table)
+def _interface_names(settings: Settings, source: str) -> set[str]:
+    """Columns gold's silver interface declares for `silver.<source>`; none if it declares none."""
+    try:
+        return {r.name for r in load_gold_interface(interface_path(settings), source)}
+    except ContractError:
+        return set()  # fail closed: no interface, no interface grants
 
 
-def _write_tags_and_comments(spark: SparkSession, contract: SchemaContract, table: str) -> None:
+def proposal_columns(contract: SchemaContract, columns: list[str], interface: set[str]) -> list[str]:
+    """Allow-list of the silver columns the gold-proposal role may read (fail closed): contract
+    columns not tagged `sensitivity: pii`, gold's declared silver interface (rule flags, enrichment)
+    minus PII, and the engine's lineage columns. Any other column (drift pass-through, undeclared
+    rule output) may hold PII and gets no grant; quarantine gets no grant at all."""
+    pii = {n.lower() for c in contract.columns if c.sensitivity == "pii" for n in [c.name, *c.aliases]}
+    allowed = {c.name for c in contract.columns} | set(interface) | set(ENGINE_COLUMNS)
+    return [c for c in columns if c in allowed and c.lower() not in pii]
+
+
+def _write_tags(spark: SparkSession, contract: SchemaContract, table: str) -> None:
     ensure_meta_tables(spark)
     spark.sql("DELETE FROM meta.column_tags WHERE table_name = '" + table.replace("'", "''") + "'")
     rows = [(table, c.name, c.semantic_type, c.sensitivity, contract.version) for c in contract.columns]
     spark.createDataFrame(
         rows, "table_name STRING, column_name STRING, semantic_type STRING, sensitivity STRING, contract_version INT"
     ).write.format("delta").mode("append").saveAsTable("meta.column_tags")
-    for c in contract.columns:
-        if c.description:
-            text = c.description.replace("\\", "\\\\").replace("'", "\\'")
-            spark.sql(f"ALTER TABLE {table} ALTER COLUMN `{c.name}` COMMENT '{text}'")

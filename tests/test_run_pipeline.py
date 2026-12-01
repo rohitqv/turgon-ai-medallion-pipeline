@@ -6,17 +6,19 @@ from pathlib import Path
 import pytest
 
 from pipeline.orchestration.run_pipeline import main
-from pipeline.common.settings import get_settings
+from conftest import pg_reset
+from pipeline.common.db import columns, list_tables, read_table, table_oid
 from pipeline.common.spark import get_spark
 
 FIXTURE = Path(__file__).parent / "fixtures" / "e2e"
 HEADER = "ticket_id,created_at,resolved_at,category,priority,status,building,description,submitted_by,assigned_to,resolution_notes,cost,sla_hours"
 
 
-def _project(tmp_path: Path):
+def _project(tmp_path: Path, settings):
+    """A copy of the e2e fixture project on the session test db (`settings` pins PG_DB)."""
     root = tmp_path / "proj"
     shutil.copytree(FIXTURE, root)
-    base = get_settings()  # dbt_dir stays the repo pipeline/gold_dbt/
+    base = settings  # dbt_dir stays the repo pipeline/gold_dbt/
     state = tmp_path / "state"
     return dataclasses.replace(
         base, root=root, raw_dir=root / "data" / "raw", config_dir=root / "config",
@@ -25,29 +27,40 @@ def _project(tmp_path: Path):
     )
 
 
-def _fresh(tmp_path):
-    s = _project(tmp_path)
+def _fresh(tmp_path, settings):
+    s = _project(tmp_path, settings)
     sp = get_spark(s)
     for t in ("meta.pipeline_runs", "meta.file_manifest", "meta.alerts", "meta.run_stats", "bronze.tickets"):
         sp.sql(f"DROP TABLE IF EXISTS {t}")
+    # Spark's session is a process-wide singleton: drop any lingering Delta silver/gold tables
+    for db in ("silver", "gold"):
+        if sp.catalog.databaseExists(db):
+            for tbl in sp.catalog.listTables(db):
+                sp.sql(f"DROP TABLE IF EXISTS {db}.{tbl.name}")
+    pg_reset(s)
     return s, sp
 
 
 @pytest.fixture(scope="module")
-def run1(tmp_path_factory, spark):
+def run1(tmp_path_factory, spark, settings):
     """One full run (and an idempotent rerun) shared by the read-only tests below."""
-    s, sp = _fresh(tmp_path_factory.mktemp("e2e"))
+    s, sp = _fresh(tmp_path_factory.mktemp("e2e"), settings)
     code1 = main(s)
 
     def snap():
-        out = {t: sp.table(t).count() for t in ("bronze.tickets", "silver.tickets", "silver.tickets_quarantine")}
-        out.update({f"gold.{r.tableName}": sp.table(f"gold.{r.tableName}").count() for r in sp.sql("SHOW TABLES IN gold").collect()})
+        out = {"bronze.tickets": sp.table("bronze.tickets").count()}
+        out.update({f"silver.{n}": read_table(sp, s, "silver", n).count() for n in ("tickets", "tickets_quarantine")})
+        out.update({f"gold.{n}": read_table(sp, s, "gold", n, role="dbt_gold").count() for n in list_tables(s, "gold")})
         return out
 
     first = snap()
     runs_before = sp.table("meta.pipeline_runs").count()
     code2 = main(s)
-    return dict(settings=s, spark=sp, code1=code1, code2=code2, first=first, second=snap(), runs_before=runs_before)
+    second = snap()
+    # captured now: later tests' _fresh() empties the shared Postgres schemas
+    silver_cols = {c for c, _ in columns(s, "silver", "tickets")}
+    return dict(settings=s, spark=sp, code1=code1, code2=code2, first=first, second=second,
+                runs_before=runs_before, silver_cols=silver_cols)
 
 
 def _stages(sp, run_id=None):
@@ -79,23 +92,32 @@ def test_rerun_idempotent(run1):
 
 def test_delta_versions_recorded(run1):
     stages = {r["stage"]: r for r in _stages(run1["spark"])[:5]}
-    assert "silver.tickets" in stages["silver"]["delta_versions"]
     assert "bronze.tickets" in stages["bronze"]["delta_versions"]
-    assert any(k.startswith("gold.") for k in stages["gold"]["delta_versions"])
+    assert stages["silver"]["delta_versions"] == {}
+    assert stages["gold"]["rows_out"] > 0
 
 
-def test_no_api_key_needed(tmp_path, monkeypatch, spark):
+def test_run_writes_no_delta_silver_or_gold(tmp_path, settings, spark):
+    s, sp = _fresh(tmp_path, settings)
+    assert main(s) == 0
+    for db in ("silver", "gold"):
+        assert not sp.catalog.databaseExists(db) or sp.catalog.listTables(db) == []
+    assert {"tickets", "tickets_quarantine"} <= set(list_tables(s, "silver"))
+    assert list_tables(s, "gold")
+
+
+def test_no_api_key_needed(tmp_path, settings, monkeypatch, spark):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setitem(sys.modules, "openai", None)
     monkeypatch.setitem(sys.modules, "langchain_openai", None)
     with pytest.raises(ImportError):
         import openai  # noqa: F401
-    s, _ = _fresh(tmp_path)
+    s, _ = _fresh(tmp_path, settings)
     assert main(s) == 0
 
 
-def test_header_only_file_added(tmp_path, spark):
-    s, sp = _fresh(tmp_path)
+def test_header_only_file_added(tmp_path, settings, spark):
+    s, sp = _fresh(tmp_path, settings)
     assert main(s) == 0
     (s.raw_dir / "empty_batch.csv").write_text(HEADER + "\n")
     assert main(s) == 0
@@ -103,10 +125,11 @@ def test_header_only_file_added(tmp_path, spark):
     assert len(m) == 1 and m[0].rows == 0
 
 
-def test_blocking_drift_fails_cleanly(tmp_path, spark, caplog):
-    s, sp = _fresh(tmp_path)
+def test_blocking_drift_fails_cleanly(tmp_path, settings, spark, caplog):
+    s, sp = _fresh(tmp_path, settings)
     assert main(s) == 0
-    version = sp.sql("DESCRIBE HISTORY silver.tickets").selectExpr("max(version) v").first().v
+    oid = table_oid(s, "silver", "tickets")
+    assert oid is not None
     before = len(_stages(sp))
     good = HEADER + "\nTKT-901,2024-06-01 08:00:00,,Plumbing,High,Open,HQ,new good row,A. Lee,ABC Mechanical,,10,8\n"
     (s.raw_dir / "good.csv").write_text(good)
@@ -117,7 +140,7 @@ def test_blocking_drift_fails_cleanly(tmp_path, spark, caplog):
     assert "Traceback" not in caplog.text
     stages = _stages(sp)[before:]
     assert [(r["stage"], r["status"]) for r in stages] == [("drift", "failed"), ("bronze", "success")]
-    assert sp.sql("DESCRIBE HISTORY silver.tickets").selectExpr("max(version) v").first().v == version
+    assert table_oid(s, "silver", "tickets") == oid
     bronze_files = {r._source_file for r in sp.table("bronze.tickets").select("_source_file").distinct().collect()}
     assert any(f.endswith("good.csv") for f in bronze_files) and not any(f.endswith("bad.csv") for f in bronze_files)
     manifest = [r.source_file for r in sp.table("meta.file_manifest").collect()]
@@ -131,8 +154,8 @@ def test_blocking_drift_fails_cleanly(tmp_path, spark, caplog):
     assert any(r.source_file.endswith("bad.csv") for r in sp.table("meta.file_manifest").collect())
 
 
-def test_unreadable_candidate_fails_cleanly(tmp_path, spark, caplog):
-    s, sp = _fresh(tmp_path)
+def test_unreadable_candidate_fails_cleanly(tmp_path, settings, spark, caplog):
+    s, sp = _fresh(tmp_path, settings)
     (s.raw_dir / "garbage.csv").write_bytes(b"ticket_id,created_at\n\xff\xfe\x80,x\n" + HEADER.encode() + b"\xff")
     caplog.clear()
     assert main(s) == 1
@@ -143,8 +166,8 @@ def test_unreadable_candidate_fails_cleanly(tmp_path, spark, caplog):
     assert "blank" in caplog.text and "Traceback" not in caplog.text
 
 
-def test_contract_error_exit_1_before_spark(tmp_path, caplog):
-    s = _project(tmp_path)
+def test_contract_error_exit_1_before_spark(tmp_path, settings, caplog):
+    s = _project(tmp_path, settings)
     (s.config_dir / "silver_schema.yml").write_text("version: 1\n")
     assert main(s) == 1
     assert "config error" in caplog.text
@@ -163,8 +186,8 @@ def drop_rule(path: Path, rule_id: str) -> None:
     path.write_text(yaml.safe_dump(data, sort_keys=False))
 
 
-def test_interface_violation_exit_1_before_spark(tmp_path, caplog, monkeypatch):
-    s = _project(tmp_path)
+def test_interface_violation_exit_1_before_spark(tmp_path, settings, caplog, monkeypatch):
+    s = _project(tmp_path, settings)
     drop_rule(s.config_dir / "silver_rules.yml", "resolved_order")
     monkeypatch.setattr(run_pipeline, "get_spark", lambda *a, **k: pytest.fail("spark started"))
     assert main(s) == 1
@@ -172,5 +195,12 @@ def test_interface_violation_exit_1_before_spark(tmp_path, caplog, monkeypatch):
 
 
 def test_silver_has_every_interface_column(run1):  # proves the static model matches the engine
-    cols = set(run1["spark"].table("silver.tickets").columns)
+    cols = run1["silver_cols"]
     assert {r.name for r in load_gold_interface(interface_path(run1["settings"]), "tickets")} <= cols
+
+
+def test_project_pins_the_session_test_db(tmp_path, settings, monkeypatch):
+    """_project must take the session test db from the `settings` fixture, never from the env
+    (run alone, a test calling get_settings() could bootstrap against `warehouse`)."""
+    monkeypatch.setenv("PG_DB", "warehouse")
+    assert _project(tmp_path, settings).pg.db == settings.pg.db != "warehouse"

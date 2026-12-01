@@ -9,6 +9,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import psycopg2.sql as sql
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import StructField, StructType, StringType
@@ -16,6 +17,7 @@ from pyspark.sql.types import StructField, StructType, StringType
 from pipeline.orchestration.alerts import Alert, RunStats, evaluate, format_summary, load_thresholds, persist
 from pipeline.bronze.ingest import _file_hash, _header, ingest
 from pipeline.orchestration.dbt_runner import run_dbt
+from pipeline.common.db import bootstrap, connect, list_tables, read_table
 from pipeline.common.meta import RunLog, ensure_meta_tables, new_run_id, table_version
 from pipeline.common.settings import Settings, get_settings
 from pipeline.silver.contracts import ContractError, SchemaContract, load_contract, load_rules
@@ -88,8 +90,8 @@ def _check_candidates(spark: SparkSession, contract: SchemaContract, paths: list
     return clean, problems, sorted(extra)
 
 
-def _null_rates(spark: SparkSession, table: str) -> dict[str, float]:
-    df = spark.table(table)
+def _null_rates(spark: SparkSession, settings: Settings, schema: str, table: str) -> dict[str, float]:
+    df = read_table(spark, settings, schema, table)
     cols = [c for c in df.columns if not c.startswith("_")]
     if not cols:
         return {}
@@ -139,11 +141,12 @@ def main(settings: Settings | None = None) -> int:
         log.error("config error: %s", "; ".join(interface))
         return 1
 
+    bootstrap(settings)
     spark = get_spark(settings)
     ensure_meta_tables(spark)
     run_id = new_run_id()
     runlog = RunLog(spark, run_id)
-    bronze_t, silver_t = f"bronze.{contract.source}", f"silver.{contract.source}"
+    bronze_t = f"bronze.{contract.source}"
     log.info("run %s starting", run_id)
 
     extra_cols: list[str] = []
@@ -187,14 +190,13 @@ def main(settings: Settings | None = None) -> int:
             try:
                 silver_result = build_silver(
                     spark, contract, rules, settings.seeds_dir, run_id,
-                    datetime.now(timezone.utc).date(), float(thresholds["quarantine_rate_fail"]),
+                    datetime.now(timezone.utc).date(), float(thresholds["quarantine_rate_fail"]), settings,
                 )
             except CircuitBreakerTripped as e:
                 breaker = e
                 raise
             rec.rows_in, rec.rows_out = silver_result.rows_in, silver_result.rows_out
             rec.rows_quarantined = silver_result.rows_quarantined
-            rec.delta_versions = _versions(spark, [silver_t, f"{silver_t}_quarantine"])
     except CircuitBreakerTripped:
         log.error("circuit breaker tripped: %s", breaker)
         res_ = breaker.result if breaker else None
@@ -210,9 +212,8 @@ def main(settings: Settings | None = None) -> int:
     try:
         with runlog.stage("gold") as rec:
             for args in (["seed"], ["build"]):
-                dbt_failures += run_dbt(spark, settings, args).failures
-            names = [r["tableName"] for r in spark.sql("SHOW TABLES IN gold").collect()]
-            rec.delta_versions = _versions(spark, [f"gold.{n}" for n in names])
+                dbt_failures += run_dbt(settings, args).failures
+            rec.rows_out = _gold_row_count(settings)
             if dbt_failures:
                 raise _StageFailed(f"dbt failures: {dbt_failures}")
     except _StageFailed as e:
@@ -223,7 +224,7 @@ def main(settings: Settings | None = None) -> int:
         rows_bronze=bronze_rows,
         rows_silver=silver_result.rows_out,
         rows_quarantined=silver_result.rows_quarantined,
-        null_rates=_null_rates(spark, silver_t),
+        null_rates=_null_rates(spark, settings, "silver", contract.source),
         parse_rates=silver_result.parse_rates,
         unmapped_rates=silver_result.unmapped_rates,
         dbt_failures=dbt_failures,
@@ -234,6 +235,20 @@ def main(settings: Settings | None = None) -> int:
     ]
     alerts = _alerts_stage(spark, runlog, run_id, thresholds, stats, extra_alerts)
     return 1 if any(a.severity == "fail" for a in alerts) else 0
+
+
+def _gold_row_count(settings: Settings) -> int:
+    """Total rows across the gold tables, one count query per table as `dbt_gold`."""
+    conn = connect(settings, "dbt_gold")
+    try:
+        total = 0
+        with conn.cursor() as cur:
+            for name in list_tables(settings, "gold"):
+                cur.execute(sql.SQL("select count(*) from {}").format(sql.Identifier("gold", name)))
+                total += cur.fetchone()[0]
+        return total
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":

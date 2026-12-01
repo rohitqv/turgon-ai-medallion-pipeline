@@ -10,7 +10,7 @@ select
     max(case when ticket_id = incident_id then status end) as status,
     max(case when ticket_id = incident_id then sla_hours end) as sla_hours,
     max(case when ticket_id = incident_id then resolution_hours end) as resolution_hours,
-    max(case when ticket_id = incident_id then sla_met end) as sla_met,
+    bool_or(case when ticket_id = incident_id then sla_met end) as sla_met,
     count(*) as ticket_count,
     sum(cost) as total_cost,
     max(_run_id) as _run_id

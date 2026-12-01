@@ -1,14 +1,17 @@
 with bounds as (
-    select min(to_date(created_at)) as d0, max(to_date(created_at)) as d1
+    select min(cast(created_at as date)) as d0, max(cast(created_at as date)) as d1
     from {{ source('silver', 'tickets') }}
+), days as (
+    select cast(g.ts as date) as d
+    from bounds
+    cross join lateral generate_series(d0, d1, interval '1 day') as g(ts)
 )
 select
     d as date_key,
-    year(d) as year,
-    quarter(d) as quarter,
-    month(d) as month,
-    date_trunc('month', d) as month_start,
-    date_trunc('quarter', d) as quarter_start,
-    date_format(d, 'EEEE') as day_name
-from bounds
-lateral view explode(sequence(d0, d1, interval 1 day)) x as d
+    cast(extract(year from d) as int) as year,
+    cast(extract(quarter from d) as int) as quarter,
+    cast(extract(month from d) as int) as month,
+    date_trunc('month', d::timestamp) as month_start,
+    date_trunc('quarter', d::timestamp) as quarter_start,
+    trim(to_char(d, 'FMDay')) as day_name
+from days

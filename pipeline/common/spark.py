@@ -44,14 +44,18 @@ def get_spark(
             "org.apache.spark.sql.delta.catalog.DeltaCatalog",
         )
         .config("spark.sql.warehouse.dir", str(settings.warehouse_dir))
-        .config("spark.driver.extraJavaOptions", f"-Dderby.system.home={derby_home}")
+        # JVM default timezone UTC too, so nothing (JDBC timestamp binding included) depends on the host TZ
+        .config("spark.driver.extraJavaOptions", f"-Dderby.system.home={derby_home} -Duser.timezone=UTC")
+        .config("spark.executor.extraJavaOptions", "-Duser.timezone=UTC")
         .config("spark.ui.enabled", "false")
         .config("spark.sql.shuffle.partitions", "4")
         .enableHiveSupport()
     )
     for key, value in (extra_conf or {}).items():
         builder = builder.config(key, value)
-    spark = configure_spark_with_delta_pip(builder).getOrCreate()
+    spark = configure_spark_with_delta_pip(
+        builder, extra_packages=["org.postgresql:postgresql:42.7.4"]
+    ).getOrCreate()
     for schema in SCHEMAS:
         spark.sql(f"CREATE SCHEMA IF NOT EXISTS {schema}")
     return spark

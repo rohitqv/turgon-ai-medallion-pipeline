@@ -3,14 +3,14 @@ select
     v.vendor_type,
     date_trunc('quarter', f.created_at) as quarter,
     count(*) as tickets,
-    avg(cast(f.sla_met as double)) as sla_met_pct,
-    percentile_approx(f.resolution_hours, 0.5) as median_resolution_hours,
+    cast(avg(case when f.sla_met then 1.0 when not f.sla_met then 0.0 end) as double precision) as sla_met_pct,
+    percentile_disc(0.5) within group (order by f.resolution_hours) as median_resolution_hours,
     avg(f.cost) as avg_cost,
-    avg(cast(f.status = 'Escalated' as double)) as escalation_rate,
-    avg(cast(f.claimed_duplicate_of is not null as double)) as claimed_duplicate_rate,
-    count(f.sla_met) / count(*) as sla_coverage_pct,
+    cast(avg(case when f.status = 'Escalated' then 1.0 when not (f.status = 'Escalated') then 0.0 end) as double precision) as escalation_rate,
+    cast(avg(case when f.claimed_duplicate_of is not null then 1.0 else 0.0 end) as double precision) as claimed_duplicate_rate,
+    count(f.sla_met)::double precision / nullif(count(*), 0) as sla_coverage_pct,
     max(f._run_id) as _run_id,
-    current_timestamp() as _built_at
+    current_timestamp as _built_at
 from {{ ref('fct_tickets') }} f
 left join {{ ref('dim_vendor') }} v on v.vendor_key = f.vendor_key
 group by v.vendor, v.vendor_type, date_trunc('quarter', f.created_at)

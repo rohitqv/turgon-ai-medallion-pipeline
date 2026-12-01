@@ -3,4 +3,4 @@ select distinct
     coalesce(category_canonical, 'Unknown') as category
 from {{ source('silver', 'tickets') }}
 union
-select {{ dim_key("cast(null as string)") }}, 'Unknown'
+select {{ dim_key("cast(null as text)") }}, 'Unknown'
