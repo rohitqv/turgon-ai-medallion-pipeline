@@ -25,6 +25,7 @@ Day-to-day commands:
 | `make agent name=dq` | Run one agent (`schema`, `dq`, `classify`, `gold`); needs `OPENAI_API_KEY` in `.env` |
 | `make review` / `make approve id=…` / `make reject id=… reason="…"` | List, approve or reject agent proposals. Approve and reject need `APPROVER` in `.env` (or `--by` when calling `agents.cli.approve` directly) |
 | `make agent-report` | LLM cost, token and acceptance totals per agent |
+| `make llm-call [id=…] [proposal=…]` | List logged LLM calls, or show one call's full prompt and output |
 | `make drift-demo` | Run the drift check on a sample file with schema drift, then the schema agent in drift mode |
 
 To use the agents, `cp .env.example .env` and set `OPENAI_API_KEY` (and `APPROVER`, the name recorded on approvals).
@@ -88,6 +89,53 @@ To use the agents, `cp .env.example .env` and set `OPENAI_API_KEY` (and `APPROVE
 - LLM-written gold SQL passes a static guard: one `SELECT`, and only `ref()`, `source()` and `dim_key()` as Jinja. It then runs as the `dbt_proposal` role with a 60 s statement timeout.
 - Each run has a cost cap (`AGENT_COST_CAP_USD`).
 - Nothing an agent produces reaches the pipeline without a human approval, recorded with the approver's name.
+
+### Agent flow (LangGraph)
+
+The schema, DQ and gold agents run on one shared LangGraph `StateGraph`, built in `agents/core/graph.py`. Each agent supplies its own prompt, tools, validator and promote step through an `AgentSpec`.
+
+```
+  START
+    │
+    ▼
+  generate ──────────► validate (code, no LLM)
+    ▲                     │
+    │  errors, and        │ no errors
+    │  fewer than 2       ▼
+    │  retries so far   ai_review ──► human_review ── interrupt() ──┐
+    │                     ▲                                         │ run paused,
+    └─── errors ──────────┘                                         │ checkpoint saved
+         (else → needs_human → END)                                 │
+                                       make approve id=…  ──────────┤
+                                       make reject id=… reason=…    │
+                                                                    ▼
+                                                approve → promote → END
+                                                reject  → END
+```
+
+- **generate.** A tool loop with the mid-tier model: at most 8 read-only tool calls (`profile_column`, `run_sql`, `test_cast`, `test_rule`), then one structured JSON call that returns the proposal. On a retry it gets the original context, its last proposal and the validation errors. When the agent's previous proposal was rejected, the rejection reason is passed in as feedback.
+- **validate.** Plain code. The proposal must load against the committed contract, and gold SQL must pass the static guard and run as `dbt_proposal`. After 2 failed retries the run ends as `needs_human`.
+- **ai_review.** A model from a different family, starting from fresh context (profile and proposal only). It may call `test_rule` up to 3 times and returns a verdict with risk flags.
+- **human_review.** Calls LangGraph's `interrupt()`. The run stops here, and its state is saved by `PostgresSaver` in the `agent` schema, with the proposal ID as the thread ID. `make approve` / `make reject` resume that thread later, from any process.
+- **promote.** Writes the approved artifact into `config/` or `pipeline/gold_dbt/models/`.
+
+The classify agent (`agents/silver/classify.py`) does not use the graph. It calls the LLM client directly. Its taxonomy proposal waits for `make approve-taxonomy id=…`. Its labels are applied automatically when confidence is at least 0.9, the label is in the label set and the value has no mapping yet. All other labels go to a review file, applied with `make approve-classify file=…`.
+
+### Seeing LLM prompts and outputs
+
+Every LLM call is logged in the `agent.llm_calls` table, including cache hits and failed calls. Each row stores the full prompt (`input_json`: the list of messages, each with a `type` and `content`) and the full response (`output_json`), plus `agent`, `proposal_id`, `model`, tokens, `cost_usd`, `latency_ms` and `status` (`ok`, `cache_hit`, `failed`, `cost_cap`). Tool-loop calls store the model's reply as `{"content", "tool_calls"}`. The tool results appear as `tool` messages in the next call's input.
+
+To read them:
+
+```bash
+make llm-call                                # the 50 most recent calls (limit=N for more)
+make llm-call proposal=gold-20261201-6d12    # one proposal's calls, in order
+make llm-call id=186                         # one call: every input message, then the output
+```
+
+Only the `agent` role can read the schema, and Postgres publishes no port, so the command runs in the app container like the other `make` targets (`docker compose run --rm app python -m agents.cli.llm_call --id 186` without `make`).
+
+Prompts can be large (the gold agent's run to 100 KB), so pipe them to `less` or a file. Use `make agent-report` for totals per agent. Prompt templates live in `agents/prompts/<agent>/`.
 
 ## Agent assessment
 
@@ -195,13 +243,3 @@ At 1M+ rows a day with incremental loads, most of the current design is shaped f
 - **Seeds become tables.** The classification results are committed CSVs (4,612 description rows already). They become tables keyed by hash, and only new distinct values are sent to the LLM. Cost already scales with distinct values, not rows, so this part scales well.
 - **Agents move off the load path.** They run on drift or on a schedule over a sampled, incrementally maintained profile, not per load. Approvals go through pull requests rather than a CLI. The per-run cost cap and the human gate stay.
 - **Orchestration.** The plain-Python `run_pipeline` becomes an Airflow or Dagster job with retries, backfills, freshness SLAs and alerts routed to on-call, instead of a summary printed at the end of a run.
-
-## Upgrading an existing checkout from SQLite agent state
-
-Agent state used to live in `state/agents.db`. If your checkout has that file, after pulling run once:
-
-1. `docker compose --profile dev build` (plain `docker compose build` skips the profile-gated dev service)
-2. `make db-init`
-3. `make migrate-agent-state`, before running any agent on the new code.
-
-If agents have already written rows to the `agent` schema, the migration refuses ("target tables already have rows"), and the SQLite history stays only in `state/agents.db`. The migration also refuses while any proposal is still `proposed` or `needs_human`. Decide those first with `make approve`/`make reject`, or pass `abandon=1` to mark them rejected. `state/agents.db` is opened read-only and kept as a backup; delete it once you're satisfied. A fresh clone has no `state/agents.db` and skips this section.
