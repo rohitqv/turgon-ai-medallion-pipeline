@@ -146,9 +146,14 @@ def test_agent_import_boundaries(pkg):
     assert bad == []
 
 
-def test_registrations_load_from_new_paths(monkeypatch):
-    from agents.cli.approve import _load_registrations
-    from agents.core.registry import AGENT_SPECS
-    monkeypatch.delenv("AGENT_MODULES", raising=False)
-    _load_registrations()
-    assert {"schema", "dq", "gold"} <= set(AGENT_SPECS)
+def test_registrations_load_from_new_paths():
+    # A fresh interpreter: in this process, other tests' imports have already registered the agents.
+    import os
+    import subprocess
+    import sys
+    env = {k: v for k, v in os.environ.items() if k != "AGENT_MODULES"}
+    code = ("from agents.cli.approve import _load_registrations; from agents.core.registry import AGENT_SPECS; "
+            "_load_registrations(); print(','.join(sorted(AGENT_SPECS)))")
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, cwd=ROOT)
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.strip() == "dq,gold,schema"
