@@ -10,9 +10,15 @@ m as (
         *,
         case
             when status in ('Resolved', 'Closed')
+                 and status_flag is null
                  and date_order_flag is null
-                 and created_at is not null
-                 and resolved_at is not null
+                 and created_at_flag is null
+                 and resolved_at_flag is null
+                 and resolution_presence_flag is null
+                 and created_at > timestamp '-infinity'
+                 and created_at < timestamp 'infinity'
+                 and resolved_at >= created_at
+                 and resolved_at < timestamp 'infinity'
             then cast(extract(epoch from (resolved_at - created_at)) as double precision) / 3600
         end as resolution_hours
     from t
@@ -29,10 +35,13 @@ select
     priority,
     status,
     cost,
+    case when cost_flag is null and cost >= 0
+                   and cost < 'Infinity'::double precision then cost end as valid_cost,
     sla_hours,
     resolution_hours,
     case
-        when resolution_hours is not null and sla_hours is not null
+        when resolution_hours is not null and sla_hours_flag is null
+             and sla_hours >= 0 and sla_hours < 'Infinity'::double precision
         then resolution_hours <= sla_hours
     end as sla_met,
     {% for c in flag_columns(source('silver', 'tickets')) %}{{ c }},

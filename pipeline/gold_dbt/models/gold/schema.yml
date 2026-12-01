@@ -19,6 +19,12 @@ models:
         tests: [unique, not_null]
   - name: fct_tickets
     columns:
+      - name: cost
+        description: Recorded ticket cost, retained alongside quality flags for review.
+      - name: valid_cost
+        description: Unflagged, finite, nonnegative cost used in spend metrics; NULL reduces coverage.
+      - name: sla_met
+        description: NULL unless workflow, timing and target are usable; unknown is excluded from the SLA rate and reduces coverage.
       - name: ticket_id
         tests: [unique, not_null]
       - name: building_key

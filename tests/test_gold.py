@@ -75,11 +75,11 @@ def test_mart_sla_performance(spark, settings, gold_build):
 def test_mart_vendor_scorecard(spark, settings, gold_build):
     r = gold(spark, settings, "mart_vendor_scorecard").where(
         "vendor = 'ABC Mechanical' and quarter = timestamp '2024-01-01 00:00:00'").first()
-    # tickets T1,T2,T3,T4,T7; T7 escalated + claimed duplicate; costs 100,100,100,NULL,50
+    # tickets T1,T2,T3,T4,T7; T2's flagged cost and T4's missing cost are excluded
     assert r.tickets == 5
     assert r.escalation_rate == pytest.approx(0.2)
     assert r.claimed_duplicate_rate == pytest.approx(0.2)
-    assert r.avg_cost == pytest.approx(87.5)
+    assert r.avg_cost == pytest.approx(250 / 3)
     assert r.sla_met_pct == pytest.approx(1.0) and r.sla_coverage_pct == pytest.approx(0.2)
     assert r.vendor_type == "external"
 
@@ -87,10 +87,10 @@ def test_mart_vendor_scorecard(spark, settings, gold_build):
 def test_mart_cost_by_site(spark, settings, gold_build):
     r = gold(spark, settings, "mart_cost_by_site").where(
         "building = 'HQ' and category = 'Plumbing' and month = timestamp '2024-03-01 00:00:00'").first()
-    # T1,T2,T3,T4,T5,T7: costs 100,100,100,NULL,100,50
-    assert r.total_cost == pytest.approx(450.0)
-    assert r.avg_cost == pytest.approx(90.0)
-    assert r.cost_coverage_pct == pytest.approx(5 / 6)
+    # T1,T2,T3,T4,T5,T7: usable costs 100,NULL,100,NULL,100,50
+    assert r.total_cost == pytest.approx(350.0)
+    assert r.avg_cost == pytest.approx(87.5)
+    assert r.cost_coverage_pct == pytest.approx(4 / 6)
 
 
 def test_mart_site_incident_service_pressure(spark, settings, gold_build):
@@ -160,3 +160,52 @@ def test_service_pressure_snapshot_is_utc_timestamp(settings, gold_build):
     not a session-timezone-dependent timestamptz."""
     types = dict(columns(settings, "gold", "mart_site_incident_service_pressure"))
     assert types["snapshot_at"] == types["opened_month"].replace("date", "timestamp without time zone")
+
+
+def test_invalid_inputs_are_unknown_in_facts_and_marts(spark, settings, gold_build):
+    """A typed value is not necessarily usable: invalid inputs must reduce coverage."""
+    from gold_fixture import _row
+
+    cases = {
+        "valid": ({}, 5.0, True, 100.0),
+        "sentinel": ({"sla": 999.0, "sla_hours_flag": "sentinel"}, 5.0, None, 100.0),
+        "flagged_target": ({"sla_hours_flag": "review"}, 5.0, None, 100.0),
+        "negative_target": ({"sla": -1.0}, 5.0, None, 100.0),
+        "infinite_target": ({"sla": float("inf")}, 5.0, None, 100.0),
+        "nan_target": ({"sla": float("nan")}, 5.0, None, 100.0),
+        "zero_target": ({"sla": 0.0, "hours": 0}, 0.0, True, 100.0),
+        "flagged_opening": ({"created_at_flag": "unparseable"}, None, None, 100.0),
+        "flagged_resolution": ({"resolved_at_flag": "review"}, None, None, 100.0),
+        "flagged_workflow": ({"status_flag": "unmapped"}, None, None, 100.0),
+        "missing_resolution": ({"resolution_presence_flag": "missing"}, None, None, 100.0),
+        "reversed_dates": ({"hours": -5}, None, None, 100.0),
+        "flagged_cost": ({"cost_flag": "review"}, 5.0, True, None),
+        "negative_cost": ({"cost": -1.0}, 5.0, True, None),
+        "infinite_cost": ({"cost": float("inf")}, 5.0, True, None),
+        "nan_cost": ({"cost": float("nan")}, 5.0, True, None),
+    }
+    rows = [_row(tid, "Resolved", **{"hours": 5, **overrides})
+            for tid, (overrides, *_) in cases.items()]
+    write_fixture_silver(spark, settings, rows=rows)
+    result = run_dbt(settings, ["build"])
+    assert result.success, result.failures
+    facts = {r.ticket_id: r for r in gold(spark, settings, "fct_tickets").collect()}
+    incidents = {r.incident_id: r for r in gold(spark, settings, "fct_incidents").collect()}
+    for tid, (_, hours, met, cost) in cases.items():
+        assert (facts[tid].resolution_hours, facts[tid].sla_met, facts[tid].valid_cost) == (hours, met, cost), tid
+        assert (incidents[tid].resolution_hours, incidents[tid].sla_met) == (hours, met), tid
+    assert facts["negative_cost"].cost == -1  # retain the recorded amount for review
+    assert facts["sentinel"].sla_hours == 999
+    known_sla = sum(met is not None for _, _, met, _ in cases.values())
+    known_cost = sum(cost is not None for _, _, _, cost in cases.values())
+    for table in ("mart_sla_performance", "mart_vendor_scorecard"):
+        mart = gold(spark, settings, table).first()
+        assert mart.sla_coverage_pct == pytest.approx(known_sla / len(cases))
+        assert mart.sla_met_pct == 1.0
+    costs = gold(spark, settings, "mart_cost_by_site").first()
+    assert costs.total_cost == known_cost * 100
+    assert costs.cost_coverage_pct == pytest.approx(known_cost / len(cases))
+    # A duplicate in silver must fail even if gold has already deduplicated it.
+    write_fixture_silver(spark, settings, rows=[*rows, rows[0]])
+    grain = run_dbt(settings, ["test", "--select", "assert_fct_grain"])
+    assert not grain.success and any("assert_fct_grain" in f for f in grain.failures)

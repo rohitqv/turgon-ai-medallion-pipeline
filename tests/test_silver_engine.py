@@ -113,6 +113,47 @@ def test_explicit_rule_overrides_default(contract, ruleset):
     assert sum(1 for i in ids if ".key" in i) == 1 and "default.identifier.ticket_id.key" in ids
 
 
+def test_configured_dedup_preserves_rows_and_rerun_winners(spark, settings, contract, ruleset):
+    """Exercise the submission's actual dedup policy through publishing and quarantine."""
+    from pyspark.sql import functions as F
+
+    root = Path(__file__).resolve().parents[1]
+    configured = load_rules(root / "config/silver_rules.yml", load_contract(root / "config/silver_schema.yml"))
+    dedup, = [r for r in configured.rules if r.type == "dedup"]
+    # The fixture has fewer source fields; retain the policy over those it provides.
+    fields = {c.name for c in contract.columns}
+    dedup = dedup.model_copy(update={"params": {
+        **dedup.params,
+        "completeness_columns": [c for c in dedup.params["completeness_columns"] if c in fields],
+    }})
+    ruleset = RuleSet(rules=[*ruleset.rules, dedup])
+    source = spark.table(BRONZE)
+    recent = F.col("_ingested_at") + F.expr("INTERVAL 1 DAY")
+    incomplete = source.where("ticket_id = 'T-1'").withColumns({
+        "cost": F.lit(None).cast("string"), "_row_hash": F.lit("incomplete"), "_ingested_at": recent,
+    })
+    newer = source.where("ticket_id = 'T-2'").withColumns({
+        "_row_hash": F.lit("newer"), "_ingested_at": recent,
+    })
+    identical = source.where("ticket_id = 'T-5'").withColumn("_source_file", F.lit("zz-copy.csv"))
+    combined = source.unionByName(incomplete).unionByName(newer).unionByName(identical).localCheckpoint(eager=True)
+    combined.write.format("delta").mode("overwrite").saveAsTable(BRONZE)
+    first = _build(spark, settings, contract, ruleset)
+    winners = {r.ticket_id: (r._bronze_row_hash, r._source_file) for r in _silver(spark, settings).collect()}
+    assert winners["T-1"][0] != "incomplete"  # completeness beats recency
+    assert winners["T-2"][0] == "newer"
+    assert winners["T-5"][1] == "zz-copy.csv"  # identical content still has stable file lineage
+    assert first.rows_in == len(ROWS) + 3
+    assert first.rows_out + first.rows_quarantined == first.rows_in
+    assert first.rule_counts[dedup.id] == 3
+    losers = _quar(spark, settings).where(F.col("_rule_id") == dedup.id).collect()
+    assert len(losers) == 3 and all(r._reason.startswith("duplicate_of:") for r in losers)
+    assert _silver(spark, settings).select("ticket_id").distinct().count() == first.rows_out
+    second = _build(spark, settings, contract, ruleset, run_id="r2")
+    assert {r.ticket_id: (r._bronze_row_hash, r._source_file) for r in _silver(spark, settings).collect()} == winners
+    assert (second.rows_out, second.rows_quarantined) == (first.rows_out, first.rows_quarantined)
+
+
 def _with_rule(contract, ruleset, **kw):
     from pipeline.silver.contracts import Rule
     rule = Rule(why="t", proposed_by="t", **kw)

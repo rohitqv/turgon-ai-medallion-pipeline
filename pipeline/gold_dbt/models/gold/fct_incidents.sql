@@ -12,7 +12,7 @@ select
     max(case when ticket_id = incident_id then resolution_hours end) as resolution_hours,
     bool_or(case when ticket_id = incident_id then sla_met end) as sla_met,
     count(*) as ticket_count,
-    sum(cost) as total_cost,
+    sum(valid_cost) as total_cost,
     max(_run_id) as _run_id
 from {{ ref('fct_tickets') }}
 group by incident_id

@@ -79,11 +79,12 @@ ROWS = [
 ]
 
 
-def write_fixture_silver(spark, settings) -> None:
+def write_fixture_silver(spark, settings, *, rows=None) -> None:
     """Write the fixture rows as Postgres silver.tickets (+ empty quarantine)."""
     from pipeline.common.db import write_tables_atomic
 
-    df = spark.createDataFrame([[r.get(f.name) for f in SILVER_SCHEMA] for r in ROWS], SILVER_SCHEMA)
+    rows = ROWS if rows is None else rows
+    df = spark.createDataFrame([[r.get(f.name) for f in SILVER_SCHEMA] for r in rows], SILVER_SCHEMA)
     empty = spark.createDataFrame([], SILVER_SCHEMA)
     # as build_silver does: dbt_proposal reads every column but the contract's pii ones
     granted = [c for c in df.columns if c not in FIXTURE_PII]
