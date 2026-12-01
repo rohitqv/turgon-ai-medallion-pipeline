@@ -11,7 +11,6 @@ from agents.cli.approve import AGENT_SPECS, main as approve_main
 from agents.core.graph import (AgentSpec, ReviewResult, RiskFlag, build_graph, make_checkpointer,
                           resume, run_agent)
 from agents.core.llm import LLM
-from pipeline.common.settings import get_settings
 from fakes import FakeChat, tool_call_msg
 
 
@@ -24,13 +23,13 @@ OK_REVIEW = ReviewResult(verdict="concerns", notes="n",
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(tmp_path, monkeypatch, agent_settings):
     prompts = tmp_path / "prompts"
     (prompts / "fake").mkdir(parents=True)
     (prompts / "fake" / "generate.md").write_text("---\ntokens: [topic, profile]\n---\nPropose for {{topic}}. Data: {{profile}}\n")
     shutil.copytree(render.PROMPTS_DIR / "review", prompts / "review")
     monkeypatch.setattr(render, "PROMPTS_DIR", prompts)
-    settings = dataclasses.replace(get_settings(tmp_path), root=tmp_path,
+    settings = dataclasses.replace(agent_settings, root=tmp_path,
                                    agent_db=tmp_path / "state" / "agents.db")
     return settings
 
@@ -51,7 +50,7 @@ def make_spec(promoted: list, executed: list):
 
 
 def llms(settings, mid: FakeChat, rev: FakeChat):
-    conn = state_db.connect(settings.agent_db)
+    conn = state_db.connect(settings)
     return (LLM("mid", conn, 100.0, chat_factory=lambda m: mid),
             LLM("judge", conn, 100.0, chat_factory=lambda m: rev), conn)
 
@@ -217,7 +216,7 @@ def test_registry_shared_under_dash_m(env, tmp_path):
     mod.mkdir()
     (mod / "regtest_agent.py").write_text(
         "from agents.core.registry import register\nregister('regtest', lambda s: None)\n")
-    conn = state_db.connect(env.agent_db)
+    conn = state_db.connect(env)
     pid = state_db.create_proposal(conn, "regtest", "k")
     e = {**os.environ, "PROJECT_ROOT": str(env.root), "AGENT_MODULES": "regtest_agent",
          "PYTHONPATH": f"{mod}:{os.environ.get('PYTHONPATH', '')}"}

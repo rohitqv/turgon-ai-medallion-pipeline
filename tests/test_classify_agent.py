@@ -80,14 +80,13 @@ def cat_answer(label="Plumbing", conf=0.95):
 
 
 @pytest.fixture
-def env(spark, settings, tmp_path):
+def env(spark, agent_settings, tmp_path):
     cfg = tmp_path / "config"
     cfg.mkdir()
     save_contract(CONTRACT, cfg / "silver_schema.yml")
     (cfg / "labels.yml").write_text(yaml.safe_dump(LABELS))
-    st = dataclasses.replace(settings, root=tmp_path, config_dir=cfg, seeds_dir=cfg / "seeds",
-                             agent_db=tmp_path / "agents.db")
-    conn = state_db.connect(st.agent_db)
+    st = dataclasses.replace(agent_settings, root=tmp_path, config_dir=cfg, seeds_dir=cfg / "seeds")
+    conn = state_db.connect(st)
     yield st, conn
     spark.sql(f"DROP TABLE IF EXISTS {SRC}")
     spark.catalog.dropTempView("bronze_agent")
@@ -131,7 +130,7 @@ def test_label_outside_set_rejected(spark, env):
     make_bronze(spark, [("Plumbing", "d", "n", "x")])
     rep, _ = run("category", spark, st, conn, cat_answer("Plumbingg"))
     assert rep.n_rejected_label == 1 and rep.n_auto == 0 and rep.n_queued == 0
-    assert conn.execute("select count(*) from category_map").fetchone()[0] == 0
+    assert conn.execute("select count(*) as n from category_map").fetchone()["n"] == 0
 
 
 def test_auto_approve_threshold(spark, env):
@@ -145,7 +144,7 @@ def test_auto_approve_threshold(spark, env):
     conn.execute("delete from llm_cache")  # same prompt would otherwise replay the 0.95 answer
     rep, _ = run("category", spark, st, conn, cat_answer(conf=0.85))
     assert (rep.n_auto, rep.n_queued) == (0, 1)
-    assert conn.execute("select count(*) from category_map").fetchone()[0] == 0
+    assert conn.execute("select count(*) as n from category_map").fetchone()["n"] == 0
     q = list(csv.DictReader((st.root / "proposals/classify/queue_category.csv").open()))
     assert len(q) == 1 and q[0]["decision"] == ""
 
@@ -157,7 +156,7 @@ def test_changing_existing_mapping_always_queued(spark, env):
     conn.execute("delete from llm_cache")
     rep, _ = run("category", spark, st, conn, cat_answer("HVAC", 0.99), refresh=True)
     assert (rep.n_auto, rep.n_queued) == (0, 1)
-    assert conn.execute("select canonical from category_map").fetchone()[0] == "Plumbing"
+    assert conn.execute("select canonical from category_map").fetchone()["canonical"] == "Plumbing"
     q = list(csv.DictReader((st.root / "proposals/classify/queue_category.csv").open()))
     assert q[0]["current"] == "Plumbing"
 
@@ -171,7 +170,7 @@ def test_description_keys_match_silver_and_pii_not_sent(spark, env):
     assert "Lisa Chen" not in sent and "lisa.chen" not in sent and "415 555" not in sent
     assert "sink leaks" in sent and "&lt;person&gt;" in sent
     key = hashlib.sha256(normalize_python(desc).encode()).hexdigest()
-    assert conn.execute("select key from enrichment").fetchone()[0] == key
+    assert conn.execute("select key from enrichment").fetchone()["key"] == key
     assert rep.n_auto == 1
 
 
@@ -205,11 +204,11 @@ def test_injection_text_is_data_snapshot():
 def test_export_seeds_stable_order(env, tmp_path):
     st, conn = env
     for k in ["zeta", "alpha"]:
-        conn.execute("insert into category_map values (?,?,?,?,?)", (k, "HVAC", 0.95, "auto", "category"))
+        conn.execute("insert into category_map values (%s,%s,%s,%s,%s)", (k, "HVAC", 0.95, "auto", "category"))
     for k, t in [("b", "description"), ("a", "description"), ("d", "notes"), ("c", "notes")]:
         payload = ({"inferred_category": "HVAC", "urgency_signal": "low", "location_floor": None, "location_area": "lobby"}
                    if t == "description" else {"template": f"tpl {k}", "notes_implied_status": "other"})
-        conn.execute("insert into enrichment values (?,?,?,?,?)", (k, t, __import__("json").dumps(payload), 0.9, "auto"))
+        conn.execute("insert into enrichment values (%s,%s,%s,%s,%s)", (k, t, __import__("json").dumps(payload), 0.9, "auto"))
     out = tmp_path / "seeds"
     C.export_seeds(conn, out)
     rd = lambda n: list(csv.DictReader((out / n).open()))  # noqa: E731
@@ -314,7 +313,7 @@ def test_queue_csv_formula_guard_round_trip(spark, env):
         w.writeheader()
         w.writerows(raw)
     assert C.apply_queue(path, conn, "me", labels=C.load_labels(st)) == 1
-    assert conn.execute("select raw_value from category_map").fetchone()[0] == "-1 plumbing"
+    assert conn.execute("select raw_value from category_map").fetchone()["raw_value"] == "-1 plumbing"
     raw[0]["decision"] = "'=Electrical"
     with path.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(raw[0]))

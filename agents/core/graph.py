@@ -264,7 +264,7 @@ def rejection_feedback(last: dict, settings: Settings) -> str:
 
 def run_agent(spec: AgentSpec, settings: Settings, *, llm_mid: LLM | None = None,
               llm_review: LLM | None = None, kind: str = "proposal") -> str:
-    conn = state_db.connect(settings.agent_db)
+    conn = state_db.connect(settings)
     llm_mid = llm_mid or LLM("mid", conn, cost_cap())
     llm_review = llm_review or LLM("judge", conn, cost_cap())
     rejected = last_rejection(conn, spec.name, kind)
@@ -306,7 +306,7 @@ def resume(spec: AgentSpec, proposal_id: str, decision: dict, settings: Settings
     """Resume the paused thread with {"action","by","reason"}; records the outcome in state_db."""
     if decision.get("action") not in ("approve", "reject"):
         raise ValueError(f"unknown action {decision.get('action')!r}")
-    conn = state_db.connect(settings.agent_db)
+    conn = state_db.connect(settings)
     current = next((r for r in state_db.list_proposals(conn) if r["id"] == proposal_id), None)
     if current is None:
         raise ValueError(f"no such proposal {proposal_id}")

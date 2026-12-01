@@ -144,6 +144,8 @@ def _safe_error(e: Exception) -> str:
     hint = "see `make agent-report` / llm_calls for details"
     if isinstance(e, MissingApiKey):
         return MISSING_KEY
+    if isinstance(e, state_db.StateStoreUnavailable):
+        return state_db.UNAVAILABLE
     if isinstance(e, CostCapExceeded):
         return f"error: CostCapExceeded: run cost reached the cap of {cost_cap():.2f} USD (AGENT_COST_CAP_USD)"
     if isinstance(e, LLMCallFailed):
@@ -182,8 +184,8 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
         return 2
 
     settings = settings or get_settings()
-    conn = state_db.connect(settings.agent_db)
     try:
+        conn = state_db.connect(settings)
         if args.name is None:
             _sequence(settings, conn, args)
         elif args.name == "classify":

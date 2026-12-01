@@ -291,15 +291,15 @@ def judge_model_note(candidate, judge_llm) -> str | None:
 class _Ctx:
     """One candidate LLM per tier and one judge LLM for the whole run; the cap covers their total."""
 
-    def __init__(self, make_chat, tmp: Path, cap: float):
-        self.make_chat, self.tmp, self.cap = make_chat, tmp, cap
+    def __init__(self, make_chat, settings, cap: float):
+        self.make_chat, self.settings, self.cap = make_chat, settings, cap
         self._llms: dict = {}
 
     def llm(self, tier: str):
         from agents.core import state_db
         from agents.core.llm import LLM
         if tier not in self._llms:
-            conn = state_db.connect(self.tmp / f"{tier}.db")
+            conn = state_db.connect(self.settings, scratch=True)  # not the real agent state
             self._llms[tier] = LLM(tier, conn, self.cap, chat_factory=self.make_chat)
         llm = self._llms[tier]
         llm.conn.execute("DELETE FROM llm_cache")  # every run must really call the model
@@ -578,7 +578,7 @@ def run(agents: list[str], runs: int = 3, *, chat_factory: Callable | None = Non
         spark = get_spark(settings, app="evals")
     per: dict[str, AgentScore] = {}
     with tempfile.TemporaryDirectory() as d:
-        ctx = _Ctx(chat_factory, Path(d), cost_cap_usd if cost_cap_usd is not None else eval_cap())
+        ctx = _Ctx(chat_factory, settings, cost_cap_usd if cost_cap_usd is not None else eval_cap())
         for a in agents:
             before = ctx.spent
             if a == "dq":

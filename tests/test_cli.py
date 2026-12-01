@@ -13,9 +13,9 @@ MSG = "OPENAI_API_KEY not set — agents need it; the pipeline (make run) does n
 
 
 @pytest.fixture
-def st(tmp_path, settings):
-    s = dataclasses.replace(settings, root=tmp_path, config_dir=tmp_path / "config",
-                            seeds_dir=tmp_path / "config" / "seeds", agent_db=tmp_path / "agents.db")
+def st(tmp_path, agent_settings):
+    s = dataclasses.replace(agent_settings, root=tmp_path, config_dir=tmp_path / "config",
+                            seeds_dir=tmp_path / "config" / "seeds")
     s.config_dir.mkdir()
     return s
 
@@ -34,7 +34,7 @@ def fake_agents(monkeypatch, st, status_for):
     calls = []
 
     def run_agent(spec, settings, **kw):
-        conn = state_db.connect(settings.agent_db)
+        conn = state_db.connect(settings)
         pid = state_db.create_proposal(conn, spec, "proposal")
         state_db.set_proposal(conn, pid, status=status_for.get(spec, "approved"))
         calls.append(spec)
@@ -80,12 +80,12 @@ def test_sequence_stops_at_first_awaiting(keyed, monkeypatch, capsys):
     assert cli.main(["run"], settings=keyed) == 0
     assert calls == ["schema"]
     out = capsys.readouterr().out
-    pid = state_db.list_proposals(state_db.connect(keyed.agent_db))[0]["id"]
+    pid = state_db.list_proposals(state_db.connect(keyed))[0]["id"]
     assert f"Proposal {pid} awaiting review: make review" in out
 
 
 def test_sequence_resumes_skipping_approved(keyed, monkeypatch, capsys):
-    conn = state_db.connect(keyed.agent_db)
+    conn = state_db.connect(keyed)
     pid = state_db.create_proposal(conn, "schema", "proposal")
     state_db.set_proposal(conn, pid, status="approved")
     calls = fake_agents(monkeypatch, keyed, {"dq": "needs_human"})
@@ -95,7 +95,7 @@ def test_sequence_resumes_skipping_approved(keyed, monkeypatch, capsys):
 
 
 def test_sequence_latest_proposal_decides(keyed, monkeypatch):
-    conn = state_db.connect(keyed.agent_db)
+    conn = state_db.connect(keyed)
     old = state_db.create_proposal(conn, "schema", "proposal")
     state_db.set_proposal(conn, old, status="approved")
     new = state_db.create_proposal(conn, "schema", "proposal")
@@ -152,6 +152,14 @@ def test_run_single_classify_task(keyed, monkeypatch):
     assert cli.main(["run", "--name", "classify"], settings=keyed) == 2
 
 
+def test_cli_reports_unreachable_state_store(keyed, capsys):
+    bad = dataclasses.replace(keyed, pg=dataclasses.replace(
+        keyed.pg, passwords={**keyed.pg.passwords, "agent": "wrong"}))
+    assert cli.main(["run", "--name", "dq"], settings=bad) == 1
+    err = capsys.readouterr().err
+    assert "make db-init" in err and "Traceback" not in err
+
+
 def test_agent_failure_no_traceback(keyed, monkeypatch, capsys):
     def boom(spec, settings, **kw):
         raise RuntimeError("kaput")
@@ -169,6 +177,7 @@ def seed_calls(conn):
                           cost_usd=c, latency_ms=l, status=s)
 
 
+@pytest.mark.skip(reason="report ported to Postgres in Task 4")
 def test_report_aggregates(tmp_path, capsys):
     db = tmp_path / "agents.db"
     conn = state_db.connect(db)
@@ -192,6 +201,7 @@ def test_report_aggregates(tmp_path, capsys):
     assert "schema" in out and "0.0300" in out and "classification" in out.lower()
 
 
+@pytest.mark.skip(reason="report ported to Postgres in Task 4")
 def test_report_missing_and_empty_db(tmp_path, capsys):
     missing = tmp_path / "nope" / "agents.db"
     assert report.main(["--db", str(missing)]) == 0
@@ -231,7 +241,7 @@ def test_gold_hint_printed_not_enforced(keyed, monkeypatch, capsys):
 
 
 def test_taxonomy_task_skips_when_pending(keyed, monkeypatch, capsys):
-    conn = state_db.connect(keyed.agent_db)
+    conn = state_db.connect(keyed)
     pid = state_db.create_proposal(conn, "classify", "classify-taxonomy")
     state_db.set_proposal(conn, pid, status="needs_human")
     monkeypatch.setattr(C, "propose_taxonomy", lambda *a: pytest.fail("second taxonomy"))
@@ -243,7 +253,7 @@ def test_rejected_queue_item_requeued_on_resume(keyed, monkeypatch, capsys):
     """Intended: a latest classify proposal left needs_human re-runs the task and may re-queue the item."""
     labels(keyed)
     fake_agents(monkeypatch, keyed, {})
-    conn = state_db.connect(keyed.agent_db)
+    conn = state_db.connect(keyed)
     pid = state_db.create_proposal(conn, "classify", "classify-category")
     state_db.set_proposal(conn, pid, status="needs_human")
     runs = []

@@ -250,17 +250,19 @@ def _existing(conn, task: Task) -> dict[str, dict]:
     if task == "category":
         rows = _sql(conn, "SELECT raw_value, canonical, confidence FROM category_map").fetchall()
         return {r["raw_value"]: {"label": r["canonical"]} for r in rows}
-    rows = _sql(conn, "SELECT key, payload_json FROM enrichment WHERE task=?", (task,)).fetchall()
+    rows = _sql(conn, "SELECT key, payload_json FROM enrichment WHERE task=%s", (task,)).fetchall()
     return {r["key"]: json.loads(r["payload_json"]) for r in rows}
 
 
 def _store(conn, task: Task, key: str, payload: dict, confidence: float, by: str) -> None:
     if task == "category":
-        _sql(conn, "INSERT OR REPLACE INTO category_map(raw_value, canonical, confidence, approved_by, task) "
-                   "VALUES (?,?,?,?,?)", (key, payload["label"], confidence, by, task))
+        _sql(conn, "INSERT INTO category_map(raw_value, canonical, confidence, approved_by, task) "
+                   "VALUES (%s,%s,%s,%s,%s) ON CONFLICT (raw_value) DO UPDATE SET canonical=excluded.canonical, "
+                   "confidence=excluded.confidence, approved_by=excluded.approved_by, task=excluded.task", (key, payload["label"], confidence, by, task))
     else:
-        _sql(conn, "INSERT OR REPLACE INTO enrichment(key, task, payload_json, confidence, approved_by) "
-                   "VALUES (?,?,?,?,?)", (key, task, json.dumps(payload, sort_keys=True), confidence, by))
+        _sql(conn, "INSERT INTO enrichment(key, task, payload_json, confidence, approved_by) "
+                   "VALUES (%s,%s,%s,%s,%s) ON CONFLICT (task, key) DO UPDATE SET payload_json=excluded.payload_json, "
+                   "confidence=excluded.confidence, approved_by=excluded.approved_by", (key, task, json.dumps(payload, sort_keys=True), confidence, by))
 
 
 def _payload(task: Task, out: BaseModel, item: Item) -> dict:
@@ -296,15 +298,16 @@ def _in_set(task: Task, labels: Labels, payload: dict) -> bool:
 
 
 # -- queue ----------------------------------------------------------------------------------
-_QUEUED_DDL = ("CREATE TABLE IF NOT EXISTS classify_queued(task TEXT, key TEXT, proposed TEXT, "
-               "confidence REAL, PRIMARY KEY(task, key))")
+_QUEUED_DDL = ("CREATE TABLE IF NOT EXISTS classify_queued(task text, key text, proposed text, "
+               "confidence double precision, PRIMARY KEY(task, key))")
 
 
 def _record_queued(conn, rows: list[dict]) -> None:
     """The trusted record of what was queued; apply_queue only honours (task, key) pairs found here."""
     _sql(conn, _QUEUED_DDL)
     for r in rows:
-        _sql(conn, "INSERT OR REPLACE INTO classify_queued VALUES (?,?,?,?)",
+        _sql(conn, "INSERT INTO classify_queued VALUES (%s,%s,%s,%s) ON CONFLICT (task, key) DO UPDATE "
+             "SET proposed=excluded.proposed, confidence=excluded.confidence",
              (r["task"], r["key"], r["proposed"], r["confidence"]))
 
 
@@ -374,7 +377,7 @@ def apply_queue(path: Path, conn, by: str, labels: Labels | None = None) -> int:
         log.warning("apply_queue: skipped %d row(s) whose (task, key) was never queued", skipped)
     for task, key, payload, conf in plan:  # validate everything first, then write
         _store(conn, task, key, payload, conf, by)
-        _sql(conn, "DELETE FROM classify_queued WHERE task=? AND key=?", (task, key))
+        _sql(conn, "DELETE FROM classify_queued WHERE task=%s AND key=%s", (task, key))
     return len(plan)
 
 
@@ -519,13 +522,13 @@ def export_seeds(conn, seeds_dir: Path) -> None:
     seeds_dir = Path(seeds_dir)
     cm = _sql(conn, "SELECT raw_value, canonical, confidence, approved_by FROM category_map ORDER BY raw_value").fetchall()
     _write_csv(seeds_dir / "category_map.csv", ["raw_value", "canonical", "confidence", "approved_by"],
-               [list(r) for r in cm])
+               [list(r.values()) for r in cm])
     for task, name, key_col, cols in (
         ("description", "description_enrichment.csv", "description_hash",
          ["inferred_category", "urgency_signal", "location_floor", "location_area"]),
         ("notes", "notes_enrichment.csv", "template_hash", ["template", "notes_implied_status"]),
     ):
-        rows = _sql(conn, "SELECT key, payload_json, confidence, approved_by FROM enrichment WHERE task=? "
+        rows = _sql(conn, "SELECT key, payload_json, confidence, approved_by FROM enrichment WHERE task=%s "
                           "ORDER BY key", (task,)).fetchall()
         body = []
         for r in rows:
@@ -555,7 +558,7 @@ def main(argv: list[str] | None = None) -> int:
     p_q.add_argument("--by", default="human")
     args = ap.parse_args(argv)
     settings = get_settings()
-    conn = state_db.connect(settings.agent_db)
+    conn = state_db.connect(settings)
     if args.cmd in ("taxonomy", "run"):
         llm = LLM("cheap", conn, cost_cap_usd=cost_cap())
         spark = LazySpark(settings, "classify_agent")
