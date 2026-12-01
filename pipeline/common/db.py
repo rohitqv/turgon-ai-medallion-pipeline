@@ -17,6 +17,10 @@ ROLES = ("pipeline", "dbt_gold", "dbt_proposal", "agent")
 SCHEMA_OWNERS = {"silver": "pipeline", "gold": "dbt_gold", "gold_proposal": "dbt_proposal", "agent": "agent"}
 
 
+class SchemaOwnerError(RuntimeError):
+    """A schema in SCHEMA_OWNERS exists but is owned by another role."""
+
+
 def connect(settings: Settings, role: str = "admin"):
     """Open a connection to settings.pg.db as `admin` or one of ROLES."""
     pg = settings.pg
@@ -36,6 +40,21 @@ def _apply_grants(cur) -> None:
                 sql.Identifier(schema), sql.Identifier(owner)
             )
         )
+    # `if not exists` keeps an existing schema's owner: refuse before granting anything on a schema
+    # another role created first (its owner could read or replace whatever lands in it).
+    cur.execute(
+        "select n.nspname, r.rolname from pg_namespace n join pg_roles r on r.oid = n.nspowner "
+        "where n.nspname = any(%s)",
+        (list(SCHEMA_OWNERS),),
+    )
+    for schema, actual in sorted(cur.fetchall()):
+        expected = SCHEMA_OWNERS[schema]
+        if actual != expected:
+            raise SchemaOwnerError(
+                f"schema {schema} is owned by {actual}, expected {expected}. As admin, check who owns "
+                f"the objects in it, then `alter schema {schema} owner to {expected}` (or drop it) "
+                f"and re-run `make db-init`."
+            )
     for stmt in (
         "grant usage on schema silver to dbt_gold, dbt_proposal",
         "grant select on all tables in schema silver to dbt_gold",
