@@ -6,10 +6,10 @@ import psycopg2
 import pytest
 import yaml
 
-from agents import gold_agent as G
-from agents import gold_sql_guard as GG
-from agents.registry import AGENT_SPECS
-from agents.render import load_prompt, prompt_tokens, render
+from agents.gold import design as G
+from agents.gold import sql_guard as GG
+from agents.core.registry import AGENT_SPECS
+from agents.core.render import load_prompt, prompt_tokens, render
 from gold_fixture import write_fixture_silver
 from pipeline.common.db import connect, list_tables
 from pipeline.silver.contracts import ColumnSpec, SchemaContract, save_contract
@@ -400,8 +400,10 @@ def test_guard_allows_plain_literals_and_comments():
 
 def test_existing_gold_models_pass_the_guard():
     from pathlib import Path
-    gold = Path(G.__file__).resolve().parents[1] / "pipeline" / "gold_dbt" / "models" / "gold"
-    for f in sorted(gold.glob("*.sql")):
+    gold = Path(G.__file__).resolve().parents[2] / "pipeline" / "gold_dbt" / "models" / "gold"
+    files = sorted(gold.glob("*.sql"))
+    assert files, f"no gold models found under {gold}"
+    for f in files:
         if f.stem in ("dim_date", "fct_tickets"):  # generator / Jinja loop: deliberately outside the agent allowlist
             continue
         errs = G.static_errors(prop(model(name=f.stem, sql=f.read_text())), CONTRACT)
@@ -504,7 +506,7 @@ def test_json_predicate_does_not_crash_the_guard():
 
 
 def test_unexpected_guard_exception_becomes_value_free_error(monkeypatch):
-    import agents.gold_sql_guard as GG
+    import agents.gold.sql_guard as GG
 
     def boom(*a, **k):
         raise AttributeError("secret-value-123")
@@ -517,7 +519,7 @@ def test_unexpected_guard_exception_becomes_value_free_error(monkeypatch):
 
 
 def test_substitution_toggle_shares_one_lock():
-    import agents.tools as T
+    import agents.evidence.tools as T
     import pipeline.common.spark as PS
     assert T.no_variable_substitution is PS.no_variable_substitution
 
@@ -782,7 +784,7 @@ def test_prompt_snapshot():
 
 def test_domain_md_has_headings_only():
     from pathlib import Path
-    text = (Path(G.__file__).resolve().parents[1] / "config" / "domain.md").read_text()
+    text = (Path(G.__file__).resolve().parents[2] / "config" / "domain.md").read_text()
     assert "## Users" in text and "## Decisions" in text
 
 

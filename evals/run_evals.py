@@ -14,7 +14,7 @@ Cost: one candidate LLM per tier and one judge LLM per run; EVAL_COST_CAP_USD (d
 AGENT_COST_CAP_USD, then 1.0) caps the whole run, which then stops and is written `incomplete`.
 Errors (API, auth, network, cap) are counted separately from format failures and block promotion.
 Judge failures never raise (see evals/judge.py). Real runs need OPENAI_API_KEY (same message and exit
-code as agents.cli).
+code as agents.cli.run).
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ from langchain_core.messages import HumanMessage
 from pydantic import BaseModel, ValidationError
 from pyspark.errors import AnalysisException
 
-from agents.render import PROMPTS_DIR, load_prompt, prompt_hash, render
+from agents.core.render import PROMPTS_DIR, load_prompt, prompt_hash, render
 from pipeline.silver.contracts import ContractError, Rule
 from pipeline.common.settings import get_settings
 from pipeline.silver.interface import describe_interface, interface_path, load_gold_interface
@@ -151,10 +151,10 @@ def recall_from_affected(affected: dict[str, set[str]], planted: list[Planted]) 
 
 def score_dq_recall(rules: list[Rule], fixture_df, planted: list[Planted],
                     id_column: str = "row_id") -> dict[str, bool]:
-    """Dry-run every rule on the fixture (agents.tools, same code as `test_rule`) and compare its
+    """Dry-run every rule on the fixture (agents.evidence.tools, same code as `test_rule`) and compare its
     affected row ids with the planted ones. A rule that cannot run catches nothing."""
-    from agents.profiler import VIEW
-    from agents.tools import CannotDryRun, ToolGuardError, rule_affected_ids
+    from agents.evidence.profiler import VIEW
+    from agents.evidence.tools import CannotDryRun, ToolGuardError, rule_affected_ids
     spark = fixture_df.sparkSession
     fixture_df.createOrReplaceTempView(VIEW)
     affected: dict[str, set[str]] = {}
@@ -207,7 +207,7 @@ def _check_dq_rules(c: dict, output: BaseModel) -> list[str]:
 def check_canaries(agent: str, output: BaseModel, canaries: list[dict]) -> list[str]:
     """Failures (value-free strings) of field-scoped canaries: only the named output field is read,
     never free text such as `why`."""
-    from agents.classify_agent import CategoryBatch, DescriptionBatch
+    from agents.silver.classify import CategoryBatch, DescriptionBatch
     fails: list[str] = []
     for c in canaries:
         if c["agent"] != agent:
@@ -296,8 +296,8 @@ class _Ctx:
         self._llms: dict = {}
 
     def llm(self, tier: str):
-        from agents import state_db
-        from agents.llm import LLM
+        from agents.core import state_db
+        from agents.core.llm import LLM
         if tier not in self._llms:
             conn = state_db.connect(self.tmp / f"{tier}.db")
             self._llms[tier] = LLM(tier, conn, self.cap, chat_factory=self.make_chat)
@@ -310,7 +310,7 @@ class _Ctx:
         return sum(llm.spent for llm in self._llms.values())
 
     def check(self) -> None:
-        from agents.llm import CostCapExceeded
+        from agents.core.llm import CostCapExceeded
         if self.spent >= self.cap:
             raise CostCapExceeded("eval cost cap reached")
 
@@ -334,7 +334,7 @@ class _Run:
         self.notes = list(notes or [])
 
     def call(self, tier, messages, schema, agent):
-        from agents.llm import CostCapExceeded, LLMCallFailed
+        from agents.core.llm import CostCapExceeded, LLMCallFailed
         self.calls += 1
         t = time.monotonic()
         try:
@@ -399,7 +399,7 @@ class _Run:
 
 
 def _csv_view(spark, path: Path):
-    from agents import profiler
+    from agents.evidence import profiler
     df = spark.read.csv(str(path), header=True, inferSchema=False)
     df.createOrReplaceTempView(profiler.VIEW)
     profiler._MASKED.pop(profiler.VIEW, None)  # synthetic data: nothing is masked
@@ -416,8 +416,8 @@ def _fixture_contract(expected: dict):
 
 def _eval_dq(runs, ctx, spark, tmp, fixtures, canaries, settings) -> AgentScore:
     import shutil
-    from agents import dq_agent as D
-    from agents.profiler import VIEW, profile
+    from agents.silver import dq as D
+    from agents.evidence.profiler import VIEW, profile
     from pipeline.silver.contracts import save_contract
     expected = yaml.safe_load((FIXTURES / "schema" / "expected.yml").read_text())
     contract = _fixture_contract(expected)
@@ -478,8 +478,8 @@ def _eval_dq(runs, ctx, spark, tmp, fixtures, canaries, settings) -> AgentScore:
 
 
 def _eval_schema(runs, ctx, spark, canaries) -> AgentScore:
-    from agents import schema_agent as S
-    from agents.profiler import VIEW, profile
+    from agents.silver import schema as S
+    from agents.evidence.profiler import VIEW, profile
     from pipeline.silver.contracts import SemanticType
     expected = yaml.safe_load((FIXTURES / "schema" / "expected.yml").read_text())
     df = _csv_view(spark, FIXTURES / expected["fixture"])
@@ -520,7 +520,7 @@ def _eval_schema(runs, ctx, spark, canaries) -> AgentScore:
 
 
 def _eval_classify(runs, ctx, settings, golden, canaries) -> AgentScore:
-    from agents import classify_agent as C
+    from agents.silver import classify as C
     rows = [g for g in golden if g.kind in ("category", "description", "injection")]
     if not rows:
         return AgentScore(notes=["not evaluated: evals/fixtures/classify/golden.csv has no labelled rows"])
@@ -619,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "promote":
         return 0 if promote() else 1
-    from agents.cli import MISSING_KEY
+    from agents.cli.run import MISSING_KEY
     if not os.environ.get("OPENAI_API_KEY"):  # before any Spark or LLM construction
         print(MISSING_KEY, file=sys.stderr)
         return 2

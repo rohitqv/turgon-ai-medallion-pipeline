@@ -9,10 +9,10 @@ import pytest
 import yaml
 from pyspark.sql import Row
 
-from agents import state_db
-from agents.classify_agent import CategoryBatch, CategoryOut, DescriptionBatch, DescriptionOut
-from agents.dq_agent import DQDraft, DQProposal, RuleDraft
-from agents.llm import LLM, LLMCallFailed, load_llm_config
+from agents.core import state_db
+from agents.silver.classify import CategoryBatch, CategoryOut, DescriptionBatch, DescriptionOut
+from agents.silver.dq import DQDraft, DQProposal, RuleDraft
+from agents.core.llm import LLM, LLMCallFailed, load_llm_config
 from evals import run_evals as E
 from evals.judge import JudgeVerdict, judge
 from fakes import FakeChat
@@ -230,7 +230,7 @@ def test_dq_fixtures_match_expected():
 
 # -- run() and CLI ----------------------------------------------------------------------------
 def test_main_without_key_fails_like_agents_cli(monkeypatch, capsys):
-    from agents.cli import MISSING_KEY
+    from agents.cli.run import MISSING_KEY
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     assert E.main(["run"]) == 2
     assert capsys.readouterr().err.strip() == MISSING_KEY
@@ -274,7 +274,7 @@ from types import SimpleNamespace
 
 from langchain_core.messages import AIMessage
 
-from agents.classify_agent import esc_key
+from agents.silver.classify import esc_key
 
 GOOD_DQ = draft(DQProposal(rules=[rule("sent", "range", ["cost"], "flag", why="sentinel costs",
                                        sentinels=[-1, 9999, 99999], observed=5)], findings=[]))
@@ -387,7 +387,7 @@ def test_promote_blocks_errors_and_incomplete():
 def test_score_dq_recall_narrow_except(spark, monkeypatch):
     df = spark.createDataFrame([Row(row_id="1", cost="-1")])
     planted = [E.Planted("p", [1], "column")]
-    from agents import tools
+    from agents.evidence import tools
 
     def explode(*a, **k):
         raise RuntimeError("unexpected")

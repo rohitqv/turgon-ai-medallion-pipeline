@@ -6,11 +6,11 @@ import pytest
 from langchain_core.tools import tool
 from pydantic import BaseModel
 
-from agents import render, state_db
-from agents.approve import AGENT_SPECS, main as approve_main
-from agents.graph import (AgentSpec, ReviewResult, RiskFlag, build_graph, make_checkpointer,
+from agents.core import render, state_db
+from agents.cli.approve import AGENT_SPECS, main as approve_main
+from agents.core.graph import (AgentSpec, ReviewResult, RiskFlag, build_graph, make_checkpointer,
                           resume, run_agent)
-from agents.llm import LLM
+from agents.core.llm import LLM
 from pipeline.common.settings import get_settings
 from fakes import FakeChat, tool_call_msg
 
@@ -180,7 +180,7 @@ def test_summary_resists_injected_markdown(env):
 
 
 def test_llm_error_marks_needs_human_and_reraises(env):
-    from agents.llm import CostCapExceeded
+    from agents.core.llm import CostCapExceeded
 
     class Boom(FakeChat):
         def with_structured_output(self, schema, **kw):
@@ -216,17 +216,17 @@ def test_registry_shared_under_dash_m(env, tmp_path):
     mod = tmp_path / "plug"
     mod.mkdir()
     (mod / "regtest_agent.py").write_text(
-        "from agents.registry import register\nregister('regtest', lambda s: None)\n")
+        "from agents.core.registry import register\nregister('regtest', lambda s: None)\n")
     conn = state_db.connect(env.agent_db)
     pid = state_db.create_proposal(conn, "regtest", "k")
     e = {**os.environ, "PROJECT_ROOT": str(env.root), "AGENT_MODULES": "regtest_agent",
          "PYTHONPATH": f"{mod}:{os.environ.get('PYTHONPATH', '')}"}
     # factory returns None -> proves the spec was found (otherwise "not registered")
-    p = subprocess.run([sys.executable, "-m", "agents.approve", "reject", pid, "--reason", "r",
+    p = subprocess.run([sys.executable, "-m", "agents.cli.approve", "reject", pid, "--reason", "r",
                         "--by", "x"], env=e, capture_output=True, text=True)
     assert "not registered" not in p.stderr
     assert p.returncode in (0, 1)
-    p2 = subprocess.run([sys.executable, "-m", "agents.approve", "reject", "nope", "--reason", "r",
+    p2 = subprocess.run([sys.executable, "-m", "agents.cli.approve", "reject", "nope", "--reason", "r",
                          "--by", "x"], env=e, capture_output=True, text=True)
     assert "no such proposal" in p2.stderr
 

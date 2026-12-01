@@ -9,9 +9,9 @@ import yaml
 from langchain_core.messages import AIMessage
 from pyspark.sql import Row
 
-from agents import classify_agent as C
-from agents import state_db
-from agents.llm import LLM
+from agents.silver import classify as C
+from agents.core import state_db
+from agents.core.llm import LLM
 from pipeline.silver.contracts import ColumnSpec, EnrichmentSpec, SchemaContract, save_contract
 from pipeline.common.text import normalize_python
 from snapshot import assert_snapshot

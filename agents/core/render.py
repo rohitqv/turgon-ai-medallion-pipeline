@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-PROMPTS_DIR = Path(__file__).parent / "prompts"
+PROMPTS_DIR = Path(__file__).parents[1] / "prompts"
 _PLACEHOLDER = re.compile(r"\{\{[^{}]*\}\}")
 _FRONT = re.compile(r"\A---\n(.*?)\n---\n?", re.DOTALL)
 

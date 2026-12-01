@@ -11,8 +11,8 @@ from dataclasses import dataclass
 from langchain_core.messages import HumanMessage
 from pydantic import BaseModel
 
-from agents.llm import LLM
-from agents.render import render
+from agents.core.llm import LLM
+from agents.core.render import render
 
 MAX_REASON = 200
 

@@ -1,7 +1,7 @@
 """Gold design agent: proposes new dbt models (marts/dims) on top of silver.
 
 LLM-written dbt SQL is executed by Postgres, so validation is a security guard first (see
-agents/gold_sql_guard.py): every model must be a single SELECT/WITH body whose only Jinja is `ref()`, `source('silver', ..)`
+agents/gold/sql_guard.py): every model must be a single SELECT/WITH body whose only Jinja is `ref()`, `source('silver', ..)`
 and the project's `dim_key()` macro; no raw `silver.`/`bronze.`/`meta.` table names, no DDL/DML,
 no hooks, no column the silver contract tags `sensitivity: pii` (read from the contract, never
 hard-coded; `submitted_by` is always forbidden too). Only then is the proposal built by dbt in a
@@ -35,11 +35,11 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel
 
-from agents.gold_sql_guard import sql_errors
-from agents.graph import AgentSpec
-from agents.profiler import masked_bronze, profile, resolve_pii
-from agents.registry import register
-from agents.tools import make_tools
+from agents.gold.sql_guard import sql_errors
+from agents.core.graph import AgentSpec
+from agents.evidence.profiler import masked_bronze, profile, resolve_pii
+from agents.core.registry import register
+from agents.evidence.tools import make_tools
 from pipeline.common.db import columns, read_table, readable_columns, reset_schema
 from pipeline.orchestration.dbt_runner import run_dbt
 from pipeline.common.settings import Settings

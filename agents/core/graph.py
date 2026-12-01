@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -16,9 +15,9 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel
 
-from agents import state_db
-from agents.llm import LLM
-from agents.render import load_prompt, render
+from agents.core import state_db
+from agents.core.llm import LLM, cost_cap
+from agents.core.render import load_prompt, render
 from pipeline.common.settings import Settings
 
 MAX_GENERATE_TOOL_CALLS = 8
@@ -204,10 +203,6 @@ def make_checkpointer(settings: Settings) -> SqliteSaver:
     return _RollbackJournalSaver(sqlite3.connect(str(settings.agent_db), check_same_thread=False))
 
 
-def _cap() -> float:
-    return float(os.environ.get("AGENT_COST_CAP_USD", "1.0"))
-
-
 def _config(proposal_id: str) -> dict:
     return {"configurable": {"thread_id": proposal_id}}
 
@@ -270,8 +265,8 @@ def rejection_feedback(last: dict, settings: Settings) -> str:
 def run_agent(spec: AgentSpec, settings: Settings, *, llm_mid: LLM | None = None,
               llm_review: LLM | None = None, kind: str = "proposal") -> str:
     conn = state_db.connect(settings.agent_db)
-    llm_mid = llm_mid or LLM("mid", conn, _cap())
-    llm_review = llm_review or LLM("judge", conn, _cap())
+    llm_mid = llm_mid or LLM("mid", conn, cost_cap())
+    llm_review = llm_review or LLM("judge", conn, cost_cap())
     rejected = last_rejection(conn, spec.name, kind)
     feedback = rejection_feedback(rejected, settings) if rejected else None
     pid = state_db.create_proposal(conn, spec.name, kind)

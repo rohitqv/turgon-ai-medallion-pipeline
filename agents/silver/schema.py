@@ -2,7 +2,7 @@
 
 Two modes share one graph spec; `AgentSpec.prompt` picks the generate prompt
 (`generate.md` for "initial", `drift.md` for "drift"). Validation is code, not the LLM: parse
-rates come from `agents.tools.cast_stats` (the function behind the `test_cast` tool).
+rates come from `agents.evidence.tools.cast_stats` (the function behind the `test_cast` tool).
 Spark is created lazily, so building the spec (and approving a proposal) never starts Spark.
 """
 from __future__ import annotations
@@ -17,10 +17,10 @@ import yaml
 from pydantic import BaseModel
 from pyspark.sql.types import StringType, StructField, StructType
 
-from agents.graph import AgentSpec
-from agents.profiler import masked_bronze, profile, resolve_pii
-from agents.registry import register
-from agents.tools import ToolGuardError, _view, cast_stats, make_tools
+from agents.core.graph import AgentSpec
+from agents.evidence.profiler import masked_bronze, profile, resolve_pii
+from agents.core.registry import register
+from agents.evidence.tools import ToolGuardError, _view, cast_stats, make_tools
 import pipeline.bronze.ingest as bronze
 from pipeline.common.settings import Settings
 from pipeline.silver.contracts import ColumnSpec, SchemaContract, SemanticType, load_contract, save_contract
@@ -219,6 +219,6 @@ def schema_spec(settings: Settings, mode: Literal["initial", "drift"] = "initial
     )
 
 
-# The CLI resume path (agents.approve) rebuilds the initial-mode spec: promote is mode-independent
+# The CLI resume path (agents.cli.approve) rebuilds the initial-mode spec: promote is mode-independent
 # (it just saves the approved contract), so drift proposals promote correctly through it.
 register("schema", lambda settings: schema_spec(settings, "initial"))

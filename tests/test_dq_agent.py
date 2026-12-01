@@ -5,9 +5,9 @@ import pytest
 import yaml
 from pyspark.sql import Row
 
-from agents import dq_agent as D
-from agents.registry import AGENT_SPECS
-from agents.render import load_prompt, prompt_tokens, render
+from agents.silver import dq as D
+from agents.core.registry import AGENT_SPECS
+from agents.core.render import load_prompt, prompt_tokens, render
 from pipeline.silver.contracts import (ColumnSpec, IncidentSpec, Rule, RuleSet, SchemaContract, load_rules,
                                        save_contract, save_rules)
 

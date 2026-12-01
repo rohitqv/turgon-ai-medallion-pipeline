@@ -17,7 +17,7 @@ models:
   medallion_gold:
     +materialized: table
     +schema: gold
-    # Validation workspace of the gold agent (agents/gold_agent.py): written and removed per
+    # Validation workspace of the gold agent (agents/gold/design.py): written and removed per
     # validation, never committed. With the generate_schema_name override this lands in exactly
     # `gold_proposal` (no target-schema prefix), so trial tables never touch `gold`.
     # Disabled unless the agent's validation passes `--vars '{gold_proposals: true}'`, so a normal
