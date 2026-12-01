@@ -1,0 +1,54 @@
+version: 2
+models:
+- name: mart_incident_monthly_workflow
+  description: Incident openings and completions by building, category and event month.
+    Net inflow compares dated events, not historical backlog. Missing roots remain
+    in the undated opening bucket. Flagged or unrecognized workflow states are unclassified.
+    Creation and resolution date flags, resolution presence flags, status-date conflicts,
+    and unusable dates prevent dating affected events. Other flags do not screen counts.
+    Coverage spans all months in each building-category slice.
+  columns:
+  - name: workflow_slice_key
+    tests:
+    - unique
+    - not_null
+  - name: is_undated_bucket
+    tests:
+    - not_null
+  - name: opening_count
+    tests:
+    - not_null
+  - name: terminal_count
+    tests:
+    - not_null
+- name: mart_duplicate_claim_review_queue
+  description: Ticket-level queue for auditing recorded duplicate claims without changing
+    incident membership. Only finite, unflagged opening dates are compared. Other
+    flags do not screen claims. Building coverage includes unmatched claims.
+  columns:
+  - name: ticket_id
+    tests:
+    - unique
+    - not_null
+    - relationships:
+        to: ref('fct_tickets')
+        field: ticket_id
+  - name: matched_ticket_id
+    tests:
+    - relationships:
+        to: ref('fct_tickets')
+        field: ticket_id
+  - name: has_comparable_opening_dates
+    tests:
+    - not_null
+  - name: claim_review_state
+    tests:
+    - not_null
+    - accepted_values:
+        values:
+        - target_not_found
+        - self_reference
+        - target_opened_later
+        - check_opening_dates
+        - already_linked
+        - separate_incidents_review
