@@ -190,10 +190,16 @@ def build_graph(spec: AgentSpec, llm_mid: LLM | None, llm_review: LLM | None, ch
 def make_checkpointer(settings: Settings) -> PostgresSaver:
     """Checkpoints live in the `agent` schema (the agent role's search_path). The caller owns
     the returned saver's `conn` and must close it."""
-    conn = psycopg.connect(**state_db.conninfo(settings), autocommit=True, prepare_threshold=0,
-                           row_factory=dict_row)
-    saver = PostgresSaver(conn)
-    saver.setup()
+    conn = None
+    try:
+        conn = psycopg.connect(**state_db.conninfo(settings), autocommit=True, prepare_threshold=0,
+                               row_factory=dict_row)
+        saver = PostgresSaver(conn)
+        saver.setup()
+    except psycopg.Error as e:  # never echo e: CLI output stays data-free
+        if conn is not None:
+            conn.close()
+        raise state_db.StateStoreUnavailable(state_db.UNAVAILABLE) from e
     return saver
 
 
@@ -265,8 +271,8 @@ def run_agent(spec: AgentSpec, settings: Settings, *, llm_mid: LLM | None = None
         llm_review = llm_review or LLM("judge", conn, cost_cap())
         rejected = last_rejection(conn, spec.name, kind)
         feedback = rejection_feedback(rejected, settings) if rejected else None
+        saver = make_checkpointer(settings)  # before the proposal row: no row without a checkpoint
         pid = state_db.create_proposal(conn, spec.name, kind)
-        saver = make_checkpointer(settings)
         return _run(spec, settings, conn, saver, llm_mid, llm_review, pid, rejected, feedback)
     finally:
         if saver is not None:

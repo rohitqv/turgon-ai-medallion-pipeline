@@ -38,6 +38,10 @@ def collect(settings: Settings) -> dict:
         raise state_db.StateStoreUnavailable(state_db.UNAVAILABLE) from e
     try:
         conn.read_only = True
+        if not conn.execute(
+                "SELECT CASE WHEN to_regnamespace('agent') IS NULL THEN false "
+                "ELSE has_schema_privilege('agent', 'USAGE') END AS ok").fetchone()["ok"]:
+            raise state_db.StateStoreUnavailable(state_db.UNAVAILABLE)
         if _has(conn, "llm_calls"):
             for r in conn.execute(
                     "SELECT agent, COUNT(*) AS n, COALESCE(SUM(input_tokens),0) AS i, "

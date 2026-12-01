@@ -276,3 +276,11 @@ def test_cost_cap_reads_env(monkeypatch):
     monkeypatch.setenv("AGENT_COST_CAP_USD", "2.5")
     assert llm.cost_cap() == 2.5
     assert not hasattr(graph, "_cap")
+
+
+def test_run_without_agent_schema_prints_unavailable(keyed, capsys):
+    from test_state_unavailable import drop_agent_schema
+    drop_agent_schema(keyed)
+    assert cli.main(["run", "--name", "dq"], settings=keyed) != 0
+    err = capsys.readouterr().err
+    assert state_db.UNAVAILABLE in err and "Traceback" not in err

@@ -81,11 +81,14 @@ def connect(settings: Settings, *, scratch: bool = False) -> psycopg.Connection:
     info = conninfo(settings)
     if scratch:
         info["options"] = "-c search_path=pg_temp"
+    conn = None
     try:
         conn = psycopg.connect(**info, autocommit=True, row_factory=dict_row)
         with _LOCK:
             conn.execute(_SCHEMA)
-    except psycopg.OperationalError as e:
+    except psycopg.Error as e:  # unreachable, no `agent` schema, no privilege: never echo e
+        if conn is not None:
+            conn.close()
         raise StateStoreUnavailable(UNAVAILABLE) from e
     return conn
 

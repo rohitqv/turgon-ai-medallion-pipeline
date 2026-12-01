@@ -558,7 +558,11 @@ def main(argv: list[str] | None = None) -> int:
     p_q.add_argument("--by", default="human")
     args = ap.parse_args(argv)
     settings = get_settings()
-    conn = state_db.connect(settings)
+    try:
+        conn = state_db.connect(settings)
+    except state_db.StateStoreUnavailable:
+        print(state_db.UNAVAILABLE, file=sys.stderr)
+        return 2
     if args.cmd in ("taxonomy", "run"):
         llm = LLM("cheap", conn, cost_cap_usd=cost_cap())
         spark = LazySpark(settings, "classify_agent")
