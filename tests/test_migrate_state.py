@@ -88,7 +88,7 @@ def _src_rows(path: Path, sql: str) -> list[dict]:
 
 def _counts(conn) -> dict:
     return {t: conn.execute(f"SELECT count(*) AS n FROM {t}").fetchone()["n"]
-            for t in TABLES if t != "classify_queued"}
+            for t in TABLES}
 
 
 def test_migrate_copies_all_rows(src, agent_settings, conn):
@@ -136,9 +136,18 @@ def test_refuses_missing_file(tmp_path, agent_settings):
 
 def test_mismatch_rolls_back(src, agent_settings, conn, monkeypatch):
     real = migrate_state._count
-    monkeypatch.setattr(migrate_state, "_count",
-                        lambda c, t: real(c, t) + 1 if t == "enrichment" else real(c, t))
-    with pytest.raises(MigrationRefused):
+    seen = {"enrichment": 0}
+
+    def count(c, table):
+        n = real(c, table)
+        if table == "enrichment":
+            seen[table] += 1
+            if seen[table] > 1:  # first call is the emptiness pre-check; lie only after the copy
+                return n + 1
+        return n
+
+    monkeypatch.setattr(migrate_state, "_count", count)
+    with pytest.raises(MigrationRefused, match="mismatch"):
         migrate(src, agent_settings)
     assert all(n == 0 for n in _counts(conn).values())
 
