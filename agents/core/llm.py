@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "llm.yml"
+DEFAULT_TIMEOUT_SECONDS = 180  # per HTTP request; used when llm.yml has no timeout_seconds
 
 
 def cost_cap() -> float:
@@ -85,7 +86,8 @@ class LLM:
             if not os.environ.get("OPENAI_API_KEY"):
                 raise MissingApiKey("OPENAI_API_KEY not set")
             from langchain_openai import ChatOpenAI
-            chat_factory = lambda model: ChatOpenAI(model=model, timeout=60)  # noqa: E731
+            timeout = float(cfg.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS))
+            chat_factory = lambda model: ChatOpenAI(model=model, timeout=timeout)  # noqa: E731
         self.chat = chat_factory(self.model)
 
     @property
