@@ -1,6 +1,5 @@
 """Agent CLI and cost report. No Spark and no network: agent entry points are monkeypatched."""
 import dataclasses
-import sqlite3
 from pathlib import Path
 
 import pytest
@@ -177,17 +176,15 @@ def seed_calls(conn):
                           cost_usd=c, latency_ms=l, status=s)
 
 
-@pytest.mark.skip(reason="report ported to Postgres in Task 4")
-def test_report_aggregates(tmp_path, capsys):
-    db = tmp_path / "agents.db"
-    conn = state_db.connect(db)
+def test_report_aggregates(agent_settings, capsys):
+    conn = state_db.connect(agent_settings)
     seed_calls(conn)
     for agent, status in (("schema", "approved"), ("schema", "rejected"), ("dq", "needs_human")):
         state_db.set_proposal(conn, state_db.create_proposal(conn, agent, "proposal"), status=status)
     C._record_queued(conn, [{"task": "notes", "key": "k", "proposed": "{}", "confidence": 0.5}])
     C._store(conn, "category", "x", {"label": "A"}, 0.95, "auto")
     C._store(conn, "category", "y", {"label": "A"}, 0.5, "human")
-    data = report.collect(db)
+    data = report.collect(agent_settings)
     s, d = data["agents"]["schema"], data["agents"]["dq"]
     assert (s["calls"], s["input_tokens"], s["output_tokens"]) == (2, 110, 55)
     assert s["cost_usd"] == pytest.approx(0.03) and s["avg_latency_ms"] == pytest.approx(300)
@@ -196,20 +193,28 @@ def test_report_aggregates(tmp_path, capsys):
     assert d["needs_human"] == 1
     assert data["classification"]["category"] == {"auto": 1, "human": 1, "queued": 0}
     assert data["classification"]["notes"]["queued"] == 1
-    assert report.main(["--db", str(db)]) == 0
+    assert report.main([], settings=agent_settings) == 0
     out = capsys.readouterr().out
     assert "schema" in out and "0.0300" in out and "classification" in out.lower()
 
 
-@pytest.mark.skip(reason="report ported to Postgres in Task 4")
-def test_report_missing_and_empty_db(tmp_path, capsys):
-    missing = tmp_path / "nope" / "agents.db"
-    assert report.main(["--db", str(missing)]) == 0
-    assert not missing.exists()  # read-only: never created
-    assert "schema" in capsys.readouterr().out
-    empty = tmp_path / "empty.db"
-    sqlite3.connect(empty).close()  # a db with no tables
-    assert report.collect(empty)["agents"]["gold"]["calls"] == 0
+def test_report_empty_schema_creates_nothing(agent_settings):
+    data = report.collect(agent_settings)
+    assert data["agents"]["gold"]["calls"] == 0 and data["classification"]["notes"]["queued"] == 0
+    from pipeline.common.db import connect
+    c = connect(agent_settings)
+    with c, c.cursor() as cur:
+        cur.execute("select count(*) from pg_tables where schemaname = 'agent'")
+        assert cur.fetchone()[0] == 0
+    c.close()
+
+
+def test_report_unreachable_store(agent_settings, capsys):
+    bad = dataclasses.replace(agent_settings, pg=dataclasses.replace(
+        agent_settings.pg, passwords={**agent_settings.pg.passwords, "agent": "wrong"}))
+    assert report.main([], settings=bad) == 2
+    err = capsys.readouterr().err
+    assert state_db.UNAVAILABLE in err and "Traceback" not in err
 
 
 SECRET = "SECRET-ROW-CONTENT-123"
