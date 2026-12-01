@@ -157,3 +157,16 @@ def test_registrations_load_from_new_paths():
     p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, cwd=ROOT)
     assert p.returncode == 0, p.stderr
     assert p.stdout.strip() == "dq,gold,schema"
+
+
+def test_settings_has_no_agent_db():
+    import dataclasses
+    from pipeline.common.settings import Settings
+    assert "agent_db" not in {f.name for f in dataclasses.fields(Settings)}
+
+
+def test_no_sqlite_in_agents():
+    hits = [str(p.relative_to(ROOT)) for p in (ROOT / "agents").rglob("*.py")
+            if re.search(r"\bsqlite3\b|checkpoint\.sqlite", p.read_text())
+            and p.name != "migrate_state.py"]
+    assert hits == []

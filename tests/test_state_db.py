@@ -5,11 +5,8 @@ import pytest
 from agents.core import state_db as db
 
 
-def test_state_db_proposal_lifecycle(tmp_path):
-    conn = db.connect(tmp_path / "a.db")
-    # rollback journal, not WAL: WAL shared memory is not shared across the Docker Desktop bind mount
-    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
-    assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+def test_state_db_proposal_lifecycle(agent_settings):
+    conn = db.connect(agent_settings)
     pid = db.create_proposal(conn, "classifier", "category_map")
     assert re.fullmatch(r"classifier-\d{8}-[0-9a-f]{4}", pid)
     assert [p["id"] for p in db.list_proposals(conn, "proposed")] == [pid]
@@ -21,8 +18,8 @@ def test_state_db_proposal_lifecycle(tmp_path):
         db.set_proposal(conn, pid, status="bogus")
 
 
-def test_cache_and_run_cost(tmp_path):
-    conn = db.connect(tmp_path / "a.db")
+def test_cache_and_run_cost(agent_settings):
+    conn = db.connect(agent_settings)
     assert db.cache_get(conn, "k") is None
     db.cache_put(conn, "k", {"a": 1})
     assert db.cache_get(conn, "k") == {"a": 1}
@@ -33,10 +30,10 @@ def test_cache_and_run_cost(tmp_path):
     assert db.run_cost(conn, "none") == 0.0
 
 
-def test_concurrent_log_call_from_threads(tmp_path):
+def test_concurrent_log_call_from_threads(agent_settings):
     from concurrent.futures import ThreadPoolExecutor
 
-    conn = db.connect(tmp_path / "a.db")
+    conn = db.connect(agent_settings)
 
     def work(i):
         for j in range(25):
@@ -45,30 +42,34 @@ def test_concurrent_log_call_from_threads(tmp_path):
 
     with ThreadPoolExecutor(4) as ex:
         list(ex.map(work, range(4)))
-    assert conn.execute("SELECT COUNT(*) FROM llm_calls").fetchone()[0] == 100
+    assert db._x(conn, "SELECT COUNT(*) AS n FROM llm_calls").fetchone()["n"] == 100
     assert db.run_cost(conn, "p") == pytest.approx(1.0)
 
 
-_ENRICH = "INSERT OR REPLACE INTO enrichment(key, task, payload_json, confidence, approved_by) VALUES (?,?,?,?,?)"
+_ENRICH = ("INSERT INTO enrichment(key, task, payload_json, confidence, approved_by) VALUES (%s,%s,%s,%s,%s) "
+           "ON CONFLICT (task, key) DO UPDATE SET payload_json=excluded.payload_json, "
+           "confidence=excluded.confidence, approved_by=excluded.approved_by")
 
 
-def test_enrichment_same_key_different_tasks(tmp_path):
-    conn = db.connect(tmp_path / "a.db")
-    conn.execute(_ENRICH, ("h", "description", '{"d": 1}', 0.9, "auto"))
-    conn.execute(_ENRICH, ("h", "notes", '{"n": 1}', 0.9, "auto"))
-    assert sorted(r[0] for r in conn.execute("SELECT task FROM enrichment")) == ["description", "notes"]
+def test_enrichment_same_key_different_tasks(agent_settings):
+    conn = db.connect(agent_settings)
+    for task in ("description", "notes"):
+        db._x(conn, _ENRICH, ("h", task, "{}", 0.9, "auto"))
+    db._x(conn, _ENRICH, ("h", "notes", '{"n": 2}', 0.8, "human"))  # upsert, not a duplicate
+    rows = db._x(conn, "SELECT task, payload_json FROM enrichment ORDER BY task").fetchall()
+    assert rows == [{"task": "description", "payload_json": "{}"}, {"task": "notes", "payload_json": '{"n": 2}'}]
 
 
-def test_enrichment_pk_migrated(tmp_path):
-    import sqlite3
-    path = tmp_path / "old.db"
-    old = sqlite3.connect(path)
-    old.execute("CREATE TABLE enrichment(key TEXT PRIMARY KEY, task TEXT, payload_json TEXT, "
-                "confidence REAL, approved_by TEXT)")
-    old.execute("INSERT INTO enrichment VALUES ('h', 'description', '{}', 0.9, 'auto')")
-    old.commit()
-    old.close()
-    conn = db.connect(path)
-    conn.execute(_ENRICH, ("h", "notes", "{}", 0.9, "auto"))
-    assert conn.execute("SELECT count(*) FROM enrichment").fetchone()[0] == 2
-    db.connect(path)  # idempotent on an already-migrated db
+def test_create_proposal_retries_on_id_collision(agent_settings, monkeypatch):
+    conn = db.connect(agent_settings)
+    tokens = iter(["abcd", "abcd", "ef01"])
+    monkeypatch.setattr(db.secrets, "token_hex", lambda n: next(tokens))
+    assert db.create_proposal(conn, "x", "k").endswith("-abcd")
+    assert db.create_proposal(conn, "x", "k").endswith("-ef01")
+
+
+def test_scratch_connection_is_private_to_the_session(agent_settings):
+    conn = db.connect(agent_settings, scratch=True)
+    db.cache_put(conn, "k", {"a": 1})
+    assert db.cache_get(conn, "k") == {"a": 1}
+    assert db.cache_get(db.connect(agent_settings), "k") is None

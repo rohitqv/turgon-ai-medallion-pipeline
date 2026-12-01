@@ -23,7 +23,6 @@ class Settings:
     warehouse_dir: Path
     config_dir: Path
     seeds_dir: Path
-    agent_db: Path
     dbt_dir: Path
     pg: PgSettings
 
@@ -40,6 +39,7 @@ def _pg_from_env() -> PgSettings:
             "pipeline": env("PG_PIPELINE_PASSWORD", "pipeline"),
             "dbt_gold": env("PG_DBT_GOLD_PASSWORD", "dbt_gold"),
             "dbt_proposal": env("PG_DBT_PROPOSAL_PASSWORD", "dbt_proposal"),
+            "agent": env("PG_AGENT_PASSWORD", "agent"),
         },
     )
 
@@ -58,7 +58,6 @@ def get_settings(root: Path | None = None) -> Settings:
         warehouse_dir=state / "warehouse",
         config_dir=config,
         seeds_dir=config / "seeds",
-        agent_db=state / "agents.db",
         dbt_dir=root / "pipeline" / "gold_dbt",
         pg=_pg_from_env(),
     )

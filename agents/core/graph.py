@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,9 +9,11 @@ from typing import Callable, Literal, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
-from langgraph.checkpoint.sqlite import SqliteSaver
+import psycopg
+from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
+from psycopg.rows import dict_row
 from pydantic import BaseModel
 
 from agents.core import state_db
@@ -186,21 +187,20 @@ def build_graph(spec: AgentSpec, llm_mid: LLM | None, llm_review: LLM | None, ch
 
 
 # -- orchestration ------------------------------------------------------------------------
-class _RollbackJournalSaver(SqliteSaver):
-    """SqliteSaver whose setup() leaves the shared agent DB in rollback-journal mode: the base class
-    switches the file to WAL, which is unsafe on the host/VM bind mount (see state_db.connect)."""
-
-    def setup(self) -> None:
-        if self.is_setup:
-            return
-        super().setup()
-        self.conn.execute("PRAGMA journal_mode=DELETE")
-
-
-def make_checkpointer(settings: Settings) -> SqliteSaver:
-    settings.agent_db.parent.mkdir(parents=True, exist_ok=True)
-    # SqliteSaver.from_conn_string is a context manager in this version; own the connection instead.
-    return _RollbackJournalSaver(sqlite3.connect(str(settings.agent_db), check_same_thread=False))
+def make_checkpointer(settings: Settings) -> PostgresSaver:
+    """Checkpoints live in the `agent` schema (the agent role's search_path). The caller owns
+    the returned saver's `conn` and must close it."""
+    conn = None
+    try:
+        conn = psycopg.connect(**state_db.conninfo(settings), autocommit=True, prepare_threshold=0,
+                               row_factory=dict_row)
+        saver = PostgresSaver(conn)
+        saver.setup()
+    except psycopg.Error as e:  # never echo e: CLI output stays data-free
+        if conn is not None:
+            conn.close()
+        raise state_db.StateStoreUnavailable(state_db.UNAVAILABLE) from e
+    return saver
 
 
 def _config(proposal_id: str) -> dict:
@@ -264,13 +264,24 @@ def rejection_feedback(last: dict, settings: Settings) -> str:
 
 def run_agent(spec: AgentSpec, settings: Settings, *, llm_mid: LLM | None = None,
               llm_review: LLM | None = None, kind: str = "proposal") -> str:
-    conn = state_db.connect(settings.agent_db)
-    llm_mid = llm_mid or LLM("mid", conn, cost_cap())
-    llm_review = llm_review or LLM("judge", conn, cost_cap())
-    rejected = last_rejection(conn, spec.name, kind)
-    feedback = rejection_feedback(rejected, settings) if rejected else None
-    pid = state_db.create_proposal(conn, spec.name, kind)
-    graph = build_graph(spec, llm_mid, llm_review, make_checkpointer(settings))
+    conn = state_db.connect(settings)
+    saver = None
+    try:
+        llm_mid = llm_mid or LLM("mid", conn, cost_cap())
+        llm_review = llm_review or LLM("judge", conn, cost_cap())
+        rejected = last_rejection(conn, spec.name, kind)
+        feedback = rejection_feedback(rejected, settings) if rejected else None
+        saver = make_checkpointer(settings)  # before the proposal row: no row without a checkpoint
+        pid = state_db.create_proposal(conn, spec.name, kind)
+        return _run(spec, settings, conn, saver, llm_mid, llm_review, pid, rejected, feedback)
+    finally:
+        if saver is not None:
+            saver.conn.close()
+        conn.close()
+
+
+def _run(spec, settings, conn, saver, llm_mid, llm_review, pid, rejected, feedback) -> str:
+    graph = build_graph(spec, llm_mid, llm_review, saver)
     out_dir = settings.root / "proposals" / spec.name
     out_dir.mkdir(parents=True, exist_ok=True)
     summary = out_dir / f"{pid}.md"
@@ -306,21 +317,28 @@ def resume(spec: AgentSpec, proposal_id: str, decision: dict, settings: Settings
     """Resume the paused thread with {"action","by","reason"}; records the outcome in state_db."""
     if decision.get("action") not in ("approve", "reject"):
         raise ValueError(f"unknown action {decision.get('action')!r}")
-    conn = state_db.connect(settings.agent_db)
-    current = next((r for r in state_db.list_proposals(conn) if r["id"] == proposal_id), None)
-    if current is None:
-        raise ValueError(f"no such proposal {proposal_id}")
-    if decision["action"] == "reject" and current["status"] == "needs_human":
-        state_db.set_proposal(conn, proposal_id, status="rejected", approved_by=decision.get("by"),
-                              reason=decision.get("reason"),
-                              decided_at=datetime.now(timezone.utc).isoformat())
-        return
-    graph = build_graph(spec, None, None, make_checkpointer(settings))
-    if "human_review" not in graph.get_state(_config(proposal_id)).next:
-        raise ValueError(f"proposal {proposal_id} is not awaiting a human decision")
-    graph.invoke(Command(resume=decision), _config(proposal_id))
-    approved = decision["action"] == "approve"
-    state_db.set_proposal(
-        conn, proposal_id, status="approved" if approved else "rejected",
-        approved_by=decision.get("by"), reason=decision.get("reason"),
-        decided_at=datetime.now(timezone.utc).isoformat())
+    conn = state_db.connect(settings)
+    saver = None
+    try:
+        current = next((r for r in state_db.list_proposals(conn) if r["id"] == proposal_id), None)
+        if current is None:
+            raise ValueError(f"no such proposal {proposal_id}")
+        if decision["action"] == "reject" and current["status"] == "needs_human":
+            state_db.set_proposal(conn, proposal_id, status="rejected", approved_by=decision.get("by"),
+                                  reason=decision.get("reason"),
+                                  decided_at=datetime.now(timezone.utc).isoformat())
+            return
+        saver = make_checkpointer(settings)
+        graph = build_graph(spec, None, None, saver)
+        if "human_review" not in graph.get_state(_config(proposal_id)).next:
+            raise ValueError(f"proposal {proposal_id} is not awaiting a human decision")
+        graph.invoke(Command(resume=decision), _config(proposal_id))
+        approved = decision["action"] == "approve"
+        state_db.set_proposal(
+            conn, proposal_id, status="approved" if approved else "rejected",
+            approved_by=decision.get("by"), reason=decision.get("reason"),
+            decided_at=datetime.now(timezone.utc).isoformat())
+    finally:
+        if saver is not None:
+            saver.conn.close()
+        conn.close()

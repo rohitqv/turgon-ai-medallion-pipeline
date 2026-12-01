@@ -42,7 +42,11 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
         p.error("--reason must not be empty")
 
     settings = settings or get_settings()
-    conn = state_db.connect(settings.agent_db)
+    try:
+        conn = state_db.connect(settings)
+    except state_db.StateStoreUnavailable:
+        print(state_db.UNAVAILABLE, file=sys.stderr)
+        return 2
     if args.cmd == "list":
         for r in state_db.list_proposals(conn, args.status):
             print(f"{r['id']}\t{r['agent']}\t{r['status']}\t{r['summary_path'] or '-'}")

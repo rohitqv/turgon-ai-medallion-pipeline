@@ -13,8 +13,8 @@ from pyspark.sql import DataFrame, SparkSession
 
 from pipeline.common.settings import Settings
 
-ROLES = ("pipeline", "dbt_gold", "dbt_proposal")
-SCHEMA_OWNERS = {"silver": "pipeline", "gold": "dbt_gold", "gold_proposal": "dbt_proposal"}
+ROLES = ("pipeline", "dbt_gold", "dbt_proposal", "agent")
+SCHEMA_OWNERS = {"silver": "pipeline", "gold": "dbt_gold", "gold_proposal": "dbt_proposal", "agent": "agent"}
 
 
 def connect(settings: Settings, role: str = "admin"):
@@ -72,13 +72,15 @@ def bootstrap(settings: Settings) -> None:
                 verb = "alter role {} password %s" if cur.fetchone() else "create role {} login password %s"
                 cur.execute(sql.SQL(verb).format(sql.Identifier(role)), (settings.pg.passwords[role],))
                 cur.execute(sql.SQL("alter role {} set search_path = public").format(sql.Identifier(role)))
+            # `agent` owns only its own schema; no other role is granted anything on it.
+            cur.execute("alter role agent set search_path = agent")
             # A runaway LLM-written proposal query (cross joins, generate-heavy SQL) cannot hold the db.
             cur.execute("alter role dbt_proposal set statement_timeout = '60s'")
             cur.execute("revoke create on schema public from public")
             # No CREATE on the database for dbt roles (a role-named schema would hijack another
             # role's search_path). Revoke converges databases bootstrapped by earlier versions.
             cur.execute(
-                sql.SQL("revoke create on database {} from dbt_gold, dbt_proposal").format(
+                sql.SQL("revoke create on database {} from dbt_gold, dbt_proposal, agent").format(
                     sql.Identifier(settings.pg.db)
                 )
             )

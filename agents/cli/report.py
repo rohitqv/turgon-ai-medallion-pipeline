@@ -1,22 +1,22 @@
-"""Plain-text cost and acceptance report: `python -m agents.cli.report [--db PATH]`.
+"""Plain-text cost and acceptance report: `python -m agents.cli.report`.
 
-Read-only: the SQLite file is opened with mode=ro and never created. A missing file or a missing
+Read-only: one read-only Postgres transaction as role `agent`; it never creates tables. A missing
 table reads as zeros. Average latency excludes cache hits (they cost no API round trip).
 """
 from __future__ import annotations
 
 import argparse
-import sqlite3
 import sys
-from pathlib import Path
+
+import psycopg
+from psycopg.rows import dict_row
+
+from agents.core import state_db
+from pipeline.common.settings import Settings, get_settings
 
 AGENTS = ("schema", "dq", "classify", "gold")
 TASKS = ("category", "description", "notes")
 STATUSES = ("approved", "rejected", "needs_human", "proposed")
-
-
-def _tables(conn) -> set[str]:
-    return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
 def _empty_agent() -> dict:
@@ -24,36 +24,48 @@ def _empty_agent() -> dict:
             "avg_latency_ms": 0.0, **{s: 0 for s in STATUSES}}
 
 
-def collect(db: Path) -> dict:
+def _has(conn, table: str) -> bool:
+    return conn.execute("SELECT to_regclass(%s) IS NOT NULL AS present",
+                        (f"agent.{table}",)).fetchone()["present"]
+
+
+def collect(settings: Settings) -> dict:
     agents = {a: _empty_agent() for a in AGENTS}
     cls = {t: {"auto": 0, "human": 0, "queued": 0} for t in TASKS}
-    db = Path(db)
-    if not db.exists():
-        return {"agents": agents, "classification": cls}
-    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
-        have = _tables(conn)
-        if "llm_calls" in have:
-            for a, n, i, o, c, cached, lat in conn.execute(
-                    "SELECT agent, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), "
-                    "COALESCE(SUM(cost_usd),0), SUM(status='cache_hit'), "
-                    "AVG(CASE WHEN status!='cache_hit' THEN latency_ms END) FROM llm_calls GROUP BY agent"):
-                agents.setdefault(a, _empty_agent()).update(
-                    calls=n, input_tokens=i, output_tokens=o, cost_usd=c, cached=cached or 0,
-                    avg_latency_ms=lat or 0.0)
-        if "proposals" in have:
-            for a, s, n in conn.execute("SELECT agent, status, COUNT(*) FROM proposals GROUP BY agent, status"):
-                agents.setdefault(a, _empty_agent())[s] = n
+        conn = psycopg.connect(**state_db.conninfo(settings), row_factory=dict_row)
+    except psycopg.OperationalError as e:
+        raise state_db.StateStoreUnavailable(state_db.UNAVAILABLE) from e
+    try:
+        conn.read_only = True
+        if not conn.execute(
+                "SELECT CASE WHEN to_regnamespace('agent') IS NULL THEN false "
+                "ELSE has_schema_privilege('agent', 'USAGE') END AS ok").fetchone()["ok"]:
+            raise state_db.StateStoreUnavailable(state_db.UNAVAILABLE)
+        if _has(conn, "llm_calls"):
+            for r in conn.execute(
+                    "SELECT agent, COUNT(*) AS n, COALESCE(SUM(input_tokens),0) AS i, "
+                    "COALESCE(SUM(output_tokens),0) AS o, COALESCE(SUM(cost_usd),0) AS c, "
+                    "COUNT(*) FILTER (WHERE status = 'cache_hit') AS cached, "
+                    "AVG(CASE WHEN status != 'cache_hit' THEN latency_ms END) AS lat "
+                    "FROM llm_calls GROUP BY agent"):
+                agents.setdefault(r["agent"], _empty_agent()).update(
+                    calls=int(r["n"]), input_tokens=int(r["i"]), output_tokens=int(r["o"]),
+                    cost_usd=float(r["c"]), cached=int(r["cached"] or 0),
+                    avg_latency_ms=float(r["lat"] or 0.0))
+        if _has(conn, "proposals"):
+            for r in conn.execute("SELECT agent, status, COUNT(*) AS n FROM proposals GROUP BY agent, status"):
+                agents.setdefault(r["agent"], _empty_agent())[r["status"]] = int(r["n"])
         for table, task_expr in (("category_map", "COALESCE(task,'category')"), ("enrichment", "task")):
-            if table in have:
-                for t, by, n in conn.execute(
-                        f"SELECT {task_expr}, approved_by, COUNT(*) FROM {table} GROUP BY 1, 2"):
-                    if t in cls:
-                        cls[t]["auto" if by == "auto" else "human"] += n
-        if "classify_queued" in have:
-            for t, n in conn.execute("SELECT task, COUNT(*) FROM classify_queued GROUP BY task"):
-                if t in cls:
-                    cls[t]["queued"] = n
+            if _has(conn, table):
+                for r in conn.execute(
+                        f"SELECT {task_expr} AS t, approved_by, COUNT(*) AS n FROM {table} GROUP BY 1, 2"):
+                    if r["t"] in cls:
+                        cls[r["t"]]["auto" if r["approved_by"] == "auto" else "human"] += int(r["n"])
+        if _has(conn, "classify_queued"):
+            for r in conn.execute("SELECT task, COUNT(*) AS n FROM classify_queued GROUP BY task"):
+                if r["task"] in cls:
+                    cls[r["task"]]["queued"] = int(r["n"])
     finally:
         conn.close()
     return {"agents": agents, "classification": cls}
@@ -78,14 +90,15 @@ def render(data: dict) -> str:
     return "\n".join("  ".join(str(c).ljust(widths[i]) for i, c in enumerate(r)).rstrip() for r in rows)
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="agents.cli.report")
-    ap.add_argument("--db", default=None, help="agent state db (default: state/agents.db)")
-    args = ap.parse_args(argv)
-    if args.db is None:
-        from pipeline.common.settings import get_settings
-        args.db = get_settings().agent_db
-    print(render(collect(Path(args.db))))
+def main(argv: list[str] | None = None, settings: Settings | None = None) -> int:
+    argparse.ArgumentParser(prog="agents.cli.report").parse_args(argv)
+    if settings is None:
+        settings = get_settings()
+    try:
+        print(render(collect(settings)))
+    except state_db.StateStoreUnavailable:
+        print(state_db.UNAVAILABLE, file=sys.stderr)
+        return 2
     return 0
 
 

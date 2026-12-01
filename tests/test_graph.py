@@ -11,7 +11,6 @@ from agents.cli.approve import AGENT_SPECS, main as approve_main
 from agents.core.graph import (AgentSpec, ReviewResult, RiskFlag, build_graph, make_checkpointer,
                           resume, run_agent)
 from agents.core.llm import LLM
-from pipeline.common.settings import get_settings
 from fakes import FakeChat, tool_call_msg
 
 
@@ -24,14 +23,13 @@ OK_REVIEW = ReviewResult(verdict="concerns", notes="n",
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch):
+def env(tmp_path, monkeypatch, agent_settings):
     prompts = tmp_path / "prompts"
     (prompts / "fake").mkdir(parents=True)
     (prompts / "fake" / "generate.md").write_text("---\ntokens: [topic, profile]\n---\nPropose for {{topic}}. Data: {{profile}}\n")
     shutil.copytree(render.PROMPTS_DIR / "review", prompts / "review")
     monkeypatch.setattr(render, "PROMPTS_DIR", prompts)
-    settings = dataclasses.replace(get_settings(tmp_path), root=tmp_path,
-                                   agent_db=tmp_path / "state" / "agents.db")
+    settings = dataclasses.replace(agent_settings, root=tmp_path)
     return settings
 
 
@@ -51,7 +49,7 @@ def make_spec(promoted: list, executed: list):
 
 
 def llms(settings, mid: FakeChat, rev: FakeChat):
-    conn = state_db.connect(settings.agent_db)
+    conn = state_db.connect(settings)
     return (LLM("mid", conn, 100.0, chat_factory=lambda m: mid),
             LLM("judge", conn, 100.0, chat_factory=lambda m: rev), conn)
 
@@ -143,7 +141,7 @@ def test_reject_records_reason(env):
 def test_resume_survives_new_process(env):
     spec, pid, conn, promoted, _ = run(env, FakeChat(json=[Out(value="good")]),
                                        FakeChat(json=[OK_REVIEW]))
-    spec2 = make_spec(promoted, [])  # brand-new objects, same sqlite file
+    spec2 = make_spec(promoted, [])  # brand-new objects, same checkpoint store
     resume(spec2, pid, {"action": "approve", "by": "carol", "reason": None}, env)
     assert promoted == ["good"] and row(conn, pid)["status"] == "approved"
 
@@ -217,7 +215,7 @@ def test_registry_shared_under_dash_m(env, tmp_path):
     mod.mkdir()
     (mod / "regtest_agent.py").write_text(
         "from agents.core.registry import register\nregister('regtest', lambda s: None)\n")
-    conn = state_db.connect(env.agent_db)
+    conn = state_db.connect(env)
     pid = state_db.create_proposal(conn, "regtest", "k")
     e = {**os.environ, "PROJECT_ROOT": str(env.root), "AGENT_MODULES": "regtest_agent",
          "PYTHONPATH": f"{mod}:{os.environ.get('PYTHONPATH', '')}"}
@@ -294,10 +292,32 @@ def test_no_feedback_when_previous_was_approved(env):
     assert "rejected" not in " ".join(str(m.content) for m in mid2.json_seen[0])
 
 
-def test_agent_db_stays_in_rollback_journal_mode(env):
-    """SqliteSaver.setup() switches its file to WAL; the shared agent DB must stay in DELETE mode
-    (WAL over a host/VM bind mount corrupted the DB once)."""
-    import sqlite3
-    a, b, _ = llms(env, FakeChat(json=[Out(value="good")]), FakeChat(json=[OK_REVIEW]))
-    run_agent(make_spec([], []), env, llm_mid=a, llm_review=b)
-    assert sqlite3.connect(env.agent_db).execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+def _admin_scalar(settings, q):
+    from pipeline.common.db import connect
+    c = connect(settings)
+    with c, c.cursor() as cur:
+        cur.execute(q)
+        v = cur.fetchone()[0]
+    c.close()
+    return v
+
+
+def test_checkpoints_live_in_agent_schema(env):
+    run(env, FakeChat(json=[Out(value="good")]), FakeChat(json=[OK_REVIEW]))
+    assert _admin_scalar(env, "select to_regclass('agent.checkpoints') is not null")
+    assert _admin_scalar(env, "select to_regclass('public.checkpoints') is null")
+
+
+def test_run_agent_closes_its_connections(env):
+    q = "select count(*) from pg_stat_activity where usename = 'agent'"
+    mid = FakeChat(json=[Out(value=f"good{i}") for i in range(3)])
+    rev = FakeChat(json=[OK_REVIEW] * 3)
+    import gc
+    import time
+    gc.collect()  # earlier tests leave unclosed connections for GC; let them go before counting
+    time.sleep(0.5)
+    a, b, _ = llms(env, mid, rev)  # the test's own connection, opened before counting
+    before = _admin_scalar(env, q)
+    for _ in range(3):
+        run_agent(make_spec([], []), env, llm_mid=a, llm_review=b)
+    assert _admin_scalar(env, q) == before

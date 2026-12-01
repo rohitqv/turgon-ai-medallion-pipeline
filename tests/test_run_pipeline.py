@@ -23,7 +23,6 @@ def _project(tmp_path: Path, settings):
     return dataclasses.replace(
         base, root=root, raw_dir=root / "data" / "raw", config_dir=root / "config",
         seeds_dir=root / "config" / "seeds", state_dir=state, warehouse_dir=state / "warehouse",
-        agent_db=state / "agents.db",
     )
 
 

@@ -38,8 +38,8 @@ class FakeChat:
 
 
 @pytest.fixture
-def conn(tmp_path):
-    return db.connect(tmp_path / "a.db")
+def conn(agent_settings):
+    return db.connect(agent_settings)
 
 
 def make(conn, chat, cap=10.0, tier="cheap"):
@@ -86,7 +86,7 @@ def test_call_json_retries_once_on_malformed_then_fails(conn):
     with pytest.raises(LLMCallFailed) as ei:
         make(conn, chat).call_json(MSG, Out, agent="t", proposal_id="p")
     assert chat.calls == 2 and "bad json" in str(ei.value.last_error)
-    assert conn.execute("SELECT status FROM llm_calls").fetchone()[0] == "failed"
+    assert conn.execute("SELECT status FROM llm_calls").fetchone()["status"] == "failed"
 
 
 def test_timeout_then_success(conn):
@@ -125,7 +125,7 @@ def test_unknown_model_price_is_zero(conn, tmp_path):
     chat = FakeChat([Out(label="a")])
     llm = LLM("cheap", conn, 1.0, chat_factory=lambda m: chat, config_path=cfg)
     llm.call_json(MSG, Out, agent="t", proposal_id="p")
-    assert conn.execute("SELECT cost_usd FROM llm_calls").fetchone()[0] == 0.0
+    assert conn.execute("SELECT cost_usd FROM llm_calls").fetchone()["cost_usd"] == 0.0
 
 
 def test_chat_with_tools_logs_and_retries_timeout(conn):
@@ -142,7 +142,7 @@ def test_chat_with_tools_logs_and_retries_timeout(conn):
     chat = ToolChat([TimeoutError(), msg])
     out = make(conn, chat).chat_with_tools(MSG, [], agent="t", proposal_id="p")
     assert out is msg and chat.calls == 2
-    assert conn.execute("SELECT input_tokens FROM llm_calls").fetchone()[0] == 10
+    assert conn.execute("SELECT input_tokens FROM llm_calls").fetchone()["input_tokens"] == 10
 
 
 def test_missing_api_key(conn, monkeypatch):
@@ -179,7 +179,7 @@ def test_call_json_non_retryable_first_error_no_retry(conn):
     with pytest.raises(LLMCallFailed):
         make(conn, chat).call_json(MSG, Out, agent="t", proposal_id="p")
     assert chat.calls == 1
-    assert conn.execute("SELECT status FROM llm_calls").fetchone()[0] == "failed"
+    assert conn.execute("SELECT status FROM llm_calls").fetchone()["status"] == "failed"
 
 
 class ToolChat(FakeChat):
@@ -196,7 +196,7 @@ def test_chat_with_tools_non_retryable_error(conn):
     with pytest.raises(LLMCallFailed) as ei:
         make(conn, chat).chat_with_tools(MSG, [], agent="t", proposal_id="p")
     assert isinstance(ei.value.last_error, RateLimited) and chat.calls == 1
-    assert conn.execute("SELECT status FROM llm_calls").fetchone()[0] == "failed"
+    assert conn.execute("SELECT status FROM llm_calls").fetchone()["status"] == "failed"
 
 
 def test_chat_with_tools_two_timeouts_fail(conn):
@@ -204,7 +204,7 @@ def test_chat_with_tools_two_timeouts_fail(conn):
     with pytest.raises(LLMCallFailed):
         make(conn, chat).chat_with_tools(MSG, [], agent="t", proposal_id="p")
     assert chat.calls == 2
-    assert conn.execute("SELECT status FROM llm_calls").fetchone()[0] == "failed"
+    assert conn.execute("SELECT status FROM llm_calls").fetchone()["status"] == "failed"
 
 
 def test_parse_failure_then_timeout_is_two_invocations(conn):
