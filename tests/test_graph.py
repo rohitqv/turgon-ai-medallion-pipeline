@@ -321,3 +321,28 @@ def test_run_agent_closes_its_connections(env):
     for _ in range(3):
         run_agent(make_spec([], []), env, llm_mid=a, llm_review=b)
     assert _admin_scalar(env, q) == before
+
+
+def _md_spec():
+    """A spec whose artifact is Markdown, like the gold agent's: same suffix as the summary."""
+    return dataclasses.replace(make_spec([], []),
+                               render_artifact=lambda m: ("md", f"# Artifact\nFULL-SQL {m.value}\n"))
+
+
+def test_markdown_artifact_is_not_overwritten_by_summary(env):
+    a, b, conn = llms(env, FakeChat(json=[Out(value="good")]), FakeChat(json=[OK_REVIEW]))
+    pid = run_agent(_md_spec(), env, llm_mid=a, llm_review=b)
+    r = row(conn, pid)
+    assert r["artifact_path"] != r["summary_path"]
+    assert (env.root / r["artifact_path"]).read_text() == "# Artifact\nFULL-SQL good\n"
+    assert (env.root / r["summary_path"]).read_text().startswith(f"# Proposal {pid}")
+
+
+def test_rejection_feedback_carries_full_markdown_artifact(env):
+    from agents.core.graph import last_rejection, rejection_feedback
+    spec = _md_spec()
+    a, b, conn = llms(env, FakeChat(json=[Out(value="good")]), FakeChat(json=[OK_REVIEW]))
+    pid = run_agent(spec, env, llm_mid=a, llm_review=b)
+    resume(spec, pid, {"action": "reject", "by": "me", "reason": "too broad"}, env)
+    feedback = rejection_feedback(last_rejection(conn, "fake", "proposal"), env)
+    assert "FULL-SQL good" in feedback and f"# Proposal {pid}" not in feedback
