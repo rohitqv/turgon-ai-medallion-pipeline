@@ -7,7 +7,7 @@ RUN = docker compose run --rm app
 DEV_UP = $(shell docker compose ps --status running --services 2>/dev/null | grep -qx dev && echo 1)
 PYTEST = $(if $(DEV_UP),docker compose exec dev,docker compose run --rm app) pytest
 
-.PHONY: dev-up dev-down test-file run test agents agent approve-classify approve-taxonomy review approve reject eval eval-promote trace docs drift-demo agent-report migrate-agent-state db-init dbt
+.PHONY: dev-up dev-down test-file run test agents agent approve-classify approve-taxonomy review approve reject eval eval-promote trace docs drift-demo agent-report llm-call migrate-agent-state db-init dbt
 
 run:
 	$(RUN) python -m pipeline.orchestration.run_pipeline
@@ -72,6 +72,10 @@ drift-demo:
 
 agent-report:
 	$(RUN) python -m agents.cli.report
+
+# make llm-call [id=186] [proposal=gold-20261201-6d12] [limit=50]: with id, one call's full prompt and output; else a list
+llm-call:
+	$(RUN) python -m agents.cli.llm_call $(if $(id),--id $(id)) $(if $(proposal),--proposal $(proposal)) $(if $(limit),--limit $(limit))
 
 migrate-agent-state:
 	$(RUN) python -m agents.cli.migrate_state $(if $(abandon),--abandon-pending)

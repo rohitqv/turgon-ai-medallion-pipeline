@@ -96,7 +96,7 @@ def test_scan_skips_dot_dirs_and_runtime_dirs(tmp_path):
 AGENT_MODULES = ["core.graph", "core.llm", "core.render", "core.state_db", "core.registry",
                  "evidence.profiler", "evidence.tools", "silver.schema", "silver.dq",
                  "silver.classify", "gold.design", "gold.sql_guard", "cli.run", "cli.approve",
-                 "cli.report"]
+                 "cli.report", "cli.llm_call"]
 
 
 @pytest.mark.parametrize("mod", AGENT_MODULES)

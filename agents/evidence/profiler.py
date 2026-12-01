@@ -162,11 +162,10 @@ def masked_bronze(
             v = re.sub(_WS, " ", re.sub(_CONTROL, " ", r["v"])).strip()
             if len(v) >= MIN_PERSON_LEN:
                 people.append(v)
-    people = [
-        v
-        for v in people
-        if not spark.createDataFrame([(v,)], "v string").select(is_null_token(F.col("v"))).first()[0]
-    ]
+    if people:  # one Spark job for all candidates, not one per value
+        tokens = spark.createDataFrame([(v,) for v in set(people)], "v string")
+        null_like = {r["v"] for r in tokens.where(is_null_token(F.col("v"))).collect()}
+        people = [v for v in people if v not in null_like]
     string_cols = [f.name for f in src.schema.fields if isinstance(f.dataType, StringType)]
     cand = [n for n in string_cols if n not in pii and not n.startswith("_")]
     avgs = src.agg(*[F.avg(F.length(_q(n))).alias(f"a{i}") for i, n in enumerate(cand)]).first() if cand else None
