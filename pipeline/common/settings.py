@@ -40,6 +40,7 @@ def _pg_from_env() -> PgSettings:
             "pipeline": env("PG_PIPELINE_PASSWORD", "pipeline"),
             "dbt_gold": env("PG_DBT_GOLD_PASSWORD", "dbt_gold"),
             "dbt_proposal": env("PG_DBT_PROPOSAL_PASSWORD", "dbt_proposal"),
+            "agent": env("PG_AGENT_PASSWORD", "agent"),
         },
     )
 

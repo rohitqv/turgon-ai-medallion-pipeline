@@ -91,7 +91,7 @@ def test_dbt_roles_cannot_create_schemas(settings, role):
 @pytest.mark.parametrize("role", ROLES)
 def test_roles_search_path_pinned(settings, role):
     rows = run(settings, "admin", "select rolconfig from pg_roles where rolname=%s", (role,), fetch=True)
-    assert "search_path=public" in rows[0][0]
+    assert f"search_path={'agent' if role == 'agent' else 'public'}" in rows[0][0]
 
 
 def test_reset_schema_empties_and_keeps_owner(settings):
@@ -135,3 +135,27 @@ def test_settings_repr_hides_passwords(monkeypatch, tmp_path):
     assert s.pg.passwords["dbt_gold"] == "gold-s3cret"
     for text in (repr(s), repr(s.pg), str(s)):
         assert not any(v in text for v in secrets.values()), text
+
+
+def test_agent_role_owns_agent_schema(agent_settings):
+    conn = connect(agent_settings, "agent")
+    with conn, conn.cursor() as cur:
+        cur.execute("show search_path")
+        assert cur.fetchone()[0] == "agent"
+        cur.execute("create table t_probe(x int)")
+        cur.execute("select to_regclass('agent.t_probe') is not null")
+        assert cur.fetchone()[0]
+    conn.close()
+
+
+@pytest.mark.parametrize("role", ["pipeline", "dbt_gold", "dbt_proposal"])
+def test_agent_schema_isolated(agent_settings, role):
+    owner = connect(agent_settings, "agent")
+    with owner, owner.cursor() as cur:
+        cur.execute("create table agent.secret(x text)")
+    owner.close()
+    conn = connect(agent_settings, role)
+    with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+        with conn.cursor() as cur:
+            cur.execute("select * from agent.secret")
+    conn.close()

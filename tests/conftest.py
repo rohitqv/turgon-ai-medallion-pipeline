@@ -79,3 +79,10 @@ def pg_reset(settings) -> None:
     """Empty the silver, gold and gold_proposal schemas (admin), re-applying grants."""
     for schema in ("silver", "gold", "gold_proposal"):
         reset_schema(settings, schema)
+
+
+@pytest.fixture
+def agent_settings(settings):
+    """The session settings with an empty `agent` schema."""
+    reset_schema(settings, "agent")
+    return settings
