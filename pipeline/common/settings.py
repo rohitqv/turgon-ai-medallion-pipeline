@@ -23,7 +23,6 @@ class Settings:
     warehouse_dir: Path
     config_dir: Path
     seeds_dir: Path
-    agent_db: Path
     dbt_dir: Path
     pg: PgSettings
 
@@ -59,7 +58,6 @@ def get_settings(root: Path | None = None) -> Settings:
         warehouse_dir=state / "warehouse",
         config_dir=config,
         seeds_dir=config / "seeds",
-        agent_db=state / "agents.db",
         dbt_dir=root / "pipeline" / "gold_dbt",
         pg=_pg_from_env(),
     )

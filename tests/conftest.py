@@ -39,7 +39,6 @@ def settings(tmp_path_factory):
         base,
         state_dir=state,
         warehouse_dir=state / "warehouse",
-        agent_db=state / "agents.db",
         pg=dataclasses.replace(base.pg, db=dbname),
     )
     bootstrap(s)
