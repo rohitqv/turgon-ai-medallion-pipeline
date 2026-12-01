@@ -22,6 +22,8 @@ pipeline/
 2. `make db-init`
 3. `make migrate-agent-state`
 
+Run `make migrate-agent-state` BEFORE running any agent on the new code: if agents already wrote rows to the `agent` schema, the migration refuses ("target tables already have rows") and the SQLite history stays only in `state/agents.db` (kept as a backup).
+
 The migration copies the SQLite data into the `agent` schema and refuses to run if any proposal is still `proposed` or `needs_human` (decide them first with `make approve`/`make reject`, or pass `abandon=1` to mark them rejected), or if the `agent` tables already have rows. `state/agents.db` is opened read-only and kept as a backup; delete it once you are satisfied.
 
 **Database roles:** `pipeline` owns silver; `dbt_gold` reads silver and owns gold; `dbt_proposal` reads gold and only the non-PII columns of `silver.tickets` (column grants re-applied on every silver swap; nothing in quarantine) and owns `gold_proposal` (it cannot write gold); the gold agent uses it to validate proposals.
