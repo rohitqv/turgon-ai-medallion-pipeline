@@ -239,8 +239,7 @@ At 1M+ rows a day with incremental loads, I'd move the platform to Databricks. T
 - **Lineage** comes from Unity Catalog automatically, column-level from bronze to the gold marts. That replaces the custom `make trace`.
 - **Audit and cost** come from the system tables: who read or changed what, plus the spend per job and per warehouse. Agent approvals could also be logged there.
 
-**What doesn't come for free with the platform:**
-- **Cross-row rules need state.** Duplicate detection, duplicate-claim matching and key uniqueness see the whole table today. With batches they need a persistent key table and window-bounded checks, or they silently miss pairs that cross batches.
-- **Quarantine and the circuit breaker work per batch.** The 5% breaker should trip on a bad batch, not on history. Quarantined rows need a replay path once a rule is fixed.
-- **Seeds become Delta tables.** The classification results are committed CSVs today (4,612 description rows already). They become tables keyed by hash, and only new distinct values are sent to the LLM. Cost already scales with distinct values, not rows.
-- **Agents move off the load path.** They run on drift or on a schedule, over a sampled profile that's kept up to date incrementally, not on every load. Approvals become pull requests deployed through the bundle. The per-run cost cap and the human gate stay.
+**Still needs design work, on any platform:**
+- Cross-row rules (duplicates, key uniqueness) need a persistent key table to catch pairs that span batches.
+- The circuit breaker trips per batch, and quarantined rows need a replay path once a rule is fixed.
+- Agents run on drift or a schedule, not on every load; approvals become pull requests.
