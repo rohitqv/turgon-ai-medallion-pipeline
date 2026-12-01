@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from pyspark.sql import Row
 
-from agents.profiler import masked_bronze, profile, resolve_pii
+from agents.evidence.profiler import masked_bronze, profile, resolve_pii
 
 SRC = "bronze.prof_fixture"
 
@@ -292,7 +292,7 @@ def test_person_redacted_across_whitespace_differentials(spark, sep):
 
 
 def test_profile_one_matches_profile_and_masks_pii(spark, fixture_view):
-    from agents.profiler import profile_one
+    from agents.evidence.profiler import profile_one
 
     df = spark.table("bronze_agent")
     p = profile(spark, text_columns=["notes"])

@@ -1,6 +1,6 @@
 import pytest
 
-from agents.render import (PROMPTS_DIR, PromptRenderError, load_prompt, prompt_hash,
+from agents.core.render import (PROMPTS_DIR, PromptRenderError, load_prompt, prompt_hash,
                            prompt_tokens, render)
 
 
@@ -37,7 +37,7 @@ def test_front_matter_stripped_and_tokens_read(tmp_path, monkeypatch):
     d = tmp_path / "ag"
     d.mkdir()
     (d / "p.md").write_text("---\ntokens: [a, b]\n---\nBody {{a}} {{b}}\n")
-    monkeypatch.setattr("agents.render.PROMPTS_DIR", tmp_path)
+    monkeypatch.setattr("agents.core.render.PROMPTS_DIR", tmp_path)
     assert load_prompt("ag", "p") == "Body {{a}} {{b}}\n"
     assert prompt_tokens("ag", "p") == ["a", "b"]
 

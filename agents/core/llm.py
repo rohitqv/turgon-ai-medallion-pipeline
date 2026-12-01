@@ -16,13 +16,13 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from pydantic import BaseModel, ValidationError
 
-from agents import state_db
-from agents.render import prompt_hash
+from agents.core import state_db
+from agents.core.render import prompt_hash
 
 log = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
-DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "config" / "llm.yml"
+DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "llm.yml"
 TIMEOUT_ERRORS = (openai.APITimeoutError, httpx.TimeoutException, TimeoutError)
 MAX_ATTEMPTS = 2
 

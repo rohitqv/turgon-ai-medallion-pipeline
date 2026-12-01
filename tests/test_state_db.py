@@ -2,7 +2,7 @@ import re
 
 import pytest
 
-from agents import state_db as db
+from agents.core import state_db as db
 
 
 def test_state_db_proposal_lifecycle(tmp_path):

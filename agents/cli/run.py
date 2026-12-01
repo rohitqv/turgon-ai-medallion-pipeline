@@ -1,4 +1,4 @@
-"""Agent CLI: `python -m agents.cli run [--name schema|dq|classify|gold] [--task ...] [--mode ...]`.
+"""Agent CLI: `python -m agents.cli.run run [--name schema|dq|classify|gold] [--task ...] [--mode ...]`.
 
 Approval is never automatic here: the CLI only proposes. With no `--name` it runs the sequence
 schema -> dq -> classify -> gold and stops right after the first step that leaves something awaiting
@@ -17,9 +17,10 @@ import os
 import sys
 from pathlib import Path
 
-from agents import classify_agent, state_db
-from agents.graph import _cap, run_agent
-from agents.registry import AGENT_SPECS
+from agents.silver import classify as classify_agent
+from agents.core import state_db
+from agents.core.graph import _cap, run_agent
+from agents.core.registry import AGENT_SPECS
 from pipeline.common.settings import Settings, get_settings
 from pipeline.common.spark import LazySpark
 
@@ -35,7 +36,7 @@ class Stop(Exception):
 
 
 def _llm(conn):
-    from agents.llm import LLM
+    from agents.core.llm import LLM
     return LLM("cheap", conn, cost_cap_usd=_cap())
 
 
@@ -52,10 +53,10 @@ def _drift_for(settings: Settings, path: Path):
 
 
 def _spec(name: str, settings: Settings, args):
-    from agents.approve import _load_registrations
+    from agents.cli.approve import _load_registrations
     _load_registrations()
     if name == "schema" and getattr(args, "mode", "initial") == "drift":
-        from agents.schema_agent import schema_spec
+        from agents.silver.schema import schema_spec
         cand = Path(args.drift_file)
         return schema_spec(settings, "drift", _drift_for(settings, cand), cand)
     return AGENT_SPECS[name](settings)
@@ -87,7 +88,7 @@ def _run_classify_task(task, settings, conn, args) -> None:
             raise Stop
         pid = classify_agent.propose_taxonomy(spark, llm, conn, settings)
         print(_await_msg(pid))
-        print(f"  approve it with: python -m agents.classify_agent approve-taxonomy {pid}"
+        print(f"  approve it with: python -m agents.silver.classify approve-taxonomy {pid}"
               " (make approve-taxonomy id=<id>)")
         raise Stop
     rep = classify_agent.classify(task, spark, llm, conn, settings)
@@ -137,7 +138,7 @@ def _sequence(settings, conn, args) -> None:
 
 def _safe_error(e: Exception) -> str:
     """Fixed, data-free text: exception messages can embed prompts, rows or LLM output."""
-    from agents.llm import CostCapExceeded, LLMCallFailed, MissingApiKey
+    from agents.core.llm import CostCapExceeded, LLMCallFailed, MissingApiKey
     from pipeline.silver.contracts import ContractError
     hint = "see `make agent-report` / llm_calls for details"
     if isinstance(e, MissingApiKey):
@@ -152,7 +153,7 @@ def _safe_error(e: Exception) -> str:
 
 
 def main(argv: list[str] | None = None, settings: Settings | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="agents.cli")
+    ap = argparse.ArgumentParser(prog="agents.cli.run")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--name", choices=list(SEQUENCE))

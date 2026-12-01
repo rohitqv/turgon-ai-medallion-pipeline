@@ -1,7 +1,7 @@
 """Data quality agent: proposes silver rules for `config/silver_rules.yml` from the masked bronze profile.
 
 Rules are constrained to the generic rule-type catalog (`RULE_TYPES`). Validation is code: rules must
-pass `load_rules` against the committed contract, are dry-run through `agents.tools.rule_stats` (the
+pass `load_rules` against the committed contract, are dry-run through `agents.evidence.tools.rule_stats` (the
 function behind the `test_rule` tool) on the masked `bronze_agent` view, and the summed affected rows
 of quarantine rules must stay under `quarantine_rate_fail`. Error strings carry counts, rule ids and
 column names only, never data values. Spark is created lazily, so building the spec, rendering and
@@ -17,10 +17,10 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, field_validator
 
-from agents.graph import AgentSpec
-from agents.profiler import masked_bronze, profile, resolve_pii
-from agents.registry import register
-from agents.tools import CannotDryRun, ToolGuardError, _view, make_tools, rule_stats
+from agents.core.graph import AgentSpec
+from agents.evidence.profiler import masked_bronze, profile, resolve_pii
+from agents.core.registry import register
+from agents.evidence.tools import CannotDryRun, ToolGuardError, _view, make_tools, rule_stats
 from pipeline.orchestration.alerts import load_thresholds
 from pipeline.common.settings import Settings
 from pipeline.silver.contracts import ContractError, Rule, RuleSet, _referenced, load_contract, load_rules, save_rules

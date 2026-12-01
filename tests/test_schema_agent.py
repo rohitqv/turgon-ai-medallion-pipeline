@@ -4,10 +4,10 @@ import json
 import pytest
 from pyspark.sql import Row
 
-from agents import schema_agent as S
-from agents.profiler import masked_bronze
-from agents.registry import AGENT_SPECS
-from agents.render import load_prompt, prompt_tokens, render
+from agents.silver import schema as S
+from agents.evidence.profiler import masked_bronze
+from agents.core.registry import AGENT_SPECS
+from agents.core.render import load_prompt, prompt_tokens, render
 from pipeline.silver.contracts import ColumnSpec, SchemaContract, load_contract, save_contract
 from pipeline.silver.drift import DriftReport
 

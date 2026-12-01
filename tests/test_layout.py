@@ -20,6 +20,10 @@ MOVED = [
     (r"\bfrom pipeline import .*\b(settings|spark|meta|text|trace|bronze|alerts|run_pipeline|gold)\b",
      "from pipeline import <moved module>"),
     (r"(?<![\w/])dbt/(models|target|logs|macros|tests|\.user\.yml|dbt_project|profiles)", "dbt/ -> pipeline/gold_dbt/"),
+    (r"\bagents[./](graph|llm|render|state_db|registry|profiler|tools|schema_agent|dq_agent"
+     r"|classify_agent|gold_agent|gold_sql_guard|approve|report)\b", "agents.<x> -> agents.<pkg>.<x>"),
+    (r"\bagents\.cli\b(?!\.|\s+import\b)", "agents.cli -> agents.cli.run"),
+    (r"\bfrom agents import\b", "from agents import <moved module>"),
 ]
 
 
@@ -86,3 +90,23 @@ def test_scan_skips_dot_dirs_and_runtime_dirs(tmp_path):
     (tmp_path / "pipeline").mkdir()
     (tmp_path / "pipeline" / "kept.py").write_text("")
     assert [p.relative_to(tmp_path).as_posix() for p in _code_files(tmp_path)] == ["pipeline/kept.py"]
+
+
+AGENT_MODULES = ["core.graph", "core.llm", "core.render", "core.state_db", "core.registry",
+                 "evidence.profiler", "evidence.tools", "silver.schema", "silver.dq",
+                 "silver.classify", "gold.design", "gold.sql_guard", "cli.run", "cli.approve",
+                 "cli.report"]
+
+
+@pytest.mark.parametrize("mod", AGENT_MODULES)
+def test_agent_modules_import(mod):
+    importlib.import_module(f"agents.{mod}")
+
+
+def test_prompts_dir_unchanged():
+    from agents.core.render import PROMPTS_DIR
+    assert PROMPTS_DIR == ROOT / "agents" / "prompts" and (PROMPTS_DIR / "review" / "review.md").is_file()
+
+
+def test_no_modules_left_at_agents_top_level():
+    assert sorted(p.name for p in (ROOT / "agents").glob("*.py")) == ["__init__.py"]

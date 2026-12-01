@@ -34,10 +34,10 @@ from langchain_core.messages import HumanMessage
 from pydantic import BaseModel
 from pyspark.sql import functions as F
 
-from agents import state_db
-from agents.graph import _cap
-from agents.profiler import VIEW, masked_bronze, resolve_pii
-from agents.render import load_prompt, render
+from agents.core import state_db
+from agents.core.graph import _cap
+from agents.evidence.profiler import VIEW, masked_bronze, resolve_pii
+from agents.core.render import load_prompt, render
 from pipeline.silver.contracts import SchemaContract, load_contract
 from pipeline.silver.engine import resolve_aliases
 from pipeline.silver.enrich import entity_values
@@ -538,11 +538,11 @@ def export_seeds(conn, seeds_dir: Path) -> None:
 
 # -- minimal CLI (Task 20 builds the unified agents CLI) ------------------------------------
 def main(argv: list[str] | None = None) -> int:
-    from agents.llm import LLM
+    from agents.core.llm import LLM
     from pipeline.common.settings import get_settings
     from pipeline.common.spark import LazySpark
 
-    ap = argparse.ArgumentParser(prog="agents.classify_agent")
+    ap = argparse.ArgumentParser(prog="agents.silver.classify")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("taxonomy")
     p_run = sub.add_parser("run")

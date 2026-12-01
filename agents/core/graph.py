@@ -16,9 +16,9 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel
 
-from agents import state_db
-from agents.llm import LLM
-from agents.render import load_prompt, render
+from agents.core import state_db
+from agents.core.llm import LLM
+from agents.core.render import load_prompt, render
 from pipeline.common.settings import Settings
 
 MAX_GENERATE_TOOL_CALLS = 8

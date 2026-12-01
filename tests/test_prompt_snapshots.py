@@ -5,10 +5,10 @@ Regenerate with UPDATE_SNAPSHOTS=1 and review the diff by eye.
 import json
 from pathlib import Path
 
-from agents import classify_agent as C
-from agents import dq_agent as D
-from agents.profiler import Profile
-from agents.render import load_prompt, prompt_tokens, render
+from agents.silver import classify as C
+from agents.silver import dq as D
+from agents.evidence.profiler import Profile
+from agents.core.render import load_prompt, prompt_tokens, render
 from pipeline.silver.interface import describe_interface, load_gold_interface
 from snapshot import assert_snapshot
 from test_dq_agent import CONTRACT, yaml_dump

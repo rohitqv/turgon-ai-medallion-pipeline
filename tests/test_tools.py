@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 from pyspark.sql import Row
 
-from agents import profiler
-from agents import tools as T
-from agents.profiler import masked_bronze
-from agents.tools import ToolGuardError, guard_select, make_tools
+from agents.evidence import profiler
+from agents.evidence import tools as T
+from agents.evidence.profiler import masked_bronze
+from agents.evidence.tools import ToolGuardError, guard_select, make_tools
 from pipeline.silver.contracts import ContractError, Rule, validate_rule
 
 SRC = "bronze.tools_fixture"

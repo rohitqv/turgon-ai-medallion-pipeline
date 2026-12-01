@@ -1,13 +1,13 @@
-"""Approval CLI: `python -m agents.approve list|approve|reject`."""
+"""Approval CLI: `python -m agents.cli.approve list|approve|reject`."""
 from __future__ import annotations
 
 import argparse
 import os
 import sys
 
-from agents import state_db
-from agents.graph import resume
-from agents.registry import AGENT_SPECS, register  # noqa: F401  (re-exported)
+from agents.core import state_db
+from agents.core.graph import resume
+from agents.core.registry import AGENT_SPECS, register  # noqa: F401  (re-exported)
 from pipeline.common.settings import Settings, get_settings
 
 # Agent modules (T16 schema, T17 DQ, T19 gold) call registry.register() on import.
@@ -17,7 +17,7 @@ def _load_registrations() -> None:
     """Import agent modules so they register themselves (missing ones are skipped)."""
     import importlib
     extra = [m for m in os.environ.get("AGENT_MODULES", "").split(",") if m]
-    for mod in ("agents.schema_agent", "agents.dq_agent", "agents.gold_agent", *extra):
+    for mod in ("agents.silver.schema", "agents.silver.dq", "agents.gold.design", *extra):
         try:
             importlib.import_module(mod)
         except ModuleNotFoundError as e:
@@ -26,7 +26,7 @@ def _load_registrations() -> None:
 
 
 def main(argv: list[str] | None = None, settings: Settings | None = None) -> int:
-    p = argparse.ArgumentParser(prog="agents.approve")
+    p = argparse.ArgumentParser(prog="agents.cli.approve")
     sub = p.add_subparsers(dest="cmd", required=True)
     ls = sub.add_parser("list")
     ls.add_argument("--status", choices=["proposed", "needs_human", "approved", "rejected"])

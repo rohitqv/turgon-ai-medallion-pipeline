@@ -25,26 +25,26 @@ test-file:
 	$(PYTEST) -v $(f)
 
 agents:
-	$(RUN) python -m agents.cli run
+	$(RUN) python -m agents.cli.run run
 
 # make agent name=schema|dq|gold [mode=drift drift_file=PATH]  /  make agent name=classify task=category|description|notes|taxonomy
 agent:
-	$(RUN) python -m agents.cli run --name $(name) $(if $(task),--task $(task)) $(if $(mode),--mode $(mode)) $(if $(drift_file),--drift-file $(drift_file))
+	$(RUN) python -m agents.cli.run run --name $(name) $(if $(task),--task $(task)) $(if $(mode),--mode $(mode)) $(if $(drift_file),--drift-file $(drift_file))
 
 approve-taxonomy:
-	$(RUN) python -m agents.classify_agent approve-taxonomy $(id)
+	$(RUN) python -m agents.silver.classify approve-taxonomy $(id)
 
 approve-classify:
-	$(RUN) python -m agents.classify_agent apply $(file)
+	$(RUN) python -m agents.silver.classify apply $(file)
 
 review:
-	$(RUN) python -m agents.approve list --status proposed
+	$(RUN) python -m agents.cli.approve list --status proposed
 
 approve:
-	$(RUN) python -m agents.approve approve $(id)
+	$(RUN) python -m agents.cli.approve approve $(id)
 
 reject:
-	$(RUN) python -m agents.approve reject $(id) --reason "$(reason)"
+	$(RUN) python -m agents.cli.approve reject $(id) --reason "$(reason)"
 
 # make eval [agents="dq schema classify gold"] [runs=3]  (needs OPENAI_API_KEY); results in evals/results/<prompt_hash>.json
 eval:
@@ -68,10 +68,10 @@ docs:
 # The agent step runs in the container (key from .env); exit 2 (no key) is reported as skipped.
 drift-demo:
 	$(RUN) python -m pipeline.silver.drift --file data/samples/drift/raw_tickets_drift_sample.csv --baseline data/raw/raw_tickets.csv
-	@$(RUN) python -m agents.cli run --name schema --mode drift --drift-file data/samples/drift/raw_tickets_drift_sample.csv; rc=$$?; if [ $$rc -eq 2 ]; then echo "agent step skipped: OPENAI_API_KEY not set"; elif [ $$rc -ne 0 ]; then exit $$rc; fi
+	@$(RUN) python -m agents.cli.run run --name schema --mode drift --drift-file data/samples/drift/raw_tickets_drift_sample.csv; rc=$$?; if [ $$rc -eq 2 ]; then echo "agent step skipped: OPENAI_API_KEY not set"; elif [ $$rc -ne 0 ]; then exit $$rc; fi
 
 agent-report:
-	$(RUN) python -m agents.report
+	$(RUN) python -m agents.cli.report
 
 db-init:
 	$(RUN) python -c "from pipeline.common.settings import get_settings; from pipeline.common.db import bootstrap; bootstrap(get_settings())"

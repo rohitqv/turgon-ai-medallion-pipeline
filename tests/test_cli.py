@@ -5,8 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from agents import classify_agent as C
-from agents import cli, report, state_db
+from agents.silver import classify as C
+from agents.cli import run as cli, report
+from agents.core import state_db
 
 MSG = "OPENAI_API_KEY not set — agents need it; the pipeline (make run) does not."
 
@@ -205,10 +206,10 @@ SECRET = "SECRET-ROW-CONTENT-123"
 
 
 @pytest.mark.parametrize("make_exc", [
-    lambda: __import__("agents.llm", fromlist=["x"]).CostCapExceeded(f"cost 9 >= cap 1 {SECRET}"),
-    lambda: __import__("agents.llm", fromlist=["x"]).LLMCallFailed(f"bad {SECRET}", last_error=SECRET),
+    lambda: __import__("agents.core.llm", fromlist=["x"]).CostCapExceeded(f"cost 9 >= cap 1 {SECRET}"),
+    lambda: __import__("agents.core.llm", fromlist=["x"]).LLMCallFailed(f"bad {SECRET}", last_error=SECRET),
     lambda: __import__("pipeline.silver.contracts", fromlist=["x"]).ContractError(f"bad row {SECRET}"),
-    lambda: __import__("agents.llm", fromlist=["x"]).MissingApiKey(f"nokey {SECRET}"),
+    lambda: __import__("agents.core.llm", fromlist=["x"]).MissingApiKey(f"nokey {SECRET}"),
     lambda: ValueError(f"validation echoes {SECRET}"),
 ])
 def test_errors_never_echo_exception_text(keyed, monkeypatch, capsys, make_exc):

@@ -1,4 +1,4 @@
-"""Plain-text cost and acceptance report: `python -m agents.report [--db PATH]`.
+"""Plain-text cost and acceptance report: `python -m agents.cli.report [--db PATH]`.
 
 Read-only: the SQLite file is opened with mode=ro and never created. A missing file or a missing
 table reads as zeros. Average latency excludes cache hits (they cost no API round trip).
@@ -79,7 +79,7 @@ def render(data: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="agents.report")
+    ap = argparse.ArgumentParser(prog="agents.cli.report")
     ap.add_argument("--db", default=None, help="agent state db (default: state/agents.db)")
     args = ap.parse_args(argv)
     if args.db is None:

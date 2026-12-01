@@ -5,10 +5,10 @@ declared properties (a free-form `dict`), which the API rejects with a 400."""
 import pytest
 from openai.lib._pydantic import to_strict_json_schema
 
-from agents import classify_agent as C
-from agents.approve import _load_registrations
-from agents.graph import ReviewResult
-from agents.registry import AGENT_SPECS
+from agents.silver import classify as C
+from agents.cli.approve import _load_registrations
+from agents.core.graph import ReviewResult
+from agents.core.registry import AGENT_SPECS
 from evals.judge import _Verdict
 
 
@@ -37,7 +37,7 @@ def strict_problems(model) -> list[str]:
 
 
 def test_detects_free_form_dict():
-    from agents.dq_agent import DQProposal  # the original bug: Rule.params is a bare dict
+    from agents.silver.dq import DQProposal  # the original bug: Rule.params is a bare dict
     assert strict_problems(DQProposal) == ["DQProposal.rules[].params: object without properties (free-form dict)"]
 
 

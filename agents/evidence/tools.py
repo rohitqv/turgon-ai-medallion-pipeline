@@ -27,7 +27,7 @@ from pyspark.sql import functions as F
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
-from agents.profiler import VIEW, profile_one
+from agents.evidence.profiler import VIEW, profile_one
 from pipeline.silver.contracts import ContractError, Rule, SchemaContract, _check_output_names, _referenced, validate_rule
 from pipeline.silver.engine import resolve_aliases
 from pipeline.silver.enrich import load_seeds
