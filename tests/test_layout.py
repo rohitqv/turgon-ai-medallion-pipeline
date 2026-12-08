@@ -170,3 +170,25 @@ def test_no_sqlite_in_agents():
             if re.search(r"\bsqlite3\b|checkpoint\.sqlite", p.read_text())
             and p.name != "migrate_state.py"]
     assert hits == []
+
+
+AGENT_WRITTEN = {"silver_schema.yml", "silver_rules.yml", "labels.yml", "category_map.csv",
+                 "description_enrichment.csv", "notes_enrichment.csv"}
+
+
+def test_settings_split_human_config_from_agent_outputs(tmp_path):
+    s = get_settings(tmp_path)
+    root = tmp_path.resolve()
+    assert s.config_dir == root / "config" / "human" and s.agent_config_dir == root / "config" / "agent"
+    assert s.seeds_dir == root / "config" / "agent" / "seeds"
+    assert {s.contract_path, s.rules_path, s.labels_path} == {
+        root / "config" / "agent" / n for n in ("silver_schema.yml", "silver_rules.yml", "labels.yml")}
+    assert {s.thresholds_path, s.manual_rules_path} == {
+        root / "config" / "human" / n for n in ("thresholds.yml", "silver_rules_manual.yml")}
+
+
+def test_config_dir_holds_no_agent_written_files():
+    names = {p.name for p in (ROOT / "config" / "human").rglob("*") if p.is_file()}
+    assert names & AGENT_WRITTEN == set()
+    assert {p.name for p in (ROOT / "config" / "agent").rglob("*") if p.is_file()} <= AGENT_WRITTEN
+    assert {p.name for p in (ROOT / "config").iterdir()} == {"human", "agent"}

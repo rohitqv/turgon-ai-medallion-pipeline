@@ -104,7 +104,7 @@ def _main(argv: list[str] | None = None) -> int:
     """Read-only CLI: header/parse-rate drift of a candidate CSV vs the approved contract."""
     ap = argparse.ArgumentParser(prog="pipeline.silver.drift")
     ap.add_argument("--file", required=True, help="candidate CSV")
-    ap.add_argument("--contract", help="contract YAML (default: config/silver_schema.yml)")
+    ap.add_argument("--contract", help="contract YAML (default: config/agent/silver_schema.yml)")
     ap.add_argument("--baseline", help="known-good CSV whose parse rates are the baseline (optional)")
     args = ap.parse_args(argv)
 
@@ -113,10 +113,10 @@ def _main(argv: list[str] | None = None) -> int:
             print(f"{label}: no such file: {f}", file=sys.stderr)
             return 1
     settings = get_settings()
-    contract_path = Path(args.contract) if args.contract else settings.config_dir / "silver_schema.yml"
+    contract_path = Path(args.contract) if args.contract else settings.contract_path
     if not contract_path.exists():
         print(
-            "no approved contract at config/silver_schema.yml — run the schema agent and approve its proposal first",
+            "no approved contract at config/agent/silver_schema.yml — run the schema agent and approve its proposal first",
             file=sys.stderr,
         )
         return 1

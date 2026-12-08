@@ -33,7 +33,7 @@ Rules:
 Downstream gold models require these rule-produced columns; propose rules that produce each, using exactly these output/flag column names:
 {{gold_interface}}
 
-## Existing rules (already in config/silver_rules.yml)
+## Existing rules (config/agent/silver_rules.yml, then hand-written rules with `proposed_by: manual`, which you cannot replace)
 {{existing_rules}}
 
 ## Bronze profile

@@ -28,7 +28,6 @@ from pipeline.common.spark import LazySpark
 MISSING_KEY = "OPENAI_API_KEY not set — agents need it; the pipeline (make run) does not."
 SEQUENCE = ("schema", "dq", "classify", "gold")
 TASKS = ("category", "description", "notes")
-CONTRACT_FILE = "silver_schema.yml"
 AWAITING = ("proposed", "needs_human")
 
 
@@ -50,7 +49,7 @@ def _drift_for(settings: Settings, path: Path):
     spark = LazySpark(settings, "agents_cli")
     cols = _header(Path(path))
     df = spark.createDataFrame([], StructType([StructField(c, StringType()) for c in cols]))
-    return check_drift(spark, df, load_contract(settings.config_dir / CONTRACT_FILE), None)
+    return check_drift(spark, df, load_contract(settings.contract_path), None)
 
 
 def _spec(name: str, settings: Settings, args):
@@ -151,7 +150,7 @@ def _safe_error(e: Exception) -> str:
     if isinstance(e, LLMCallFailed):
         return f"error: LLMCallFailed: {hint}"
     if isinstance(e, ContractError):
-        return "error: ContractError: check config/silver_schema.yml"
+        return "error: ContractError: check config/agent/silver_schema.yml"
     return f"error: {type(e).__name__}: {hint}"
 
 

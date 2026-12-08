@@ -61,7 +61,7 @@ def test_trace_duplicate_bronze_rows(spark, tmp_path):
     spark.sql("CREATE SCHEMA IF NOT EXISTS bronze")
     import dataclasses
     from pipeline.common.settings import get_settings
-    s = dataclasses.replace(get_settings(), config_dir=cfg)
+    s = dataclasses.replace(get_settings(), config_dir=cfg, agent_config_dir=cfg)
     pg_reset(s)
     spark.createDataFrame(
         [("A1", "f1.csv", 1, "h1", "r1"), ("A1", "f2.csv", 5, "h2", "r2")],
@@ -102,7 +102,7 @@ def test_trace_identical_duplicates_by_record_not_hash(spark, tmp_path):
     spark.sql("CREATE SCHEMA IF NOT EXISTS bronze")
     import dataclasses
     from pipeline.common.settings import get_settings
-    s = dataclasses.replace(get_settings(), config_dir=cfg)
+    s = dataclasses.replace(get_settings(), config_dir=cfg, agent_config_dir=cfg)
     pg_reset(s)
     spark.createDataFrame(
         [("A1", "f1.csv", 1, "same", "r1"), ("A1", "f2.csv", 5, "same", "r2")],

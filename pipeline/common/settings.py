@@ -21,10 +21,31 @@ class Settings:
     raw_dir: Path
     state_dir: Path
     warehouse_dir: Path
-    config_dir: Path
-    seeds_dir: Path
+    config_dir: Path        # config/human: thresholds, llm, domain, manual rules, dbt seed; agents never write here
+    agent_config_dir: Path  # config/agent: agent outputs, written only when a human approves a proposal
+    seeds_dir: Path         # config/agent/seeds: approved seeds read by the silver engine
     dbt_dir: Path
     pg: PgSettings
+
+    @property
+    def contract_path(self) -> Path:
+        return self.agent_config_dir / "silver_schema.yml"
+
+    @property
+    def rules_path(self) -> Path:
+        return self.agent_config_dir / "silver_rules.yml"
+
+    @property
+    def manual_rules_path(self) -> Path:
+        return self.config_dir / "silver_rules_manual.yml"
+
+    @property
+    def labels_path(self) -> Path:
+        return self.agent_config_dir / "labels.yml"
+
+    @property
+    def thresholds_path(self) -> Path:
+        return self.config_dir / "thresholds.yml"
 
 
 def _pg_from_env() -> PgSettings:
@@ -50,14 +71,16 @@ def get_settings(root: Path | None = None) -> Settings:
         root = Path(os.environ.get("PROJECT_ROOT", Path.cwd()))
     root = Path(root).resolve()
     state = root / "state"
-    config = root / "config"
+    config = root / "config" / "human"
+    agent_config = root / "config" / "agent"
     return Settings(
         root=root,
         raw_dir=root / "data" / "raw",
         state_dir=state,
         warehouse_dir=state / "warehouse",
         config_dir=config,
-        seeds_dir=config / "seeds",
+        agent_config_dir=agent_config,
+        seeds_dir=agent_config / "seeds",
         dbt_dir=root / "pipeline" / "gold_dbt",
         pg=_pg_from_env(),
     )

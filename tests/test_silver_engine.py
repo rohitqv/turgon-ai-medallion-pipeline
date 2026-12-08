@@ -118,7 +118,8 @@ def test_configured_dedup_preserves_rows_and_rerun_winners(spark, settings, cont
     from pyspark.sql import functions as F
 
     root = Path(__file__).resolve().parents[1]
-    configured = load_rules(root / "config/silver_rules.yml", load_contract(root / "config/silver_schema.yml"))
+    configured = load_rules(root / "config/agent/silver_rules.yml", load_contract(root / "config/agent/silver_schema.yml"),
+                            root / "config/human/silver_rules_manual.yml")
     dedup, = [r for r in configured.rules if r.type == "dedup"]
     # The fixture has fewer source fields; retain the policy over those it provides.
     fields = {c.name for c in contract.columns}

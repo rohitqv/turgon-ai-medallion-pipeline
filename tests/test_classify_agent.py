@@ -85,7 +85,7 @@ def env(spark, agent_settings, tmp_path):
     cfg.mkdir()
     save_contract(CONTRACT, cfg / "silver_schema.yml")
     (cfg / "labels.yml").write_text(yaml.safe_dump(LABELS))
-    st = dataclasses.replace(agent_settings, root=tmp_path, config_dir=cfg, seeds_dir=cfg / "seeds")
+    st = dataclasses.replace(agent_settings, root=tmp_path, config_dir=cfg, agent_config_dir=cfg, seeds_dir=cfg / "seeds")
     conn = state_db.connect(st)
     yield st, conn
     spark.sql(f"DROP TABLE IF EXISTS {SRC}")

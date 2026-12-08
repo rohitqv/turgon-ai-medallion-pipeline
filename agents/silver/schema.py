@@ -1,4 +1,4 @@
-"""Schema agent: proposes `config/silver_schema.yml` from the masked bronze profile.
+"""Schema agent: proposes `config/agent/silver_schema.yml` from the masked bronze profile.
 
 Two modes share one graph spec; `AgentSpec.prompt` picks the generate prompt
 (`generate.md` for "initial", `drift.md` for "drift"). Validation is code, not the LLM: parse
@@ -29,7 +29,6 @@ from pipeline.silver.drift import DriftReport, check_drift
 from pipeline.common.spark import LazySpark
 
 BRONZE_TABLE = "bronze.tickets"
-CONTRACT_FILE = "silver_schema.yml"
 SOURCE = "tickets"
 CANDIDATE_VIEW = "bronze_candidate"
 MIN_PARSE_RATE = 0.80
@@ -145,7 +144,7 @@ def validate_proposal(spark, proposal: SchemaProposal, mode: str, current: Schem
 
 def _context(settings: Settings, mode: str, drift: DriftReport | None, candidate: Path | None) -> dict[str, str]:
     spark = LazySpark(settings, "schema_agent")
-    cfg = settings.config_dir / CONTRACT_FILE
+    cfg = settings.contract_path
     pii, free = resolve_pii(cfg, None)
     source = BRONZE_TABLE
     if mode == "drift":  # profile the drifted candidate file, read like bronze but never ingested
@@ -160,7 +159,7 @@ def _context(settings: Settings, mode: str, drift: DriftReport | None, candidate
             raise
         raise ValueError(
             f"candidate lacks a PII column ({e}): if it was renamed, add the new header as an alias of that "
-            f"column in config/silver_schema.yml first; if it was removed, mark it required: false") from e
+            f"column in config/agent/silver_schema.yml first; if it was removed, mark it required: false") from e
     finally:
         if mode == "drift":  # the raw, unmasked candidate view must not outlive the masked view built from it
             spark.catalog.dropTempView(CANDIDATE_VIEW)
@@ -182,7 +181,7 @@ def schema_spec(settings: Settings, mode: Literal["initial", "drift"] = "initial
     if mode == "drift" and (drift is None or candidate is None):
         raise ValueError("drift mode needs both a DriftReport and the candidate file path")
     candidate = Path(candidate) if candidate is not None else None
-    path = settings.config_dir / CONTRACT_FILE
+    path = settings.contract_path
     spark = LazySpark(settings, "schema_agent")
 
     def _current() -> SchemaContract | None:

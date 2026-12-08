@@ -38,7 +38,7 @@ def cfg_settings(settings, tmp_path):
     save_contract(CONTRACT, cfg / "silver_schema.yml")
     (cfg / "thresholds.yml").write_text(("quarantine_rate_fail: 0.05\nrow_count_change_warn: 0.5\nnull_rate_delta_warn: 0.1\n"
                                               "unmapped_enum_warn: 0.02\nparse_rate_warn: 0.95\ndbt_test_failure: fail\n"))
-    return dataclasses.replace(settings, root=tmp_path, config_dir=cfg, seeds_dir=cfg / "seeds",
+    return dataclasses.replace(settings, root=tmp_path, config_dir=cfg, agent_config_dir=cfg, seeds_dir=cfg / "seeds",
                                dbt_dir=_interface(tmp_path, BASE_IFACE))
 
 
@@ -151,6 +151,25 @@ def test_promote_merges_by_id(cfg_settings):
     assert by_id["cost_sentinel"].approved_by == "alice" and by_id["fresh"].approved_by == "alice"
     assert by_id["cost_sentinel"].proposed_by == "dq_agent"
     assert by_id["a"].approved_by is None and by_id["a"].proposed_by == "dq_agent"
+
+
+def _manual(cfg_settings):
+    save_rules(RuleSet(rules=[Rule(id="hand_written", type="null_tokens", columns=["status"], action="flag",
+                                   why="human", proposed_by="manual")]), cfg_settings.manual_rules_path)
+
+
+def test_proposal_cannot_replace_a_manual_rule(spark, view, cfg_settings):
+    _manual(cfg_settings)
+    errs = D.dq_spec(cfg_settings).validate(prop(rule("hand_written")))
+    assert any("hand_written" in e and "hand-written" in e for e in errs), errs
+
+
+def test_promote_never_writes_manual_rules(cfg_settings):
+    _manual(cfg_settings)
+    D.dq_spec(cfg_settings).promote_decided(prop(rule("agent_rule")), {"by": "bob"})
+    assert [r.id for r in load_rules(cfg_settings.rules_path, CONTRACT).rules] == ["agent_rule"]
+    assert [r.id for r in load_rules(cfg_settings.rules_path, CONTRACT, cfg_settings.manual_rules_path).rules] == [
+        "agent_rule", "hand_written"]
 
 
 def test_promote_creates_missing_file(cfg_settings):

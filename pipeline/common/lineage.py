@@ -85,10 +85,9 @@ def _path(path: Path, settings: Settings) -> str:
 
 
 def pipeline_graph(settings: Settings) -> tuple[Graph, str]:
-    schema_path = settings.config_dir / "silver_schema.yml"
-    rules_path = settings.config_dir / "silver_rules.yml"
+    schema_path, rules_path, manual_path = settings.contract_path, settings.rules_path, settings.manual_rules_path
     contract = load_contract(schema_path)
-    rules = load_rules(rules_path, contract)
+    rules = load_rules(rules_path, contract, manual_path)
     graph = Graph()
     raw = _path(settings.raw_dir / "*.csv", settings)
     bronze = f"bronze.{contract.source}"
@@ -105,7 +104,8 @@ def pipeline_graph(settings: Settings) -> tuple[Graph, str]:
         graph.add(name, "file")
         parents.add(name)
     for output in (silver, quarantine):
-        graph.add(output, "table", "pipeline/silver/engine.py", _path(schema_path, settings), _path(rules_path, settings))
+        defined = [_path(p, settings) for p in (schema_path, rules_path, manual_path) if p != manual_path or p.exists()]
+        graph.add(output, "table", "pipeline/silver/engine.py", *defined)
         graph.edges.update(Edge(parent, output, "pipeline/silver/engine.py") for parent in parents)
     return graph, silver
 

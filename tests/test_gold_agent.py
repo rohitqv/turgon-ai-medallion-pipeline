@@ -43,7 +43,7 @@ def cfg_settings(settings, tmp_path):
     cfg.mkdir()
     save_contract(CONTRACT, cfg / "silver_schema.yml")
     (cfg / "domain.md").write_text("# Domain\n")
-    return dataclasses.replace(settings, root=tmp_path, config_dir=cfg, seeds_dir=cfg / "seeds")
+    return dataclasses.replace(settings, root=tmp_path, config_dir=cfg, agent_config_dir=cfg, seeds_dir=cfg / "seeds")
 
 
 @pytest.fixture
@@ -758,7 +758,7 @@ def test_lazy_spark_not_started_by_spec_promote_render(tmp_dbt, monkeypatch):
 
 
 def test_spec_builds_without_contract(settings, tmp_path):
-    G.gold_spec(dataclasses.replace(settings, config_dir=tmp_path / "nope"))
+    G.gold_spec(dataclasses.replace(settings, config_dir=tmp_path / "nope", agent_config_dir=tmp_path / "nope"))
 
 
 def test_registered_and_context_matches_prompt(spark, silver, cfg_settings, monkeypatch):
@@ -784,7 +784,7 @@ def test_prompt_snapshot():
 
 def test_domain_md_has_headings_only():
     from pathlib import Path
-    text = (Path(G.__file__).resolve().parents[2] / "config" / "domain.md").read_text()
+    text = (Path(G.__file__).resolve().parents[2] / "config" / "human" / "domain.md").read_text()
     assert "## Users" in text and "## Decisions" in text
 
 

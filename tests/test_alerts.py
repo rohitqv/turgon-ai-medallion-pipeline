@@ -125,7 +125,7 @@ def test_load_thresholds_ok(tmp_path):
 def test_load_thresholds_real_file():
     from pathlib import Path
 
-    t = load_thresholds(Path(__file__).resolve().parents[1] / "config" / "thresholds.yml")
+    t = load_thresholds(Path(__file__).resolve().parents[1] / "config" / "human" / "thresholds.yml")
     assert t == TH
 
 

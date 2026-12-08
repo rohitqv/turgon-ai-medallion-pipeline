@@ -501,14 +501,14 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Print the deterministic profile of masked bronze.")
     ap.add_argument(
         "--pii", nargs="+", default=None,
-        help="PII columns, in addition to config/silver_schema.yml (default when no config: submitted_by)",
+        help="PII columns, in addition to config/agent/silver_schema.yml (default when no config: submitted_by)",
     )
     ap.add_argument("--source-table", default="bronze.tickets")
     ap.add_argument("--key", default=None)
     args = ap.parse_args(argv)
     settings = get_settings()
     spark = get_spark(settings, app="profiler")
-    items, free_text = resolve_pii(settings.config_dir / "silver_schema.yml", args.pii,
+    items, free_text = resolve_pii(settings.contract_path, args.pii,
                                    spark.table(args.source_table).columns)
     masked_bronze(spark, items, args.source_table, text_columns=free_text)
     print(f"masked PII columns: {sorted(_MASKED[VIEW])}", file=sys.stderr)
