@@ -125,8 +125,38 @@ def _read_yaml(path) -> dict:
     return data
 
 
-def load_contract(path) -> SchemaContract:
-    data = _read_yaml(path)
+WIRING_KEYS = ("enrichments", "incidents")
+
+
+def _merge_wiring(data: dict, path, wiring_path) -> dict:
+    """Take `enrichments`/`incidents` from the wiring file when it exists. The contract file may then
+    not carry them itself; without a wiring file, wiring inline in the contract is still accepted."""
+    if wiring_path is None or not Path(wiring_path).exists():
+        return data
+    wiring = _read_yaml(wiring_path)
+    unknown = set(wiring) - set(WIRING_KEYS)
+    if unknown:
+        raise ContractError(f"{wiring_path}: unknown top-level keys {sorted(unknown)}; allowed: {list(WIRING_KEYS)}")
+    inline = [k for k in WIRING_KEYS if data.get(k)]
+    if inline:
+        raise ContractError(f"{path}: {inline} must not be set here; wiring belongs in {wiring_path}")
+    return {**{k: v for k, v in data.items() if k not in WIRING_KEYS}, **wiring}
+
+
+def load_wiring(wiring_path) -> tuple[list[EnrichmentSpec], IncidentSpec | None]:
+    """The (enrichments, incidents) declared in the wiring file."""
+    data = _merge_wiring({}, wiring_path, wiring_path)
+    try:
+        enrichments = [EnrichmentSpec.model_validate(e) for e in data.get("enrichments") or []]
+        incidents = IncidentSpec.model_validate(data["incidents"]) if data.get("incidents") else None
+    except ValidationError as e:
+        raise ContractError(f"{wiring_path}: invalid wiring: {e}") from e
+    return enrichments, incidents
+
+
+def load_contract(path, wiring_path=None) -> SchemaContract:
+    """The schema contract at `path`, with the human-owned wiring of `wiring_path` merged in."""
+    data = _merge_wiring(_read_yaml(path), path, wiring_path)
     try:
         contract = SchemaContract.model_validate(data)
     except ValidationError as e:
@@ -162,8 +192,14 @@ def _dump(model: BaseModel, path) -> None:
     Path(path).write_text(yaml.safe_dump(data, sort_keys=False, default_flow_style=False, allow_unicode=True))
 
 
-def save_contract(contract: SchemaContract, path) -> None:
-    _dump(contract, path)
+def save_contract(contract: SchemaContract, path, *, include_wiring: bool = True) -> None:
+    """Write the contract; with include_wiring=False the human-owned wiring is left out (it lives
+    in its own file)."""
+    if include_wiring:
+        _dump(contract, path)
+        return
+    data = contract.model_dump(mode="json", exclude_none=True, exclude=set(WIRING_KEYS))
+    Path(path).write_text(yaml.safe_dump(data, sort_keys=False, default_flow_style=False, allow_unicode=True))
 
 
 def save_rules(ruleset: RuleSet, path) -> None:

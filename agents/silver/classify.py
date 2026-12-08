@@ -207,7 +207,7 @@ def _source_column(contract: SchemaContract, task: Task) -> tuple[str, str]:
 
 def distinct_items(spark, settings, task: Task) -> list[Item]:
     """Distinct keys (from raw bronze, as silver computes them) paired with PII-redacted text."""
-    contract = load_contract(settings.contract_path)
+    contract = load_contract(settings.contract_path, settings.wiring_path)
     column, kind = _source_column(contract, task)
     pii, free = resolve_pii(settings.contract_path, None, spark.table(BRONZE_TABLE).columns)
     raw = resolve_aliases(spark.table(BRONZE_TABLE), contract)

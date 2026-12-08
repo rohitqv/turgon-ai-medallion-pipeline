@@ -136,7 +136,7 @@ def main(settings: Settings | None = None, *, stage: str = "all") -> int:
     contract = None
     try:  # fail fast, before any Spark work
         if stage != "bronze" or settings.contract_path.exists():
-            contract = load_contract(settings.contract_path)
+            contract = load_contract(settings.contract_path, settings.wiring_path)
         interface = []
         if stage != "bronze":
             rules = load_rules(settings.rules_path, contract, settings.manual_rules_path)

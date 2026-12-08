@@ -4,7 +4,7 @@ import pytest
 import yaml
 
 from pipeline.silver.contracts import (
-    ContractError, load_contract, load_manual_rules, load_rules, save_contract, save_rules,
+    ContractError, load_contract, load_manual_rules, load_rules, load_wiring, save_contract, save_rules,
 )
 
 CFG = Path(__file__).parent / "fixtures" / "config"
@@ -223,3 +223,51 @@ def test_manual_rules_are_validated_with_the_contract(plain, tmp_path):
     manual = _manual_file(tmp_path, [_rule(id="m1", columns=["no_such_column"], proposed_by="manual")])
     with pytest.raises(ContractError, match="m1"):
         load_rules(agent, plain, manual)
+
+
+def _wiring_file(tmp_path, data):
+    p = tmp_path / "wiring.yml"
+    p.write_text(yaml.safe_dump(data, sort_keys=False))
+    return p
+
+
+def _split(contract, tmp_path):
+    """The fixture contract saved without wiring, plus a wiring file holding it."""
+    cp = tmp_path / "schema.yml"
+    save_contract(contract, cp, include_wiring=False)
+    w = contract.model_dump(mode="json", exclude_none=True, include={"enrichments", "incidents"})
+    return cp, _wiring_file(tmp_path, w)
+
+
+def test_wiring_file_is_merged_into_contract(contract, tmp_path):
+    cp, wp = _split(contract, tmp_path)
+    assert "incidents" not in yaml.safe_load(cp.read_text())
+    assert load_contract(cp, wp) == contract
+    assert load_contract(cp).incidents is None  # without the wiring file, nothing is wired
+
+
+def test_inline_wiring_is_rejected_when_wiring_file_exists(contract, tmp_path):
+    _, wp = _split(contract, tmp_path)
+    cp = tmp_path / "inline.yml"
+    save_contract(contract, cp)  # wiring inline as well
+    with pytest.raises(ContractError, match="wiring belongs in"):
+        load_contract(cp, wp)
+
+
+def test_missing_wiring_file_keeps_inline_wiring(contract, tmp_path):
+    cp = tmp_path / "schema.yml"
+    save_contract(contract, cp)
+    assert load_contract(cp, tmp_path / "absent.yml") == contract
+
+
+def test_wiring_file_rejects_other_keys(contract, tmp_path):
+    cp, _ = _split(contract, tmp_path)
+    wp = _wiring_file(tmp_path, {"columns": []})
+    with pytest.raises(ContractError, match="unknown top-level keys"):
+        load_contract(cp, wp)
+
+
+def test_load_wiring(contract, tmp_path):
+    _, wp = _split(contract, tmp_path)
+    enrichments, incidents = load_wiring(wp)
+    assert enrichments == contract.enrichments and incidents == contract.incidents

@@ -49,7 +49,7 @@ def _drift_for(settings: Settings, path: Path):
     spark = LazySpark(settings, "agents_cli")
     cols = _header(Path(path))
     df = spark.createDataFrame([], StructType([StructField(c, StringType()) for c in cols]))
-    return check_drift(spark, df, load_contract(settings.contract_path), None)
+    return check_drift(spark, df, load_contract(settings.contract_path, settings.wiring_path), None)
 
 
 def _spec(name: str, settings: Settings, args):

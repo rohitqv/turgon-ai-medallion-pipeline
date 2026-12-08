@@ -29,8 +29,8 @@ _WIDENS = {("double", "int")}  # (required, actual) pairs that are compatible
 _HINTS = {
     "contract": "not a contract column",
     "rules": "no rule produces it",
-    "enrichment": "human-owned wiring — add `enrichments` to config/agent/silver_schema.yml",
-    "incidents": "human-owned wiring — add `incidents` to config/agent/silver_schema.yml",
+    "enrichment": "human-owned wiring — add `enrichments` to config/human/silver_wiring.yml",
+    "incidents": "human-owned wiring — add `incidents` to config/human/silver_wiring.yml",
     "engine": "not produced by the silver engine",
 }
 

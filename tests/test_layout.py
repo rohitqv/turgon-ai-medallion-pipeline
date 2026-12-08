@@ -183,8 +183,8 @@ def test_settings_split_human_config_from_agent_outputs(tmp_path):
     assert s.seeds_dir == root / "config" / "agent" / "seeds"
     assert {s.contract_path, s.rules_path, s.labels_path} == {
         root / "config" / "agent" / n for n in ("silver_schema.yml", "silver_rules.yml", "labels.yml")}
-    assert {s.thresholds_path, s.manual_rules_path} == {
-        root / "config" / "human" / n for n in ("thresholds.yml", "silver_rules_manual.yml")}
+    assert {s.thresholds_path, s.manual_rules_path, s.wiring_path} == {
+        root / "config" / "human" / n for n in ("thresholds.yml", "silver_rules_manual.yml", "silver_wiring.yml")}
 
 
 def test_config_dir_holds_no_agent_written_files():
@@ -192,3 +192,10 @@ def test_config_dir_holds_no_agent_written_files():
     assert names & AGENT_WRITTEN == set()
     assert {p.name for p in (ROOT / "config" / "agent").rglob("*") if p.is_file()} <= AGENT_WRITTEN
     assert {p.name for p in (ROOT / "config").iterdir()} == {"human", "agent"}
+
+
+def test_agent_schema_file_holds_no_wiring():
+    import yaml
+    raw = yaml.safe_load((ROOT / "config" / "agent" / "silver_schema.yml").read_text())
+    assert not raw.get("enrichments") and not raw.get("incidents")
+    assert (ROOT / "config" / "human" / "silver_wiring.yml").is_file()

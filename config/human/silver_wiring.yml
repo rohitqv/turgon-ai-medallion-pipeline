@@ -1,0 +1,24 @@
+# Human-owned silver wiring: enrichment joins and incident grouping. Agents never write this file.
+# It is merged into config/agent/silver_schema.yml when the contract is loaded; the schema agent
+# cannot see the seeds or the incident design, so it never proposes these sections.
+incidents:
+  reference_column: claimed_duplicate_of
+  tier_column: duplicate_claim_tier
+  confirmed_value: confirmed
+  output_column: incident_id
+enrichments:
+- seed: description_enrichment
+  source_column: description
+  key_kind: normalized_hash
+  seed_key: description_hash
+  columns:
+  - inferred_category
+  - urgency_signal
+  - location_floor
+  - location_area
+- seed: notes_enrichment
+  source_column: resolution_notes
+  key_kind: template_hash
+  seed_key: template_hash
+  columns:
+  - notes_implied_status

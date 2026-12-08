@@ -23,7 +23,8 @@ from agents.core.registry import register
 from agents.evidence.tools import ToolGuardError, _view, cast_stats, make_tools
 import pipeline.bronze.ingest as bronze
 from pipeline.common.settings import Settings
-from pipeline.silver.contracts import ColumnSpec, SchemaContract, SemanticType, load_contract, save_contract
+from pipeline.silver.contracts import (ColumnSpec, SchemaContract, SemanticType, load_contract, load_wiring,
+                                      save_contract)
 from pipeline.silver.interface import RequiredColumn, describe_interface, interface_errors, interface_path, load_gold_interface
 from pipeline.silver.drift import DriftReport, check_drift
 from pipeline.common.spark import LazySpark
@@ -151,7 +152,7 @@ def _context(settings: Settings, mode: str, drift: DriftReport | None, candidate
         bronze.read_strings(spark, candidate).createOrReplaceTempView(CANDIDATE_VIEW)
         source = CANDIDATE_VIEW
         # fail closed: columns the contract does not know yet are tokenized (counts only) until classified
-        pii = [*pii, *sorted(unknown_headers(candidate, load_contract(cfg)))]
+        pii = [*pii, *sorted(unknown_headers(candidate, load_contract(cfg, settings.wiring_path)))]
     try:
         masked_bronze(spark, pii, source, text_columns=free)
     except ValueError as e:
@@ -170,7 +171,7 @@ def _context(settings: Settings, mode: str, drift: DriftReport | None, candidate
         "gold_interface": describe_interface(load_gold_interface(interface_path(settings), SOURCE), {"contract"}),
     }
     if mode == "drift":
-        ctx["current_contract"] = yaml.safe_dump(load_contract(cfg).model_dump(mode="json", exclude_none=True),
+        ctx["current_contract"] = yaml.safe_dump(load_contract(cfg, settings.wiring_path).model_dump(mode="json", exclude_none=True),
                                                  sort_keys=False)
         ctx["drift_report"] = json.dumps({**dataclasses.asdict(drift), "candidate_file": str(candidate)}, indent=2)
     return ctx
@@ -184,22 +185,30 @@ def schema_spec(settings: Settings, mode: Literal["initial", "drift"] = "initial
     path = settings.contract_path
     spark = LazySpark(settings, "schema_agent")
 
+    wiring = settings.wiring_path
+
     def _current() -> SchemaContract | None:
-        return load_contract(path) if path.exists() else None
+        return load_contract(path, wiring) if path.exists() else None
 
     def merged(p: SchemaProposal) -> SchemaProposal:
-        """What promote will write: the proposal with the current file's human-owned wiring."""
+        """The proposal with the human-owned wiring: from the wiring file when it exists, else (older
+        layout) from the current contract file. This is what validation and the review see."""
+        if wiring.exists():
+            enrichments, incidents = load_wiring(wiring)
+            return p.model_copy(update={"contract": p.contract.model_copy(
+                update={"enrichments": enrichments, "incidents": incidents})})
         return p.model_copy(update={"contract": with_wiring(p.contract, _current())})
 
     def validate(p: SchemaProposal) -> list[str]:
-        current = load_contract(path) if mode == "drift" else None
+        current = load_contract(path, wiring) if mode == "drift" else None
         return validate_proposal(spark, merged(p), mode, current, candidate,
                                  required=load_gold_interface(interface_path(settings), SOURCE))
 
     def promote(p: SchemaProposal):
         contract = merged(p).contract
         path.parent.mkdir(parents=True, exist_ok=True)
-        save_contract(contract, path)
+        # the wiring stays in its own human-owned file; only the older layout keeps it inline
+        save_contract(contract, path, include_wiring=not wiring.exists())
         return [path]
 
     def render(p: SchemaProposal) -> tuple[str, str]:
