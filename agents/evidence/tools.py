@@ -22,13 +22,14 @@ from typing import Callable, TypeVar
 import sqlglot
 from langchain_core.tools import BaseTool, tool
 from pydantic import ValidationError
-from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 from agents.evidence.profiler import VIEW, profile_one
-from pipeline.silver.contracts import ContractError, Rule, SchemaContract, _check_output_names, _referenced, validate_rule
+from pipeline.silver.contracts import (_REF_PARAMS, ContractError, Rule, SchemaContract, _check_output_names,
+                                       _referenced, validate_rule)
 from pipeline.silver.engine import resolve_aliases
 from pipeline.silver.enrich import load_seeds
 from pipeline.common.spark import SUBST_CONF, no_variable_substitution  # noqa: F401
@@ -362,6 +363,7 @@ def _prepare_rule(spark: SparkSession, contract: SchemaContract | None, rule: Ru
         df = resolve_aliases(df, contract)
         available = {c.name for c in contract.columns} | {c for e in contract.enrichments for c in e.columns}
     validate_rule(rule, contract, available)
+    df = _lineage_standins(df, rule)
     cols = list(dict.fromkeys([*rule.columns, *_referenced(rule.params)]))
     absent = [c for c in cols if c not in df.columns]
     if absent:
@@ -380,6 +382,26 @@ def _prepare_rule(spark: SparkSession, contract: SchemaContract | None, rule: Ru
             raise ToolGuardError(f"seed {seed!r} not found in {sdir}")
     ctx = RuleContext(run_date=datetime.now(timezone.utc).date(), entity_values={}, seeds=seeds)
     return df, cols, ctx
+
+
+def _lineage_standins(df: DataFrame, rule: Rule) -> DataFrame:
+    """The masked view drops lineage (`_*`) columns, yet cross-row rule types read them: dedup and
+    corroborate break ties on `_row_hash`, and dedup's `order_by` defaults to `_ingested_at`. Add
+    stand-ins so those rules can still be dry-run: `_row_hash` hashes the masked row, any other
+    lineage column a param names is NULL. Affected counts do not depend on which duplicate wins,
+    and every stand-in is derived from the masked view, so the agent learns nothing new."""
+    add: dict[str, Column] = {}
+    if "_row_hash" not in df.columns:
+        add["_row_hash"] = F.sha2(F.to_json(F.struct(*[F.col(f"`{c}`") for c in df.columns])), 256)
+    params = RULE_TYPES[rule.type].params_model.model_validate(rule.params).model_dump() \
+        if rule.type in RULE_TYPES else rule.params  # with defaults, e.g. dedup's order_by
+    for key, value in params.items():
+        if key not in _REF_PARAMS:
+            continue
+        for name in [value] if isinstance(value, str) else value if isinstance(value, list) else []:
+            if isinstance(name, str) and name.startswith("_") and name not in df.columns and name not in add:
+                add[name] = F.lit(None).cast("string")
+    return df.withColumns(add) if add else df
 
 
 def rule_stats(spark: SparkSession, contract: SchemaContract | None, rule: Rule,

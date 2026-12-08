@@ -164,6 +164,42 @@ def test_proposal_cannot_replace_a_manual_rule(spark, view, cfg_settings):
     assert any("hand_written" in e and "hand-written" in e for e in errs), errs
 
 
+def _dedup_view_and_rule(spark, cfg_settings, duplicates: int):
+    """bronze_agent drops lineage columns; the hand-written dedup orders by them (as in production)."""
+    rows = [Row(ticket_id=f"T{i % (100 - duplicates)}", status="n/a" if i % 25 == 0 else "Open", cost="5", description="d",
+                submitted_by=f"Person {i}") for i in range(100)]
+    spark.createDataFrame(rows).createOrReplaceTempView("bronze_agent")
+    save_rules(RuleSet(rules=[Rule(
+        id="deduplicate_ticket_id", type="dedup", columns=["ticket_id"], action="quarantine",
+        params={"key": "ticket_id", "completeness_columns": ["status", "cost", "description"],
+                "order_by": ["_ingested_at", "_row_hash", "_source_file", "_source_row"]},
+        why="one row per ticket", proposed_by="manual")]), cfg_settings.manual_rules_path)
+
+
+def test_manual_dedup_dry_runs_without_lineage_columns(spark, cfg_settings):
+    _dedup_view_and_rule(spark, cfg_settings, duplicates=2)
+    try:
+        assert D.dq_spec(cfg_settings).validate(prop(rule("nulls_status"))) == []
+    finally:
+        spark.catalog.dropTempView("bronze_agent")
+
+
+def test_manual_dedup_losers_count_toward_the_breaker(spark, cfg_settings):
+    _dedup_view_and_rule(spark, cfg_settings, duplicates=10)
+    try:
+        errs = D.dq_spec(cfg_settings).validate(prop(rule("nulls_status")))
+    finally:
+        spark.catalog.dropTempView("bronze_agent")
+    assert any("quarantine rate 0.1 (10 of 100 rows" in e and "deduplicate_ticket_id" in e for e in errs), errs
+
+
+def test_dry_run_errors_carry_the_spark_message(spark, view, spec):
+    bad = rule("bad_regex", type_="pattern", columns=("status",), params={"regex": "(unclosed"})
+    errs = spec.validate(prop(bad))
+    msg = next(e for e in errs if e.startswith("rule bad_regex: dry-run failed"))
+    assert "unclosed" in msg or "Unclosed" in msg, msg  # Spark's own text, not just the exception type
+
+
 def test_promote_never_writes_manual_rules(cfg_settings):
     _manual(cfg_settings)
     D.dq_spec(cfg_settings).promote_decided(prop(rule("agent_rule")), {"by": "bob"})
