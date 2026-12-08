@@ -7,7 +7,7 @@ sources:
       - name: tickets
         meta:
           produced_by: "pipeline/silver/engine.py"
-          rules: "config/silver_rules.yml"
+          rules: "config/agent/silver_rules.yml + config/human/silver_rules_manual.yml"
         # Gold's required silver interface — checked by pipeline/silver/interface.py
         columns:
           - name: ticket_id
@@ -95,4 +95,4 @@ sources:
       - name: tickets_quarantine
         meta:
           produced_by: "pipeline/silver/engine.py"
-          rules: "config/silver_rules.yml"
+          rules: "config/agent/silver_rules.yml + config/human/silver_rules_manual.yml"

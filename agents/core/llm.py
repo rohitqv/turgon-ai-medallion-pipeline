@@ -23,7 +23,7 @@ from agents.core.render import prompt_hash
 log = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "llm.yml"
+DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "human" / "llm.yml"
 DEFAULT_TIMEOUT_SECONDS = 180  # per HTTP request; used when llm.yml has no timeout_seconds
 
 

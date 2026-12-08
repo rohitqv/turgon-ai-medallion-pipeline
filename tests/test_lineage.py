@@ -14,8 +14,8 @@ from pipeline.common.settings import get_settings
 @pytest.fixture
 def project(tmp_path):
     settings = get_settings(tmp_path)
-    settings.config_dir.mkdir()
-    (settings.config_dir / "silver_schema.yml").write_text(yaml.safe_dump({
+    settings.agent_config_dir.mkdir(parents=True)
+    (settings.agent_config_dir / "silver_schema.yml").write_text(yaml.safe_dump({
         "version": 1, "source": "events", "key": "id",
         "columns": [
             {"name": "id", "type": "string", "semantic_type": "identifier"},
@@ -25,7 +25,7 @@ def project(tmp_path):
         "enrichments": [{"seed": "details", "source_column": "description", "key_kind": "normalized_hash",
                          "seed_key": "hash", "columns": ["detail_label"]}],
     }))
-    (settings.config_dir / "silver_rules.yml").write_text(yaml.safe_dump({"rules": [{
+    (settings.agent_config_dir / "silver_rules.yml").write_text(yaml.safe_dump({"rules": [{
         "id": "map_category", "type": "enum_map", "columns": ["category"],
         "params": {"seed": "labels", "output_column": "canonical"},
         "action": "fix", "why": "Normalize categories", "proposed_by": "human",
@@ -51,7 +51,7 @@ def write_manifest(settings):
         "sources": {source_id: node("logical_events", "source", schema="silver", identifier="events",
                                     original_file_path="models/sources.yml")},
         "nodes": {
-            seed_id: node("kinds", "seed", alias="kind_lookup", original_file_path="../../config/seeds/kinds.csv"),
+            seed_id: node("kinds", "seed", alias="kind_lookup", original_file_path="../../config/human/seeds/kinds.csv"),
             dim_id: node("dim", depends_on={"nodes": [seed_id]}),
             fact_id: node("fact", alias="fact_actual", depends_on={"nodes": [source_id, dim_id]}),
             "test.example.rel": node("relationship", "test", depends_on={"nodes": [source_id, dim_id]}),
@@ -69,14 +69,14 @@ def write_manifest(settings):
 def test_silver_inputs_come_from_contract_and_rules(project):
     graph, silver = pipeline_graph(project)
     assert silver == "silver.events"
-    expected = {"bronze.events", "config/seeds/details.csv", "config/seeds/labels.csv"}
+    expected = {"bronze.events", "config/agent/seeds/details.csv", "config/agent/seeds/labels.csv"}
     for output in (silver, "silver.events_quarantine"):
         assert {a for a, b in pairs(graph) if b == output} == expected
     assert ("data/raw/*.csv", "bronze.events") in pairs(graph)
     # Missing files are still declared dependencies; this command never builds or queries them.
     assert not project.seeds_dir.exists()
     assert set(graph.nodes[silver].defined_in) == {
-        "pipeline/silver/engine.py", "config/silver_schema.yml", "config/silver_rules.yml",
+        "pipeline/silver/engine.py", "config/agent/silver_schema.yml", "config/agent/silver_rules.yml",
     }
 
 
@@ -98,7 +98,7 @@ def test_manifest_connects_aliases_and_seed_files_but_not_tests_or_proposals(pro
     graph, _ = pipeline_graph(project)
     add_dbt_graph(graph, project)
     assert ("silver.events", "gold.fact_actual") in pairs(graph)
-    assert ("config/seeds/kinds.csv", "gold.kind_lookup") in pairs(graph)
+    assert ("config/human/seeds/kinds.csv", "gold.kind_lookup") in pairs(graph)
     assert ("gold.kind_lookup", "gold.dim") in pairs(graph)
     assert ("gold.dim", "gold.fact_actual") in pairs(graph)
     assert "silver.logical_events" not in graph.nodes
@@ -118,7 +118,7 @@ def test_default_silver_command_needs_no_manifest_or_database(project, capsys, m
     output = capsys.readouterr().out
     assert "Table lineage: silver.events (upstream)" in output
     assert "data/raw/*.csv -> bronze.events" in output
-    assert "config/seeds/labels.csv -> silver.events" in output
+    assert "config/agent/seeds/labels.csv -> silver.events" in output
     assert "quarantine" not in output
 
 
@@ -154,7 +154,7 @@ def test_invalid_manifest_is_actionable(project, capsys, content):
 
 
 def test_missing_config_reports_error(project, capsys):
-    (project.config_dir / "silver_rules.yml").unlink()
+    (project.agent_config_dir / "silver_rules.yml").unlink()
     assert main([], settings=project) == 1
     assert "silver_rules.yml" in capsys.readouterr().err
 

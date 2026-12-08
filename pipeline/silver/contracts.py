@@ -219,7 +219,7 @@ def validate_rule(
             raise ContractError(f"rule {rule.id}: column {col!r} is {where}")
 
 
-def load_rules(path, contract: SchemaContract) -> RuleSet:
+def _rule_items(path) -> list:
     data = _read_yaml(path)
     raw = data.get("rules")
     if not isinstance(raw, list):
@@ -227,6 +227,34 @@ def load_rules(path, contract: SchemaContract) -> RuleSet:
     unknown_top = set(data) - {"rules"}
     if unknown_top:
         raise ContractError(f"{path}: unknown top-level keys {sorted(unknown_top)}")
+    return raw
+
+
+def load_manual_rules(path) -> list[Rule]:
+    """The hand-written rules at `path` (parsed, not validated against a contract); [] when absent."""
+    if path is None or not Path(path).exists():
+        return []
+    out = []
+    for i, item in enumerate(_rule_items(path)):
+        try:
+            out.append(Rule.model_validate(item))
+        except ValidationError as e:
+            rid = item.get("id", f"#{i}") if isinstance(item, dict) else f"#{i}"
+            raise ContractError(f"{path}: rule {rid}: invalid rule: {e}") from e
+    return out
+
+
+def load_rules(path, contract: SchemaContract, manual_path=None) -> RuleSet:
+    """Rules of `path` (approved agent rules), then those of `manual_path` (hand-written, optional:
+    skipped when absent), validated as one ordered set: manual rules run after the agent rules."""
+    raw = _rule_items(path)
+    manual = _rule_items(manual_path) if manual_path is not None and Path(manual_path).exists() else []
+    origin = {item.get("id"): path for item in raw if isinstance(item, dict)}
+    for item in manual:
+        rid = item.get("id") if isinstance(item, dict) else None
+        if rid in origin:
+            raise ContractError(f"rule {rid}: defined in both {origin[rid]} and {manual_path}")
+    raw = raw + manual
 
     _check_output_names(contract)
     # R14: enrichments are joined before rules; incidents resolve after all rules (output_column unavailable to rules)

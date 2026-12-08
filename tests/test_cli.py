@@ -13,7 +13,7 @@ MSG = "OPENAI_API_KEY not set — agents need it; the pipeline (make run) does n
 
 @pytest.fixture
 def st(tmp_path, agent_settings):
-    s = dataclasses.replace(agent_settings, root=tmp_path, config_dir=tmp_path / "config",
+    s = dataclasses.replace(agent_settings, root=tmp_path, config_dir=tmp_path / "config", agent_config_dir=tmp_path / "config",
                             seeds_dir=tmp_path / "config" / "seeds")
     s.config_dir.mkdir()
     return s

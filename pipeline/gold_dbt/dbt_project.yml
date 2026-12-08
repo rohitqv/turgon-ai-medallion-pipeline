@@ -6,9 +6,9 @@ profile: medallion
 model-paths: ["models"]
 test-paths: ["tests"]
 macro-paths: ["macros"]
-# Only vendor_type.csv is a dbt seed; the other files in config/seeds are
-# consumed by the silver engine; seeds are allow-listed below.
-seed-paths: ["../../config/seeds"]
+# Human-written dbt seeds (vendor_type.csv). Agent-written seeds live in config/agent/seeds and are
+# read by the silver engine, not dbt; seeds are allow-listed below.
+seed-paths: ["../../config/human/seeds"]
 target-path: "../../state/dbt_target"
 log-path: "../../state/dbt_logs"
 clean-targets: ["../../state/dbt_target"]

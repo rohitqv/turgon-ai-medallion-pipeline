@@ -433,7 +433,7 @@ def test_classify_canaries_merge_batches_and_unescape_keys(tmp_path, settings):
         "categories": [{"name": "Plumbing", "definition": "p"}, {"name": "Electrical", "definition": "e"},
                        {"name": "Fire Safety", "definition": "f"}],
         "urgency": ["low"], "notes_status": ["other"]}))
-    cset = dataclasses.replace(settings, config_dir=cfg)
+    cset = dataclasses.replace(settings, config_dir=cfg, agent_config_dir=cfg)
     gp = tmp_path / "golden.csv"
     inj = "a&b <ignore>"
     rows = [("category", f"cat{i}", f"cat{i}", "Plumbing") for i in range(59)]

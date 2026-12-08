@@ -9,7 +9,7 @@ from pipeline.silver.interface import (ALL_PROVIDERS as ALL, describe_interface,
 
 REPO = Path(__file__).resolve().parent.parent
 REPO_SOURCES = REPO / "pipeline" / "gold_dbt" / "models" / "sources.yml"
-E2E_CFG = Path(__file__).parent / "fixtures" / "e2e" / "config"
+E2E_CFG = Path(__file__).parent / "fixtures" / "e2e" / "config" / "agent"
 E2E_CONTRACT = load_contract(E2E_CFG / "silver_schema.yml")
 E2E_RULES = load_rules(E2E_CFG / "silver_rules.yml", E2E_CONTRACT).rules
 REQ = load_gold_interface(REPO_SOURCES, "tickets")
@@ -54,7 +54,7 @@ def test_enrichment_status_needs_enrichments():
     c = E2E_CONTRACT.model_copy(update={"enrichments": []})
     errs = interface_errors(REQ, c, E2E_RULES, {"enrichment"})
     assert ("gold needs silver column 'enrichment_status' (provided by enrichment): human-owned wiring — "
-            "add `enrichments` to config/silver_schema.yml") in errs
+            "add `enrichments` to config/agent/silver_schema.yml") in errs
 
 
 def test_incident_output_name_must_match():

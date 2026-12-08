@@ -47,7 +47,6 @@ from pipeline.silver.contracts import load_contract
 from pipeline.common.spark import LazySpark
 
 SILVER_SCHEMA, SILVER_TABLE = "silver", "tickets"
-CONTRACT_FILE = "silver_schema.yml"
 DOMAIN_FILE = "domain.md"
 PROPOSAL_SCHEMA = "gold_proposal"
 ALWAYS_PII = ("submitted_by",)
@@ -447,7 +446,7 @@ def _dbt_errors(p: GoldProposal, settings: Settings, mapping: dict[str, str], pi
 
 
 def validate_proposal(p: GoldProposal, settings: Settings) -> list[str]:
-    contract = load_contract(settings.config_dir / CONTRACT_FILE)
+    contract = load_contract(settings.contract_path)
     known = existing_names(settings)
     errs = static_errors(p, contract, known)
     res = resolve_names(p.models, known)
@@ -483,10 +482,10 @@ def _existing_models(settings: Settings) -> str:
 def _context(settings: Settings) -> dict[str, str]:
     spark = LazySpark(settings, "gold_agent")
     cfg = settings.config_dir
-    pii, free = resolve_pii(cfg / CONTRACT_FILE, None)
+    pii, free = resolve_pii(settings.contract_path, None)
     read_table(spark, settings, SILVER_SCHEMA, SILVER_TABLE).createOrReplaceTempView("silver_src")
     masked_bronze(spark, pii, "silver_src", text_columns=free)
-    contract = load_contract(cfg / CONTRACT_FILE)
+    contract = load_contract(settings.contract_path)
     domain = cfg / DOMAIN_FILE
     return {
         "profile": profile(spark).model_dump_json(indent=2),
@@ -528,7 +527,7 @@ def render_artifact(p: GoldProposal, settings: Settings) -> tuple[str, str]:
 def promote_decided(p: GoldProposal, decision: dict | None, settings: Settings) -> list[Path]:
     """Copy the approved models into pipeline/gold_dbt/models/gold/; never overwrites; raises ValueError if the
     proposal is unsafe or a name cannot be resolved (nothing is written then)."""
-    errs = static_errors(p, load_contract(settings.config_dir / CONTRACT_FILE), existing_names(settings))
+    errs = static_errors(p, load_contract(settings.contract_path), existing_names(settings))
     res = resolve_names(p.models, existing_names(settings))
     errs += [f"model {n}: {n} and {PREFIX}{n} both already exist" for n, alt in res.collisions if alt is None]
     if errs:
@@ -543,7 +542,7 @@ def gold_spec(settings: Settings) -> AgentSpec:
     return AgentSpec(
         name="gold",
         output_model=GoldProposal,
-        tools=make_tools(spark, _LazyContract(settings.config_dir / CONTRACT_FILE),
+        tools=make_tools(spark, _LazyContract(settings.contract_path),
                          names=["profile_column", "run_sql"], seeds_dir=settings.seeds_dir),
         build_context=lambda: _context(settings),
         validate=lambda p: validate_proposal(p, settings),

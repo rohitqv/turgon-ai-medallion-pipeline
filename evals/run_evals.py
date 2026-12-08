@@ -421,15 +421,15 @@ def _eval_dq(runs, ctx, spark, tmp, fixtures, canaries, settings) -> AgentScore:
     from pipeline.silver.contracts import save_contract
     expected = yaml.safe_load((FIXTURES / "schema" / "expected.yml").read_text())
     contract = _fixture_contract(expected)
-    cfg = tmp / "dq_config"  # the validator reads its contract and thresholds from a config dir
+    cfg = tmp / "dq_config"  # the validator reads its contract (approved dir) and thresholds (config dir) here
     cfg.mkdir(exist_ok=True)
-    save_contract(contract, cfg / D.CONTRACT_FILE)
+    save_contract(contract, cfg / "silver_schema.yml")
     shutil.copy(settings.config_dir / D.THRESHOLDS_FILE, cfg / D.THRESHOLDS_FILE)
     # Interface compliance is not scored: eval fixtures are synthetic, not gold-shaped (empty interface).
     (tmp / "dbt" / "models").mkdir(parents=True, exist_ok=True)
     (tmp / "dbt" / "models" / "sources.yml").write_text(
         "version: 2\nsources:\n  - name: silver\n    tables:\n      - name: tickets\n")
-    vsettings = dataclasses.replace(settings, config_dir=cfg, dbt_dir=tmp / "dbt")
+    vsettings = dataclasses.replace(settings, config_dir=cfg, agent_config_dir=cfg, dbt_dir=tmp / "dbt")
     contract_text = yaml.safe_dump(contract.model_dump(mode="json", exclude_none=True), sort_keys=False)
     planted = load_planted()
     from pipeline.orchestration.alerts import load_thresholds
@@ -527,7 +527,7 @@ def _eval_classify(runs, ctx, settings, golden, canaries) -> AgentScore:
     try:
         labels = C.load_labels(settings)
     except C.LabelsMissing:
-        return AgentScore(notes=["not evaluated: config/labels.yml is not approved yet"])
+        return AgentScore(notes=["not evaluated: config/agent/labels.yml is not approved yet"])
     m = _Run(ctx)
     tasks = (("category", ("category",)), ("description", ("description", "injection")))
     for _ in range(runs):

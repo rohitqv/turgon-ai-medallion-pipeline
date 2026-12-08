@@ -21,8 +21,8 @@ def _project(tmp_path: Path, settings):
     base = settings  # dbt_dir stays the repo pipeline/gold_dbt/
     state = tmp_path / "state"
     return dataclasses.replace(
-        base, root=root, raw_dir=root / "data" / "raw", config_dir=root / "config",
-        seeds_dir=root / "config" / "seeds", state_dir=state, warehouse_dir=state / "warehouse",
+        base, root=root, raw_dir=root / "data" / "raw", config_dir=root / "config" / "human",
+        agent_config_dir=root / "config" / "agent", seeds_dir=root / "config" / "agent" / "seeds", state_dir=state, warehouse_dir=state / "warehouse",
     )
 
 
@@ -147,7 +147,7 @@ def test_blocking_drift_fails_cleanly(tmp_path, settings, spark, caplog):
     # rejected file is re-checked (not silently accepted) on the next run
     assert main(s) == 1
     # fixing the contract (alias) lets it ingest
-    schema = s.config_dir / "silver_schema.yml"
+    schema = s.contract_path
     schema.write_text(schema.read_text().replace("- name: status\n  type: string", "- name: status\n  aliases: [state]\n  type: string"))
     assert main(s) == 0
     assert any(r.source_file.endswith("bad.csv") for r in sp.table("meta.file_manifest").collect())
@@ -167,7 +167,7 @@ def test_unreadable_candidate_fails_cleanly(tmp_path, settings, spark, caplog):
 
 def test_contract_error_exit_1_before_spark(tmp_path, settings, caplog):
     s = _project(tmp_path, settings)
-    (s.config_dir / "silver_schema.yml").write_text("version: 1\n")
+    (s.contract_path).write_text("version: 1\n")
     assert main(s) == 1
     assert "config error" in caplog.text
 
@@ -187,7 +187,7 @@ def drop_rule(path: Path, rule_id: str) -> None:
 
 def test_interface_violation_exit_1_before_spark(tmp_path, settings, caplog, monkeypatch):
     s = _project(tmp_path, settings)
-    drop_rule(s.config_dir / "silver_rules.yml", "resolved_order")
+    drop_rule(s.rules_path, "resolved_order")
     monkeypatch.setattr(run_pipeline, "get_spark", lambda *a, **k: pytest.fail("spark started"))
     assert main(s) == 1
     assert "config error: gold needs silver column 'date_order_flag'" in caplog.text
@@ -208,6 +208,7 @@ def test_project_pins_the_session_test_db(tmp_path, settings, monkeypatch):
 def test_bronze_bootstraps_without_downstream_artifacts(tmp_path, settings, spark, monkeypatch):
     s, sp = _fresh(tmp_path, settings)
     shutil.rmtree(s.config_dir)
+    shutil.rmtree(s.agent_config_dir)
     s = dataclasses.replace(s, dbt_dir=tmp_path / "no_gold_project")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setattr(run_pipeline, "build_silver", lambda *a, **k: pytest.fail("silver ran"))
@@ -226,8 +227,8 @@ def test_bronze_bootstraps_without_downstream_artifacts(tmp_path, settings, spar
 
 def test_bronze_still_enforces_existing_contract(tmp_path, settings, spark, caplog):
     s, sp = _fresh(tmp_path, settings)
-    (s.config_dir / "silver_rules.yml").unlink()
-    (s.config_dir / "thresholds.yml").unlink()
+    (s.rules_path).unlink()
+    s.thresholds_path.unlink()
     (s.raw_dir / "bad.csv").write_text("ticket_id\nTKT-900\n")
 
     assert main(s, stage="bronze") == 1
@@ -280,10 +281,10 @@ def test_silver_rejects_schema_less_bronze_missing_required_columns(tmp_path, se
     assert list_tables(s, "silver") == []
 
 
-@pytest.mark.parametrize("artifact", ["silver_schema.yml", "silver_rules.yml", "thresholds.yml"])
+@pytest.mark.parametrize("artifact", ["config/agent/silver_schema.yml", "config/agent/silver_rules.yml", "config/human/thresholds.yml"])
 def test_silver_missing_artifacts_fails_before_spark(tmp_path, settings, monkeypatch, caplog, artifact):
     s = _project(tmp_path, settings)
-    (s.config_dir / artifact).unlink()
+    (s.root / artifact).unlink()
     monkeypatch.setattr(run_pipeline, "get_spark", lambda *a, **k: pytest.fail("spark started"))
     assert main(s, stage="silver") == 1
     assert artifact in caplog.text
@@ -291,7 +292,7 @@ def test_silver_missing_artifacts_fails_before_spark(tmp_path, settings, monkeyp
 
 def test_silver_honours_declared_gold_interface(tmp_path, settings, monkeypatch, caplog):
     s = _project(tmp_path, settings)
-    drop_rule(s.config_dir / "silver_rules.yml", "resolved_order")
+    drop_rule(s.rules_path, "resolved_order")
     monkeypatch.setattr(run_pipeline, "get_spark", lambda *a, **k: pytest.fail("spark started"))
     assert main(s, stage="silver") == 1
     assert "gold needs silver column 'date_order_flag'" in caplog.text

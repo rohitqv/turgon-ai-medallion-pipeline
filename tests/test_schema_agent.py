@@ -32,7 +32,7 @@ def cfg_settings(settings, tmp_path):
     dbt = tmp_path / "dbt"
     (dbt / "models").mkdir(parents=True)
     (dbt / "models" / "sources.yml").write_text(MINI_INTERFACE)
-    return dataclasses.replace(settings, root=tmp_path, config_dir=cfg, dbt_dir=dbt)
+    return dataclasses.replace(settings, root=tmp_path, config_dir=cfg, agent_config_dir=cfg, dbt_dir=dbt)
 
 
 @pytest.fixture

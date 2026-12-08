@@ -56,7 +56,7 @@ make silver
 make gold
 ```
 
-If generated artifacts do not exist yet, start with `make bronze`, then run and approve the schema agent. Supply the human-owned enrichment/incident wiring in `config/silver_schema.yml` and business context in `config/domain.md`. Run classification to create any required mapping seeds before asking the DQ agent for rules that use them. Then run `make silver`, run and approve the gold agent, and run `make gold`. A missing taxonomy can be proposed with `make agent name=classify task=taxonomy` and approved with `make approve-taxonomy id=…`; classification review queues use `make approve-classify file=…`.
+If generated artifacts do not exist yet, start with `make bronze`, then run and approve the schema agent. Supply the human-owned enrichment/incident wiring in `config/agent/silver_schema.yml` (the schema agent keeps it when it rewrites the file), business context in `config/human/domain.md`, and any hand-written rules in `config/human/silver_rules_manual.yml`. Run classification to create any required mapping seeds before asking the DQ agent for rules that use them. Then run `make silver`, run and approve the gold agent, and run `make gold`. A missing taxonomy can be proposed with `make agent name=classify task=taxonomy` and approved with `make approve-taxonomy id=…`; classification review queues use `make approve-classify file=…`.
 
 Bronze requires no silver schema, rules, seeds or gold project. Silver requires bronze, its schema, rules, thresholds and any referenced seeds. Silver can run before a gold interface is declared; once `pipeline/gold_dbt/models/sources.yml` exists it must satisfy that interface. The schema and DQ agents still require this source declaration as project scaffolding. Gold requires existing silver and a configured dbt project with its referenced models and seeds. These commands provide staged execution; they do not generate the human-owned project configuration. There is no automatic `make bootstrap` command.
 
@@ -108,7 +108,7 @@ The **schema, DQ and gold agents each run this workflow independently**, using t
 - **validate.** Plain code. The proposal must load against the committed contract, and gold SQL must pass the static guard and run as `dbt_proposal`. After 2 failed retries the run ends as `needs_human`.
 - **ai_review.** A model from a different family, starting from fresh context (profile and proposal only). It may call `test_rule` up to 3 times and returns a verdict with risk flags.
 - **human_review.** Calls LangGraph's `interrupt()`. The run stops here, and its state is saved by `PostgresSaver` in the `agent` schema, with the proposal ID as the thread ID. `make approve` / `make reject` resume that thread later, from any process.
-- **promote.** Writes the approved artifact into `config/` or `pipeline/gold_dbt/models/`.
+- **promote.** Writes the approved artifact into `config/agent/` or `pipeline/gold_dbt/models/`. Agents never write `config/human/`, which holds human-written settings.
 
 The classify agent (`agents/silver/classify.py`) does not use the graph. It calls the LLM client directly. Its taxonomy proposal waits for `make approve-taxonomy id=…`. Valid new mappings are applied automatically when confidence is at least 0.9 and sanitization has not forced review. Other valid results go to a review file, applied with `make approve-classify file=…`; invalid labels and confidence values are rejected.
 

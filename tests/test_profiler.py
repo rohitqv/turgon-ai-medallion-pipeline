@@ -129,7 +129,7 @@ def test_pii_cannot_be_check_column(spark, pii_table):
         profile(spark, presence_vs_enum=[("SUBMITTER", "status")])
 
 
-E2E_CFG = Path(__file__).parent / "fixtures" / "e2e" / "config" / "silver_schema.yml"
+E2E_CFG = Path(__file__).parent / "fixtures" / "e2e" / "config" / "agent" / "silver_schema.yml"
 
 
 def test_resolve_pii(tmp_path):

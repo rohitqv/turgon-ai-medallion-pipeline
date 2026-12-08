@@ -48,8 +48,6 @@ log = logging.getLogger(__name__)
 Task = Literal["category", "description", "notes"]
 AGENT = "classify"
 BRONZE_TABLE = "bronze.tickets"
-CONTRACT_FILE = "silver_schema.yml"
-LABELS_FILE = "labels.yml"
 CATEGORY_COLUMN = "category"
 LINEAGE = ("_source_file", "_source_row")
 SEEDS = {"description": "description_enrichment", "notes": "notes_enrichment"}  # contract enrichment seeds
@@ -155,7 +153,7 @@ class ClassifyReport:
 
 # -- labels ---------------------------------------------------------------------------------
 def load_labels(settings) -> Labels:
-    path = Path(settings.config_dir) / LABELS_FILE
+    path = Path(settings.labels_path)
     data = yaml.safe_load(path.read_text()) if path.exists() else None
     if not data or not data.get("categories"):
         raise LabelsMissing(f"{path} is missing or an empty placeholder: run propose_taxonomy and approve it first")
@@ -209,10 +207,9 @@ def _source_column(contract: SchemaContract, task: Task) -> tuple[str, str]:
 
 def distinct_items(spark, settings, task: Task) -> list[Item]:
     """Distinct keys (from raw bronze, as silver computes them) paired with PII-redacted text."""
-    cfg = Path(settings.config_dir)
-    contract = load_contract(cfg / CONTRACT_FILE)
+    contract = load_contract(settings.contract_path)
     column, kind = _source_column(contract, task)
-    pii, free = resolve_pii(cfg / CONTRACT_FILE, None, spark.table(BRONZE_TABLE).columns)
+    pii, free = resolve_pii(settings.contract_path, None, spark.table(BRONZE_TABLE).columns)
     raw = resolve_aliases(spark.table(BRONZE_TABLE), contract)
     ev = entity_values(raw, contract)
     masked_bronze_df = masked_bronze(spark, pii, BRONZE_TABLE, text_columns=free, keep_lineage=LINEAGE)
@@ -479,7 +476,7 @@ def classify(task: Task, spark, llm, conn, settings, batch_size: int = 50, max_w
 # -- taxonomy -------------------------------------------------------------------------------
 def propose_taxonomy(spark, llm, conn, settings) -> str:
     """One call over all distinct categories; writes proposals/classify/taxonomy_<id>.yml and
-    leaves the proposal `needs_human`. `approve_taxonomy` copies it to config/labels.yml."""
+    leaves the proposal `needs_human`. `approve_taxonomy` copies it to config/agent/labels.yml."""
     items = distinct_items(spark, settings, "category")
     pid = state_db.create_proposal(conn, AGENT, "classify-taxonomy")
     prompt = render(load_prompt(AGENT, "taxonomy"),
@@ -501,7 +498,8 @@ def approve_taxonomy(conn, proposal_id: str, settings, by: str) -> Path:
     prop = next(p for p in state_db.list_proposals(conn) if p["id"] == proposal_id)
     if prop["kind"] != "classify-taxonomy" or prop["status"] != "needs_human":
         raise ValueError(f"{proposal_id} is not a pending taxonomy proposal")
-    out = Path(settings.config_dir) / LABELS_FILE
+    out = Path(settings.labels_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(Path(prop["artifact_path"]).read_text(encoding="utf-8"), encoding="utf-8")
     state_db.set_proposal(conn, proposal_id, status="approved", approved_by=by,
                           decided_at=datetime.now(timezone.utc).isoformat())

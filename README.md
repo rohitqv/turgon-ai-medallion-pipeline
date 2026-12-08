@@ -58,7 +58,7 @@ Spark runs locally in the app container. Delta also stores file manifests and pi
 
 ## Cleaning rules and data decisions
 
-The [schema contract](config/silver_schema.yml), [20 explicit rules](config/silver_rules.yml), [mapping seeds](config/seeds/) and [alert thresholds](config/thresholds.yml) define the behavior. The explicit rules include a manual deduplication policy; the engine also supplies defaults by semantic type.
+The [schema contract](config/agent/silver_schema.yml), [19 approved agent rules](config/agent/silver_rules.yml), a [manual deduplication rule](config/human/silver_rules_manual.yml), [mapping seeds](config/agent/seeds/) and [alert thresholds](config/human/thresholds.yml) define the behavior. Manual rules run after the agent rules; the engine also supplies defaults by semantic type.
 
 | Problem | Action | Reason |
 |---|---|---|
@@ -77,7 +77,7 @@ The core ticket fact retains typed `cost` and exposes `valid_cost` for spend met
 
 ## Business-ready gold outputs
 
-The primary marts answer questions for operations, vendor management and finance. Their [business context](config/domain.md) defines the intended users and metric caveats.
+The primary marts answer questions for operations, vendor management and finance. Their [business context](config/human/domain.md) defines the intended users and metric caveats.
 
 | Model | Grain | Decision supported |
 |---|---|---|
@@ -194,7 +194,7 @@ Passing software tests does not establish agent accuracy or measured productivit
 
 ## Cost and observability
 
-The 1 December 2026 local call-history snapshot contains **191 calls**, **1,521,509 input tokens** and **584,683 output tokens**, estimated at **$4.48** using [`config/llm.yml`](config/llm.yml). This includes development iterations and AI reviews. It is accumulated recorded usage, not a per-batch estimate or a provider billing total, and excludes infrastructure costs.
+The 1 December 2026 local call-history snapshot contains **191 calls**, **1,521,509 input tokens** and **584,683 output tokens**, estimated at **$4.48** using [`config/human/llm.yml`](config/human/llm.yml). This includes development iterations and AI reviews. It is accumulated recorded usage, not a per-batch estimate or a provider billing total, and excludes infrastructure costs.
 
 `make agent-report` reports current cost and token totals, average call latency and proposal acceptance counts. A routine pipeline run uses committed artifacts and makes zero LLM calls. New-source cost depends on new distinct text values, batching, cache reuse and proposal retries; it cannot be extrapolated from raw row count alone.
 
@@ -218,7 +218,8 @@ Databricks would be one deployment option if it fits the operating environment. 
 |---|---|
 | [`pipeline/`](pipeline/) | Shared helpers, bronze ingestion, silver rule engine, dbt gold project and orchestration |
 | [`agents/`](agents/) | Shared graph/client/state, evidence tools, silver/gold agents, CLI and prompts |
-| [`config/`](config/) | Schema, cleaning rules, taxonomy, mapping seeds, domain context and thresholds |
+| [`config/human/`](config/human/) | Human-written configuration: thresholds, LLM settings, domain context, manual rules and the dbt seed. Agents never write here |
+| [`config/agent/`](config/agent/) | Approved agent outputs: schema contract, cleaning rules, taxonomy and mapping seeds. Changed by approving a proposal |
 | [`proposals/`](proposals/) | Generated artifacts and review reports; local Postgres stores decision state |
 | [`tests/`](tests/) and [`evals/`](evals/) | Software tests and agent evaluation harness/fixtures |
 | [`docs/operations.md`](docs/operations.md) | Commands, staged execution, approvals, queries, lineage and platform guidance |

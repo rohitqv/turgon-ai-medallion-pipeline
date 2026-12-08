@@ -133,15 +133,14 @@ def main(settings: Settings | None = None, *, stage: str = "all") -> int:
     if stage not in {"all", "bronze", "silver"}:
         raise ValueError(f"unknown stage: {stage}")
     settings = settings or get_settings()
-    cfg = settings.config_dir
     contract = None
     try:  # fail fast, before any Spark work
-        if stage != "bronze" or (cfg / "silver_schema.yml").exists():
-            contract = load_contract(cfg / "silver_schema.yml")
+        if stage != "bronze" or settings.contract_path.exists():
+            contract = load_contract(settings.contract_path)
         interface = []
         if stage != "bronze":
-            rules = load_rules(cfg / "silver_rules.yml", contract)
-            thresholds = load_thresholds(cfg / "thresholds.yml")
+            rules = load_rules(settings.rules_path, contract, settings.manual_rules_path)
+            thresholds = load_thresholds(settings.thresholds_path)
             # Full runs require gold's interface. Silver can be built before gold is designed,
             # but must honour an interface once one has been declared.
             if stage == "all" or interface_path(settings).exists():

@@ -327,23 +327,6 @@ rules:
     by dq_agent.
   proposed_by: dq_agent
   approved_by: roityadav@gmail.com
-- id: deduplicate_ticket_id
-  type: dedup
-  columns: [ticket_id]
-  params:
-    key: ticket_id
-    completeness_columns: [created_at, resolved_at, category, priority, status, building,
-      description, submitted_by, assigned_to, resolution_notes, cost, sla_hours]
-    order_by: [_ingested_at, _row_hash, _source_file, _source_row]
-  action: quarantine
-  why: >-
-    Silver must contain one row per ticket_id. After cleansing, prefer the most
-    complete record, then the latest ingestion, then descending content hash,
-    source file and source-row ordinal for stable lineage even when raw content
-    is identical. Keep losing records in quarantine with the winner's hash so
-    bronze rows remain accounted for. Duplicate claims in notes are separate
-    business records and are not deduplicated by this rule.
-  proposed_by: manual
 - id: extract_duplicate_claim
   type: reference_extract
   columns:

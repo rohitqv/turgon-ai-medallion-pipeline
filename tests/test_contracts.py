@@ -4,7 +4,7 @@ import pytest
 import yaml
 
 from pipeline.silver.contracts import (
-    ContractError, load_contract, load_rules, save_contract, save_rules,
+    ContractError, load_contract, load_manual_rules, load_rules, save_contract, save_rules,
 )
 
 CFG = Path(__file__).parent / "fixtures" / "config"
@@ -185,3 +185,41 @@ def test_output_name_collisions(tmp_path, contract):
                                                          output_column="enr_status")})
     with pytest.raises(ContractError, match="enr_status"):
         load_rules(CFG / "silver_rules.yml", bad)
+
+
+@pytest.fixture
+def plain(contract):
+    """The fixture contract without incident wiring, which needs rule-produced columns."""
+    return contract.model_copy(update={"incidents": None})
+
+
+def _manual_file(tmp_path, rules):
+    p = tmp_path / "manual.yml"
+    p.write_text(yaml.safe_dump({"rules": rules}, sort_keys=False))
+    return p
+
+
+def test_manual_rules_run_after_agent_rules(plain, tmp_path):
+    agent = _rules_file(tmp_path, [_rule(id="a1")])
+    manual = _manual_file(tmp_path, [_rule(id="m1", type="range", params={"min": 0}, proposed_by="manual")])
+    assert [r.id for r in load_rules(agent, plain, manual).rules] == ["a1", "m1"]
+
+
+def test_missing_manual_file_is_ignored(plain, tmp_path):
+    agent = _rules_file(tmp_path, [_rule(id="a1")])
+    assert [r.id for r in load_rules(agent, plain, tmp_path / "absent.yml").rules] == ["a1"]
+    assert load_manual_rules(tmp_path / "absent.yml") == []
+
+
+def test_rule_id_in_both_files_is_rejected(plain, tmp_path):
+    agent = _rules_file(tmp_path, [_rule(id="same")])
+    manual = _manual_file(tmp_path, [_rule(id="same", proposed_by="manual")])
+    with pytest.raises(ContractError, match="same: defined in both"):
+        load_rules(agent, plain, manual)
+
+
+def test_manual_rules_are_validated_with_the_contract(plain, tmp_path):
+    agent = _rules_file(tmp_path, [_rule(id="a1")])
+    manual = _manual_file(tmp_path, [_rule(id="m1", columns=["no_such_column"], proposed_by="manual")])
+    with pytest.raises(ContractError, match="m1"):
+        load_rules(agent, plain, manual)

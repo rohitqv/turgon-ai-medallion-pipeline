@@ -1,0 +1,21 @@
+# Hand-written silver rules. Agents never write this file.
+# They run after the approved agent rules in config/agent/silver_rules.yml, in the order below,
+# and are validated together with them. A rule id may appear in only one of the two files.
+rules:
+- id: deduplicate_ticket_id
+  type: dedup
+  columns: [ticket_id]
+  params:
+    key: ticket_id
+    completeness_columns: [created_at, resolved_at, category, priority, status, building,
+      description, submitted_by, assigned_to, resolution_notes, cost, sla_hours]
+    order_by: [_ingested_at, _row_hash, _source_file, _source_row]
+  action: quarantine
+  why: >-
+    Silver must contain one row per ticket_id. After cleansing, prefer the most
+    complete record, then the latest ingestion, then descending content hash,
+    source file and source-row ordinal for stable lineage even when raw content
+    is identical. Keep losing records in quarantine with the winner's hash so
+    bronze rows remain accounted for. Duplicate claims in notes are separate
+    business records and are not deduplicated by this rule.
+  proposed_by: manual
