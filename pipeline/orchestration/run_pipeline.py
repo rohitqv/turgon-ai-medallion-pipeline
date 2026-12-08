@@ -297,4 +297,12 @@ def cli(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    sys.exit(cli())
+    try:
+        code = cli()
+    finally:
+        # Stop explicitly so the event log is finalised and the history server lists the run as completed.
+        # Here, not in cli(): only the process entry point owns the session (tests share one).
+        active = SparkSession.getActiveSession()
+        if active is not None:
+            active.stop()
+    sys.exit(code)

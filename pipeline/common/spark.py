@@ -32,6 +32,9 @@ def get_spark(
     settings.state_dir.mkdir(parents=True, exist_ok=True)
     settings.warehouse_dir.mkdir(parents=True, exist_ok=True)
     derby_home = str(settings.state_dir)
+    # Event logs outlive the session so the history server (`make spark-ui`) can replay finished runs.
+    events_dir = settings.state_dir / "spark-events"
+    events_dir.mkdir(parents=True, exist_ok=True)
     builder = (
         SparkSession.builder.appName(app)
         .master("local[2]")
@@ -48,6 +51,8 @@ def get_spark(
         .config("spark.driver.extraJavaOptions", f"-Dderby.system.home={derby_home} -Duser.timezone=UTC")
         .config("spark.executor.extraJavaOptions", "-Duser.timezone=UTC")
         .config("spark.ui.enabled", "false")
+        .config("spark.eventLog.enabled", "true")
+        .config("spark.eventLog.dir", events_dir.resolve().as_uri())
         .config("spark.sql.shuffle.partitions", "4")
         .enableHiveSupport()
     )
