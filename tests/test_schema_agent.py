@@ -391,3 +391,25 @@ def test_wiring_file_survives_a_fresh_schema(cfg_settings, spec):
     spec.promote(proposal())
     saved = load_contract(cfg_settings.contract_path, cfg_settings.wiring_path)
     assert saved.enrichments == WIRING_ENRICHMENTS and saved.incidents == WIRING_INCIDENTS
+
+
+WIRED_INTERFACE = MINI_INTERFACE + (
+    "          - {name: inferred_category, meta: {provided_by: enrichment}}\n"
+    "          - {name: incident_id, meta: {provided_by: incidents}}\n")
+
+
+def test_warns_when_gold_needs_wiring_that_is_missing(cfg_settings):
+    (cfg_settings.dbt_dir / "models" / "sources.yml").write_text(WIRED_INTERFACE)
+    warns = S.schema_spec(cfg_settings, "initial").warnings(proposal())
+    assert any("inferred_category" in w and "silver_wiring.yml" in w for w in warns), warns
+    assert any("incident_id" in w for w in warns), warns
+
+
+def test_no_wiring_warning_when_wiring_file_provides_it(cfg_settings):
+    (cfg_settings.dbt_dir / "models" / "sources.yml").write_text(WIRED_INTERFACE)
+    _with_wiring_file(cfg_settings)  # wires inferred_category and the incidents
+    assert S.schema_spec(cfg_settings, "initial").warnings(proposal()) == []
+
+
+def test_no_wiring_warning_when_gold_needs_none(cfg_settings):
+    assert S.schema_spec(cfg_settings, "initial").warnings(proposal()) == []
