@@ -21,7 +21,7 @@ class Settings:
     raw_dir: Path
     state_dir: Path
     warehouse_dir: Path
-    config_dir: Path        # config/human: thresholds, llm, domain, manual rules, dbt seed; agents never write here
+    config_dir: Path        # config/human: thresholds, llm, domain, manual rules, wiring, dbt seed; agents never write here
     agent_config_dir: Path  # config/agent: agent outputs, written only when a human approves a proposal
     seeds_dir: Path         # config/agent/seeds: approved seeds read by the silver engine
     dbt_dir: Path
@@ -38,6 +38,11 @@ class Settings:
     @property
     def manual_rules_path(self) -> Path:
         return self.config_dir / "silver_rules_manual.yml"
+
+    @property
+    def wiring_path(self) -> Path:
+        """Human-owned enrichment/incident wiring, merged into the contract on load."""
+        return self.config_dir / "silver_wiring.yml"
 
     @property
     def labels_path(self) -> Path:

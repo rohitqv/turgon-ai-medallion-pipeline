@@ -2,6 +2,7 @@ import dataclasses
 import json
 
 import pytest
+import yaml
 from pyspark.sql import Row
 
 from agents.silver import schema as S
@@ -365,3 +366,28 @@ def test_context_lists_contract_interface(spark, cfg_settings, monkeypatch):
     finally:
         spark.catalog.dropTempView("bronze_agent")
         spark.sql(f"DROP TABLE IF EXISTS {src}")
+
+
+def _with_wiring_file(cfg_settings):
+    cfg_settings.wiring_path.write_text(yaml.safe_dump({
+        "incidents": WIRING_INCIDENTS.model_dump(mode="json", exclude_none=True),
+        "enrichments": [e.model_dump(mode="json", exclude_none=True) for e in WIRING_ENRICHMENTS]}))
+
+
+def test_promote_never_writes_wiring_when_wiring_file_exists(cfg_settings, spec):
+    _with_wiring_file(cfg_settings)
+    path = cfg_settings.contract_path
+    spec.promote(proposal(contract_with_other_wiring()))
+    raw = yaml.safe_load(path.read_text())
+    assert "enrichments" not in raw and "incidents" not in raw
+    saved = load_contract(path, cfg_settings.wiring_path)
+    assert saved.enrichments == WIRING_ENRICHMENTS and saved.incidents == WIRING_INCIDENTS
+
+
+def test_wiring_file_survives_a_fresh_schema(cfg_settings, spec):
+    """No current contract (the file was removed): the wiring still comes from its own file."""
+    _with_wiring_file(cfg_settings)
+    assert not cfg_settings.contract_path.exists()
+    spec.promote(proposal())
+    saved = load_contract(cfg_settings.contract_path, cfg_settings.wiring_path)
+    assert saved.enrichments == WIRING_ENRICHMENTS and saved.incidents == WIRING_INCIDENTS

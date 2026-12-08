@@ -59,7 +59,7 @@ def _match(df, b):
 
 def trace_ticket(spark: SparkSession, ticket_id: str, settings: Settings | None = None) -> TraceReport:
     settings = settings or get_settings()
-    contract = load_contract(settings.contract_path)
+    contract = load_contract(settings.contract_path, settings.wiring_path)
     key = contract.key
     bronze_t = f"bronze.{contract.source}"
     silver_name = contract.source

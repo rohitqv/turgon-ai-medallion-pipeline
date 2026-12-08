@@ -1,0 +1,14 @@
+incidents:
+  reference_column: claimed_duplicate_of
+  tier_column: duplicate_claim_tier
+enrichments:
+- seed: description_enrichment
+  source_column: description
+  key_kind: normalized_hash
+  seed_key: description_hash
+  columns: [inferred_category, urgency_signal]
+- seed: notes_enrichment
+  source_column: resolution_notes
+  key_kind: normalized_hash
+  seed_key: notes_hash
+  columns: [notes_implied_status]

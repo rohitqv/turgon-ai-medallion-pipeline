@@ -446,7 +446,7 @@ def _dbt_errors(p: GoldProposal, settings: Settings, mapping: dict[str, str], pi
 
 
 def validate_proposal(p: GoldProposal, settings: Settings) -> list[str]:
-    contract = load_contract(settings.contract_path)
+    contract = load_contract(settings.contract_path, settings.wiring_path)
     known = existing_names(settings)
     errs = static_errors(p, contract, known)
     res = resolve_names(p.models, known)
@@ -485,7 +485,7 @@ def _context(settings: Settings) -> dict[str, str]:
     pii, free = resolve_pii(settings.contract_path, None)
     read_table(spark, settings, SILVER_SCHEMA, SILVER_TABLE).createOrReplaceTempView("silver_src")
     masked_bronze(spark, pii, "silver_src", text_columns=free)
-    contract = load_contract(settings.contract_path)
+    contract = load_contract(settings.contract_path, settings.wiring_path)
     domain = cfg / DOMAIN_FILE
     return {
         "profile": profile(spark).model_dump_json(indent=2),
@@ -500,11 +500,11 @@ def _context(settings: Settings) -> dict[str, str]:
 class _LazyContract:
     """Loads the contract fresh on each use, so building the spec never needs the file."""
 
-    def __init__(self, path: Path):
-        self._path = path
+    def __init__(self, path: Path, wiring_path: Path | None = None):
+        self._path, self._wiring = path, wiring_path
 
     def __getattr__(self, name):
-        return getattr(load_contract(self._path), name)
+        return getattr(load_contract(self._path, self._wiring), name)
 
 
 def render_artifact(p: GoldProposal, settings: Settings) -> tuple[str, str]:
@@ -527,7 +527,7 @@ def render_artifact(p: GoldProposal, settings: Settings) -> tuple[str, str]:
 def promote_decided(p: GoldProposal, decision: dict | None, settings: Settings) -> list[Path]:
     """Copy the approved models into pipeline/gold_dbt/models/gold/; never overwrites; raises ValueError if the
     proposal is unsafe or a name cannot be resolved (nothing is written then)."""
-    errs = static_errors(p, load_contract(settings.contract_path), existing_names(settings))
+    errs = static_errors(p, load_contract(settings.contract_path, settings.wiring_path), existing_names(settings))
     res = resolve_names(p.models, existing_names(settings))
     errs += [f"model {n}: {n} and {PREFIX}{n} both already exist" for n, alt in res.collisions if alt is None]
     if errs:
@@ -542,7 +542,7 @@ def gold_spec(settings: Settings) -> AgentSpec:
     return AgentSpec(
         name="gold",
         output_model=GoldProposal,
-        tools=make_tools(spark, _LazyContract(settings.contract_path),
+        tools=make_tools(spark, _LazyContract(settings.contract_path, settings.wiring_path),
                          names=["profile_column", "run_sql"], seeds_dir=settings.seeds_dir),
         build_context=lambda: _context(settings),
         validate=lambda p: validate_proposal(p, settings),

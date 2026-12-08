@@ -151,7 +151,7 @@ def _dry_runnable(rule: Rule, base: set[str]) -> bool:
 
 
 def validate_proposal(spark, proposal: DQProposal, settings: Settings) -> list[str]:
-    contract = load_contract(settings.contract_path)
+    contract = load_contract(settings.contract_path, settings.wiring_path)
     threshold = float(load_thresholds(settings.thresholds_path)["quarantine_rate_fail"])
     _view(spark)  # fail closed unless the masked temp view is registered
     errs: list[str] = []
@@ -215,7 +215,7 @@ def _context(settings: Settings) -> dict[str, str]:
     spark = LazySpark(settings, "dq_agent")
     pii, free = resolve_pii(settings.contract_path, None, spark.table(BRONZE_TABLE).columns)
     masked_bronze(spark, pii, BRONZE_TABLE, text_columns=free)
-    contract = load_contract(settings.contract_path)
+    contract = load_contract(settings.contract_path, settings.wiring_path)
     # agent rules, then the hand-written ones (`proposed_by: manual`), in the order silver runs them
     existing = _load_existing(settings.rules_path, contract) + load_manual_rules(settings.manual_rules_path)
     return {
@@ -233,11 +233,11 @@ def _context(settings: Settings) -> dict[str, str]:
 class _LazyContract:
     """Loads the contract fresh on each use, so building the spec never needs the file."""
 
-    def __init__(self, path: Path):
-        self._path = path
+    def __init__(self, path: Path, wiring_path: Path | None = None):
+        self._path, self._wiring = path, wiring_path
 
     def __getattr__(self, name):
-        return getattr(load_contract(self._path), name)
+        return getattr(load_contract(self._path, self._wiring), name)
 
 
 def replaced_rules(path: Path, new: list[Rule]) -> list[dict]:
@@ -257,7 +257,7 @@ def dq_spec(settings: Settings) -> AgentSpec:
     rules_path = settings.rules_path
 
     def promote_decided(p: DQProposal, decision: dict | None) -> list[Path]:
-        contract = load_contract(settings.contract_path)
+        contract = load_contract(settings.contract_path, settings.wiring_path)
         merged = merge_rules(_load_existing(rules_path, contract), p.rules, (decision or {}).get("by"))
         rules_path.parent.mkdir(parents=True, exist_ok=True)
         save_rules(RuleSet(rules=merged), rules_path)
@@ -273,7 +273,7 @@ def dq_spec(settings: Settings) -> AgentSpec:
         output_model=DQProposal,
         llm_output_model=DQDraft,
         from_llm=from_draft,
-        tools=make_tools(spark, _LazyContract(settings.contract_path), seeds_dir=settings.seeds_dir),
+        tools=make_tools(spark, _LazyContract(settings.contract_path, settings.wiring_path), seeds_dir=settings.seeds_dir),
         build_context=lambda: _context(settings),
         validate=lambda p: validate_proposal(spark, p, settings),
         render_artifact=render,

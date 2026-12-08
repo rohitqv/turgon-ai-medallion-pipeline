@@ -27,7 +27,7 @@ Propose an updated contract. Keep every existing column and its meaning; do not 
 ## Downstream requirements
 Downstream gold models require these columns with these names and types:
 {{gold_interface}}
-Leave `incidents` and `enrichments` empty: they are human-owned pipeline wiring and are kept from the current contract.
+Leave `incidents` and `enrichments` empty: they are human-owned pipeline wiring, kept in a separate file and added to the contract on load.
 
 ## Output
 Return ONLY a JSON object (no prose, no code fences) matching this JSON schema:

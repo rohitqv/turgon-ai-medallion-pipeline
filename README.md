@@ -58,7 +58,7 @@ Spark runs locally in the app container. Delta also stores file manifests and pi
 
 ## Cleaning rules and data decisions
 
-The [schema contract](config/agent/silver_schema.yml), [19 approved agent rules](config/agent/silver_rules.yml), a [manual deduplication rule](config/human/silver_rules_manual.yml), [mapping seeds](config/agent/seeds/) and [alert thresholds](config/human/thresholds.yml) define the behavior. Manual rules run after the agent rules; the engine also supplies defaults by semantic type.
+The [schema contract](config/agent/silver_schema.yml) with its [enrichment and incident wiring](config/human/silver_wiring.yml), [19 approved agent rules](config/agent/silver_rules.yml), a [manual deduplication rule](config/human/silver_rules_manual.yml), [mapping seeds](config/agent/seeds/) and [alert thresholds](config/human/thresholds.yml) define the behavior. Manual rules run after the agent rules; the engine also supplies defaults by semantic type.
 
 | Problem | Action | Reason |
 |---|---|---|
@@ -218,7 +218,7 @@ Databricks would be one deployment option if it fits the operating environment. 
 |---|---|
 | [`pipeline/`](pipeline/) | Shared helpers, bronze ingestion, silver rule engine, dbt gold project and orchestration |
 | [`agents/`](agents/) | Shared graph/client/state, evidence tools, silver/gold agents, CLI and prompts |
-| [`config/human/`](config/human/) | Human-written configuration: thresholds, LLM settings, domain context, manual rules and the dbt seed. Agents never write here |
+| [`config/human/`](config/human/) | Human-written configuration: thresholds, LLM settings, domain context, manual rules, enrichment/incident wiring and the dbt seed. Agents never write here |
 | [`config/agent/`](config/agent/) | Approved agent outputs: schema contract, cleaning rules, taxonomy and mapping seeds. Changed by approving a proposal |
 | [`proposals/`](proposals/) | Generated artifacts and review reports; local Postgres stores decision state |
 | [`tests/`](tests/) and [`evals/`](evals/) | Software tests and agent evaluation harness/fixtures |
