@@ -8,6 +8,8 @@ from typing import Literal
 import yaml
 from pyspark.sql import SparkSession
 
+from pipeline.orchestration.summary import block, paint, plural
+
 REQUIRED_KEYS = (
     "quarantine_rate_fail",
     "row_count_change_warn",
@@ -132,16 +134,29 @@ def persist(spark: SparkSession, run_id: str, alerts: list[Alert]) -> None:
     ).saveAsTable("meta.alerts")
 
 
-def format_summary(alerts: list[Alert], current: RunStats) -> str:
-    lines = [
-        f"Run summary: bronze={current.rows_bronze} silver={current.rows_silver} "
-        f"quarantined={current.rows_quarantined}"
+def format_summary(
+    alerts: list[Alert],
+    current: RunStats,
+    *,
+    title: str = "Run summary",
+    run_id: str | None = None,
+    duration: float | None = None,
+    color: bool = False,
+) -> str:
+    fails = sum(a.severity == "fail" for a in alerts)
+    warns = sum(a.severity == "warn" for a in alerts)
+    rows = [("run", run_id)] if run_id else []
+    rows += [
+        ("bronze", plural(current.rows_bronze, "row")),
+        ("silver", plural(current.rows_silver, "row")),
+        ("quarantined", plural(current.rows_quarantined, "row")),
     ]
-    if not alerts:
-        lines.append("No alerts")
-    for a in alerts:
-        lines.append(
-            f"{a.severity.upper():<4}  {a.check:<28} value={a.value:.4g} "
-            f"threshold={a.threshold:.4g}  {a.message}"
-        )
-    return "\n".join(lines)
+    if duration is not None:
+        rows.append(("duration", f"{duration:.1f}s"))
+    rows.append(("alerts", f"{fails} fail, {warns} warn" if alerts else "none"))
+    lines = [
+        f"  {paint(f'{a.severity.upper():<4}', a.severity, color)}  {a.check:<28} "
+        f"value={a.value:.4g} threshold={a.threshold:.4g}  {a.message}"
+        for a in alerts
+    ]
+    return block(title, rows, lines, color=color)

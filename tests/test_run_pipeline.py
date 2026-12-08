@@ -1,4 +1,5 @@
 import dataclasses
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -205,7 +206,7 @@ def test_project_pins_the_session_test_db(tmp_path, settings, monkeypatch):
     assert _project(tmp_path, settings).pg.db == settings.pg.db != "warehouse"
 
 
-def test_bronze_bootstraps_without_downstream_artifacts(tmp_path, settings, spark, monkeypatch):
+def test_bronze_bootstraps_without_downstream_artifacts(tmp_path, settings, spark, monkeypatch, capsys):
     s, sp = _fresh(tmp_path, settings)
     shutil.rmtree(s.config_dir)
     shutil.rmtree(s.agent_config_dir)
@@ -214,18 +215,28 @@ def test_bronze_bootstraps_without_downstream_artifacts(tmp_path, settings, spar
     monkeypatch.setattr(run_pipeline, "build_silver", lambda *a, **k: pytest.fail("silver ran"))
     monkeypatch.setattr(run_pipeline, "run_dbt", lambda *a, **k: pytest.fail("gold ran"))
 
+    n_files = len(list(s.raw_dir.glob("*.csv")))
     assert main(s, stage="bronze") == 0
+    first = capsys.readouterr().out
     count = sp.table("bronze.tickets").count()
     assert count > 0
+    assert first.startswith("── Bronze ")
+    assert re.search(rf"ingested\s+{n_files} files?\b", first)
+    assert re.search(rf"rows added\s+{count:,}\n", first)
     assert main(s, stage="bronze") == 0
+    second = capsys.readouterr().out
     assert sp.table("bronze.tickets").count() == count
+    # files already in the manifest count as skipped, not as nothing at all
+    assert re.search(rf"skipped\s+{n_files} files?\s+.*\(already ingested\)", second)
+    assert re.search(r"ingested\s+0 files\n", second)
+    assert _stages(sp)[-1]["message"] == f"ingested 0 file(s), skipped {n_files}"
     assert [r["stage"] for r in _stages(sp)] == ["drift", "bronze", "drift", "bronze"]
     assert _stages(sp)[-1]["rows_out"] == 0
     assert list_tables(s, "silver") == list_tables(s, "gold") == []
     assert sp.table("meta.run_stats").count() == 0
 
 
-def test_bronze_still_enforces_existing_contract(tmp_path, settings, spark, caplog):
+def test_bronze_still_enforces_existing_contract(tmp_path, settings, spark, caplog, capsys):
     s, sp = _fresh(tmp_path, settings)
     (s.rules_path).unlink()
     s.thresholds_path.unlink()
@@ -233,6 +244,7 @@ def test_bronze_still_enforces_existing_contract(tmp_path, settings, spark, capl
 
     assert main(s, stage="bronze") == 1
     assert "blocking schema drift" in caplog.text
+    assert re.search(r"blocked\s+1 file\s+bad\.csv", capsys.readouterr().out)
     files = [r.source_file for r in sp.table("meta.file_manifest").collect()]
     assert files and not any(f.endswith("bad.csv") for f in files)
     assert list_tables(s, "silver") == list_tables(s, "gold") == []

@@ -14,3 +14,9 @@ COPY pipeline/__init__.py pipeline/__init__.py
 COPY agents/__init__.py agents/__init__.py
 COPY evals/__init__.py evals/__init__.py
 RUN pip install --no-cache-dir -e ".[dev]"
+# Resolve Spark's extra jars (Delta, Postgres JDBC) once here, so runs neither resolve nor download them.
+# Copying only this module keeps the layer cached until the package list (or delta-spark) changes.
+COPY pipeline/common/__init__.py pipeline/common/__init__.py
+COPY pipeline/common/spark_jars.py pipeline/common/spark_jars.py
+RUN python -m pipeline.common.spark_jars /opt/spark-jars
+ENV SPARK_JARS_DIR=/opt/spark-jars

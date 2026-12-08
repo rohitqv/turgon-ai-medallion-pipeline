@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import threading
 from contextlib import contextmanager
+from pathlib import Path
 
-from delta import configure_spark_with_delta_pip
 from pyspark.sql import SparkSession
 
 from pipeline.common.settings import Settings
+from pipeline.common.spark_jars import local_jars, packages
 
 SCHEMAS = ("bronze", "silver", "gold", "meta")
+# Driver console logging: keeps Spark/Delta warnings, drops start-up noise (see the file).
+LOG4J_CONFIG = Path(__file__).with_name("log4j2.properties")
 SUBST_CONF = "spark.sql.variable.substitute"
 _SUBST_LOCK = threading.RLock()
 
@@ -48,19 +51,28 @@ def get_spark(
         )
         .config("spark.sql.warehouse.dir", str(settings.warehouse_dir))
         # JVM default timezone UTC too, so nothing (JDBC timestamp binding included) depends on the host TZ
-        .config("spark.driver.extraJavaOptions", f"-Dderby.system.home={derby_home} -Duser.timezone=UTC")
+        .config(
+            "spark.driver.extraJavaOptions",
+            f"-Dderby.system.home={derby_home} -Duser.timezone=UTC"
+            f" -Dlog4j2.configurationFile={LOG4J_CONFIG.resolve().as_uri()}",
+        )
         .config("spark.executor.extraJavaOptions", "-Duser.timezone=UTC")
         .config("spark.ui.enabled", "false")
+        .config("spark.ui.showConsoleProgress", "false")
         .config("spark.eventLog.enabled", "true")
         .config("spark.eventLog.dir", events_dir.resolve().as_uri())
         .config("spark.sql.shuffle.partitions", "4")
         .enableHiveSupport()
     )
+    # Jars baked into the image load from disk; otherwise Spark resolves (and downloads) them via Ivy.
+    jars = local_jars()
+    if jars:
+        builder = builder.config("spark.jars", ",".join(jars))
+    else:
+        builder = builder.config("spark.jars.packages", ",".join(packages()))
     for key, value in (extra_conf or {}).items():
         builder = builder.config(key, value)
-    spark = configure_spark_with_delta_pip(
-        builder, extra_packages=["org.postgresql:postgresql:42.7.4"]
-    ).getOrCreate()
+    spark = builder.getOrCreate()
     for schema in SCHEMAS:
         spark.sql(f"CREATE SCHEMA IF NOT EXISTS {schema}")
     return spark
