@@ -1,6 +1,7 @@
 import csv
 import dataclasses
 import hashlib
+import html
 import re
 import threading
 
@@ -115,6 +116,27 @@ def test_dedup_distinct_keys(spark, env):
                         ("Electrical", "d", "n", "x"), ("  hvac", "d", "n", "x")] * 6)
     rep, chat = run("category", spark, st, conn, cat_answer())
     assert rep.n_distinct == 3 and rep.n_called == 1 and len(chat.prompts) == 1
+
+
+def test_unescaped_key_echo_still_matches(spark, env):
+    """Keys go out HTML-escaped (`'` -> `&#x27;`); a model that echoes the plain text must still match."""
+    st, conn = env
+    raw = ["men's restroom", "r&d lab", "can't connect {vpn}"]
+    make_bronze(spark, [(c, "d", "n", "x") for c in raw])
+    plain = cat_answer()
+    rep, chat = run("category", spark, st, conn, lambda fields, key: plain(fields, html.unescape(key)))
+    assert "men&#x27;s restroom" in chat.prompts[0]  # still escaped on the way out
+    assert rep.n_omitted == 0 and rep.n_auto == len(raw)
+    stored = {r["raw_value"] for r in conn.execute("select raw_value from category_map").fetchall()}
+    assert stored == set(raw)
+
+
+def test_unknown_key_still_ignored(spark, env):
+    st, conn = env
+    make_bronze(spark, [("Plumbing", "d", "n", "x")])
+    plain = cat_answer()
+    rep, _ = run("category", spark, st, conn, lambda fields, key: plain(fields, key + " x"))
+    assert rep.n_auto == 0 and rep.n_omitted == 1
 
 
 def test_second_run_uses_map(spark, env):

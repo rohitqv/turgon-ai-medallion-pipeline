@@ -410,10 +410,12 @@ def classify(task: Task, spark, llm, conn, settings, batch_size: int = 50, max_w
                 error = error or e
                 continue
             rep.n_called += 1
+            # Keys go out escaped; models often echo them unescaped (`'` for `&#x27;`), so match either form.
             by_key = {esc_key(i.key): i for i in batch}
+            by_raw = {i.key: i for i in batch}
             seen: set[str] = set()
             for out in res.items:
-                item = by_key.get(out.key)
+                item = by_key.get(out.key) or by_raw.get(html.unescape(out.key))
                 if item is not None and item.key in seen:
                     continue  # duplicate key in one response: first answer wins
                 if item is not None:
