@@ -53,7 +53,7 @@ services:
     volumes:
       - .:/app
     ports:
-      - "18080:18080"
+      - "127.0.0.1:18080:18080"
     command: sh -c "mkdir -p /app/state/spark-events && exec spark-class org.apache.spark.deploy.history.HistoryServer"
 
 volumes:
