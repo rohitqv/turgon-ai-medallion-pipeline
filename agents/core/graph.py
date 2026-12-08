@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,6 +56,9 @@ class AgentSpec:
     # json_schema (e.g. free-form dicts); `from_llm` converts it to `output_model` right away
     llm_output_model: type[BaseModel] | None = None
     from_llm: Callable[[BaseModel], BaseModel] | None = None
+    # optional: problems a human must fix outside the proposal (the agent cannot): shown in the
+    # summary and printed, but they never block approval or trigger a regeneration
+    warnings: Callable[[BaseModel], list[str]] | None = None
 
 
 class AgentState(TypedDict):
@@ -240,7 +244,7 @@ def _proposal_outline(proposal: dict, artifact: str | None) -> list[str]:
 
 def _summary_md(proposal_id: str, spec: AgentSpec, state: dict, status: str,
                 error: str | None = None, rejected: dict | None = None,
-                artifact: str | None = None) -> str:
+                artifact: str | None = None, warnings: list[str] | None = None) -> str:
     """Fixed layout; structured fields come from validated models, free text goes via _inline."""
     lines = [f"# Proposal {proposal_id}", "", f"- agent: {spec.name}", f"- status: {status}",
              f"- regenerations: {state['attempt']}", ""]
@@ -253,6 +257,8 @@ def _summary_md(proposal_id: str, spec: AgentSpec, state: dict, status: str,
         lines += ["## Proposal summary", "", *_proposal_outline(state["proposal"], artifact), ""]
     lines += ["## Validator results", ""]
     lines += [f"- {_inline(e)}" for e in state["errors"]] if state["errors"] else ["- all checks passed"]
+    if warnings:
+        lines += ["", "## Warnings (fix outside this proposal)", "", *[f"- {_inline(w)}" for w in warnings]]
     rev = state.get("review")
     lines += ["", "## Review", ""]
     if rev:
@@ -333,8 +339,11 @@ def _run(spec, settings, conn, saver, llm_mid, llm_review, pid, rejected, feedba
     if artifact == summary:  # a Markdown artifact (gold) must not be overwritten by the summary
         artifact = out_dir / f"{pid}.proposal.{suffix}"
     artifact.write_text(content)
+    warnings = list(spec.warnings(model)) if spec.warnings else []
+    for w in warnings:
+        print(f"[warning] {w}", file=sys.stderr, flush=True)
     summary.write_text(_summary_md(pid, spec, state, status, rejected=rejected,
-                                   artifact=str(artifact.relative_to(settings.root))))
+                                   artifact=str(artifact.relative_to(settings.root)), warnings=warnings))
     flags = (state.get("review") or {}).get("risk_flags", [])
     state_db.set_proposal(conn, pid, status=status,
                           artifact_path=str(artifact.relative_to(settings.root)),

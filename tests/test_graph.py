@@ -359,3 +359,21 @@ def test_summary_keeps_long_review_text_in_full(env):
     assert "END_OF_NOTES" in text and "END_OF_REASON" in text
     assert "      second line" in text  # line breaks kept, inside the indented code block
     assert f"- full proposal: `{r['artifact_path']}`" in text
+
+
+def test_warnings_reach_summary_and_stderr_without_blocking(env, capsys):
+    mid, rev = FakeChat(json=[Out(value="good")]), FakeChat(json=[OK_REVIEW])
+    spec = dataclasses.replace(make_spec([], []), warnings=lambda m: [f"wire something for {m.value}"])
+    a, b, conn = llms(env, mid, rev)
+    pid = run_agent(spec, env, llm_mid=a, llm_review=b)
+    r = row(conn, pid)
+    assert r["status"] == "proposed"  # a warning never blocks approval
+    summary = (env.root / r["summary_path"]).read_text()
+    assert "## Warnings (fix outside this proposal)" in summary and "- `wire something for good`" in summary
+    assert "[warning] wire something for good" in capsys.readouterr().err
+
+
+def test_no_warnings_section_when_none(env):
+    mid, rev = FakeChat(json=[Out(value="good")]), FakeChat(json=[OK_REVIEW])
+    spec, pid, conn, _, _ = run(env, mid, rev)
+    assert "## Warnings" not in (env.root / row(conn, pid)["summary_path"]).read_text()

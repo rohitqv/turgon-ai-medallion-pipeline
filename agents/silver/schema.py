@@ -31,6 +31,7 @@ from pipeline.common.spark import LazySpark
 
 BRONZE_TABLE = "bronze.tickets"
 SOURCE = "tickets"
+WIRING_OWNERS = ("enrichment", "incidents")  # gold-interface providers wired by humans, not by this agent
 CANDIDATE_VIEW = "bronze_candidate"
 MIN_PARSE_RATE = 0.80
 _DM = re.compile(r"(?<![A-Za-z])(dd|MM|d|M)(?![A-Za-z])")
@@ -211,6 +212,12 @@ def schema_spec(settings: Settings, mode: Literal["initial", "drift"] = "initial
         save_contract(contract, path, include_wiring=not wiring.exists())
         return [path]
 
+    def warnings(p: SchemaProposal) -> list[str]:
+        """Gold columns only the human-owned wiring can provide, which the merged contract lacks."""
+        required = load_gold_interface(interface_path(settings), SOURCE)
+        return [f"{e}; the dq agent cannot pass until it is added"
+                for e in interface_errors(required, merged(p).contract, [], WIRING_OWNERS)]
+
     def render(p: SchemaProposal) -> tuple[str, str]:
         head = f"# mode: {mode}\n" + (f"# candidate: {candidate}\n" if candidate else "")
         return "yml", head + yaml.safe_dump(merged(p).contract.model_dump(mode="json", exclude_none=True), sort_keys=False)
@@ -223,6 +230,7 @@ def schema_spec(settings: Settings, mode: Literal["initial", "drift"] = "initial
         validate=validate,
         render_artifact=render,
         promote=promote,
+        warnings=warnings,
         prompt="generate" if mode == "initial" else "drift",
     )
 
