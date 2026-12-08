@@ -7,7 +7,7 @@ RUN = docker compose run --rm app
 DEV_UP = $(shell docker compose ps --status running --services 2>/dev/null | grep -qx dev && echo 1)
 PYTEST = $(if $(DEV_UP),docker compose exec dev,docker compose run --rm app) pytest
 
-.PHONY: dev-up dev-down test-file run bronze silver gold test agents agent approve-classify approve-taxonomy review approve reject eval eval-promote trace lineage docs drift-demo agent-report llm-call migrate-agent-state db-init dbt
+.PHONY: dev-up dev-down spark-ui spark-ui-down test-file run bronze silver gold test agents agent approve-classify approve-taxonomy review approve reject eval eval-promote trace lineage docs drift-demo agent-report llm-call migrate-agent-state db-init dbt
 
 run:
 	$(RUN) python -m pipeline.orchestration.run_pipeline
@@ -27,6 +27,14 @@ dev-up:
 
 dev-down:
 	docker compose --profile dev rm -sf dev
+
+# Spark History Server over state/spark-events: inspect finished runs at http://localhost:18080
+spark-ui:
+	docker compose --profile ui up -d spark-history
+	@echo "Spark History Server: http://localhost:18080"
+
+spark-ui-down:
+	docker compose --profile ui rm -sf spark-history
 
 test:
 	$(PYTEST) -v

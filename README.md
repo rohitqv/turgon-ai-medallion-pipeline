@@ -28,10 +28,15 @@ Install Docker with Compose support. On macOS, keep the repository in a Docker-s
 docker compose up --build --exit-code-from app
 ```
 
-This builds the app, starts Postgres, initializes roles and schemas, and runs bronze → silver → gold → alerts. The expected final line for the supplied data is:
+This builds the app, starts Postgres, initializes roles and schemas, and runs bronze → silver → gold → alerts. For the supplied data the run ends with this summary (run id and duration vary):
 
 ```text
-Run summary: bronze=10280 silver=10256 quarantined=24
+── Run summary ─────────────────────────────────
+  bronze       10,280 rows
+  silver       10,256 rows
+  quarantined  24 rows
+  alerts       none
+────────────────────────────────────────────────
 ```
 
 No `.env` or API key is needed: defaults are built in, and the configs and mapping seeds are committed. The command exits with the app's status and stops Postgres; its data remains in the Compose volume. `make run` starts it again and reruns the pipeline. Bronze skips unchanged files; silver and gold are rebuilt.

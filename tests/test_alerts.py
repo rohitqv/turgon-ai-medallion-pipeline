@@ -139,18 +139,37 @@ def test_load_thresholds_missing_keys(tmp_path):
 
 def test_format_summary_no_alerts():
     text = format_summary([], stats(bronze=10, silver=9, quar=1))
-    lines = text.splitlines()
-    assert lines[0] == "Run summary: bronze=10 silver=9 quarantined=1"
-    assert lines[1] == "No alerts"
+    assert text.splitlines() == [
+        "── Run summary " + "─" * 33,
+        "  bronze       10 rows",
+        "  silver       9 rows",
+        "  quarantined  1 row",
+        "  alerts       none",
+        "─" * 48,
+    ]
 
 
 def test_format_summary_with_alerts():
     alerts = [Alert("quarantine_rate", "fail", 0.06, 0.05, "too many")]
-    lines = format_summary(alerts, stats(bronze=100, silver=94, quar=6)).splitlines()
-    assert lines[0] == "Run summary: bronze=100 silver=94 quarantined=6"
-    assert len(lines) == 2
-    assert lines[1].startswith("FAIL")
-    assert "quarantine_rate" in lines[1] and "too many" in lines[1]
+    text = format_summary(alerts, stats(bronze=1000, silver=94, quar=6), title="Silver", run_id="r1", duration=2.31)
+    lines = text.splitlines()
+    assert lines[0].startswith("── Silver ")
+    assert lines[1:6] == [
+        "  run          r1",
+        "  bronze       1,000 rows",
+        "  silver       94 rows",
+        "  quarantined  6 rows",
+        "  duration     2.3s",
+    ]
+    assert lines[6] == "  alerts       1 fail, 0 warn"
+    assert lines[7].startswith("    FAIL  quarantine_rate") and "too many" in lines[7]
+    assert "\033[" not in text
+
+
+def test_format_summary_colours_severity_only_when_asked():
+    alerts = [Alert("quarantine_rate", "fail", 0.06, 0.05, "too many")]
+    text = format_summary(alerts, stats(bronze=1, silver=1, quar=0), color=True)
+    assert "\033[31mFAIL\033[0m" in text
 
 
 def test_persist_writes_rows(spark):

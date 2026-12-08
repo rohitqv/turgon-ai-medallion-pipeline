@@ -7,6 +7,7 @@ import dataclasses
 import json
 import logging
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from pipeline.silver.drift import check_drift
 from pipeline.silver.engine import CircuitBreakerTripped, RowConservationError, SilverResult, build_silver
 from pipeline.silver.enrich import SeedMissingError
 from pipeline.silver.interface import ALL_PROVIDERS, interface_errors, interface_path, load_gold_interface
+from pipeline.orchestration.summary import format_bronze, use_color
 from pipeline.common.spark import get_spark
 
 log = logging.getLogger("pipeline")
@@ -46,18 +48,22 @@ def _versions(spark: SparkSession, tables: list[str]) -> dict[str, int]:
     return out
 
 
-def _candidates(spark: SparkSession, raw_dir: Path) -> tuple[list[Path], dict[str, str]]:
-    """Raw CSVs whose content hash is not yet in meta.file_manifest, plus files that cannot be hashed."""
+def _candidates(spark: SparkSession, raw_dir: Path) -> tuple[list[Path], list[str], dict[str, str]]:
+    """Raw CSVs whose content hash is not yet in meta.file_manifest, names of those that are
+    (already ingested), and files that cannot be hashed."""
     seen = {r.file_hash for r in spark.table("meta.file_manifest").select("file_hash").collect()}
     new: list[Path] = []
+    already: list[str] = []
     problems: dict[str, str] = {}
     for p in sorted(Path(raw_dir).glob("*.csv")):
         try:
             if _file_hash(p) not in seen:
                 new.append(p)
+            else:
+                already.append(p.name)
         except OSError as e:
             problems[p.name] = f"unreadable ({type(e).__name__})"
-    return new, problems
+    return new, already, problems
 
 
 def _check_candidates(spark: SparkSession, contract: SchemaContract | None, paths: list[Path]):
@@ -109,7 +115,10 @@ def _previous_stats(spark: SparkSession) -> RunStats | None:
     return RunStats(**json.loads(rows[0]["stats_json"])) if rows else None
 
 
-def _alerts_stage(spark, log_, run_id, thresholds, stats, extra_alerts, *, persist_stats=True) -> list[Alert]:
+def _alerts_stage(
+    spark, log_, run_id, thresholds, stats, extra_alerts, *,
+    persist_stats=True, title="Run summary", started: float | None = None,
+) -> list[Alert]:
     with log_.stage("alerts") as rec:
         previous = _previous_stats(spark)
         alerts = evaluate(stats, previous, thresholds) + extra_alerts
@@ -125,7 +134,8 @@ def _alerts_stage(spark, log_, run_id, thresholds, stats, extra_alerts, *, persi
         rec.rows_out = len(alerts)
         rec.delta_versions = _versions(spark, tables)
         rec.message = f"{sum(a.severity == 'fail' for a in alerts)} fail, {sum(a.severity == 'warn' for a in alerts)} warn"
-    print(format_summary(alerts, stats))
+    duration = time.monotonic() - started if started is not None else None
+    print(format_summary(alerts, stats, title=title, run_id=run_id, duration=duration, color=use_color()))
     return alerts
 
 
@@ -159,14 +169,17 @@ def main(settings: Settings | None = None, *, stage: str = "all") -> int:
     runlog = RunLog(spark, run_id)
     bronze_t = f"bronze.{contract.source if contract else 'tickets'}"
     log.info("run %s starting", run_id)
+    started = time.monotonic()
+    title = "Silver" if stage == "silver" else "Run summary"
 
     extra_cols: list[str] = []
     problems: dict[str, str] = {}
     clean: list[Path] = []
     if stage != "silver":
+        already: list[str] = []
         try:
             with runlog.stage("drift") as rec:
-                new, problems = _candidates(spark, settings.raw_dir)
+                new, already, problems = _candidates(spark, settings.raw_dir)
                 clean, bad, extra_cols = _check_candidates(spark, contract, new)
                 problems.update(bad)
                 rec.message = "no new files" if not (clean or problems) else (
@@ -183,12 +196,17 @@ def main(settings: Settings | None = None, *, stage: str = "all") -> int:
         try:
             with runlog.stage("bronze") as rec:
                 res = ingest(spark, settings.raw_dir, run_id, root=settings.root, only=clean)
+                skipped = already + res.files_skipped
                 rec.rows_out = res.rows
                 rec.delta_versions = _versions(spark, [bronze_t, "meta.file_manifest"])
-                rec.message = f"ingested {len(res.files_ingested)} file(s), skipped {len(res.files_skipped)}"
+                rec.message = f"ingested {len(res.files_ingested)} file(s), skipped {len(skipped)}"
         except ValueError as e:
             log.error("bronze failed: %s", " ".join(str(e).split()))
             return 1
+        print(format_bronze(
+            run_id=run_id, ingested=res.files_ingested, skipped=skipped, blocked=sorted(problems),
+            rows=res.rows, duration=time.monotonic() - started, color=use_color(),
+        ))
         if problems:
             return 1
 
@@ -196,8 +214,6 @@ def main(settings: Settings | None = None, *, stage: str = "all") -> int:
         log.error("no bronze data: run `make bronze` with non-empty CSV files in %s first", settings.raw_dir)
         return 1
     if stage == "bronze":
-        print(f"Bronze complete: ingested={len(res.files_ingested)} file(s), "
-              f"skipped={len(res.files_skipped)}, rows_added={res.rows}")
         return 0
 
     silver_result: SilverResult | None = None
@@ -224,7 +240,7 @@ def main(settings: Settings | None = None, *, stage: str = "all") -> int:
         res_ = breaker.result if breaker else None
         if res_ is not None:  # still surface the fail alert in meta.alerts and the summary
             stats = RunStats(res_.rows_in, res_.rows_out, res_.rows_quarantined, {}, res_.parse_rates, res_.unmapped_rates)
-            _alerts_stage(spark, runlog, run_id, thresholds, stats, [], persist_stats=False)
+            _alerts_stage(spark, runlog, run_id, thresholds, stats, [], persist_stats=False, title=title, started=started)
         return 1
     except (RowConservationError, SeedMissingError, _StageFailed) as e:
         log.error("silver failed: %s", " ".join(str(e).split()))
@@ -239,6 +255,7 @@ def main(settings: Settings | None = None, *, stage: str = "all") -> int:
         alerts = _alerts_stage(
             spark, runlog, run_id, thresholds, stats, _drift_alerts(extra_cols),
             persist_stats=False,  # incomplete runs must not replace the full-run comparison baseline
+            title=title, started=started,
         )
         return 1 if any(a.severity == "fail" for a in alerts) else 0
 
@@ -263,7 +280,7 @@ def main(settings: Settings | None = None, *, stage: str = "all") -> int:
         unmapped_rates=silver_result.unmapped_rates,
         dbt_failures=dbt_failures,
     )
-    alerts = _alerts_stage(spark, runlog, run_id, thresholds, stats, _drift_alerts(extra_cols))
+    alerts = _alerts_stage(spark, runlog, run_id, thresholds, stats, _drift_alerts(extra_cols), started=started)
     return 1 if any(a.severity == "fail" for a in alerts) else 0
 
 
@@ -297,4 +314,13 @@ def cli(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    sys.exit(cli())
+    logging.getLogger("py4j").setLevel(logging.WARNING)  # "Closing down clientserver connection" on exit
+    try:
+        code = cli()
+    finally:
+        # Stop explicitly so the event log is finalised and the history server lists the run as completed.
+        # Here, not in cli(): only the process entry point owns the session (tests share one).
+        active = SparkSession.getActiveSession()
+        if active is not None:
+            active.stop()
+    sys.exit(code)

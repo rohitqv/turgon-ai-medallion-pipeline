@@ -44,5 +44,17 @@ services:
       - .:/app
     command: sleep infinity
 
+  # Spark History Server: browse finished pipeline runs at http://localhost:18080 (`make spark-ui`).
+  spark-history:
+    build: .
+    profiles: ["ui"]
+    environment:
+      SPARK_HISTORY_OPTS: -Dspark.history.fs.logDirectory=file:///app/state/spark-events -Dspark.history.fs.update.interval=5s
+    volumes:
+      - .:/app
+    ports:
+      - "18080:18080"
+    command: sh -c "mkdir -p /app/state/spark-events && exec spark-class org.apache.spark.deploy.history.HistoryServer"
+
 volumes:
   pgdata:
