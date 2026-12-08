@@ -302,6 +302,14 @@ def test_test_rule_counts_affected(tools):
     assert "garbage" in out and "unparseable" in out
 
 
+def test_test_rule_dedup_runs_without_lineage_columns(tools):
+    """The masked view has no `_row_hash`/`_ingested_at`; dedup (default order_by) still dry-runs."""
+    rule = {"id": "dd", "type": "dedup", "columns": ["status"], "params": {"key": "status"},
+            "action": "quarantine", "why": "t", "proposed_by": "test"}
+    out = tools["test_rule"].invoke({"rule_json": json.dumps(rule)})
+    assert "affected=118" in out and "total=120" in out, out  # two statuses: all but one row per value lose
+
+
 def test_test_rule_fills_missing_metadata_and_rejects_bad(tools):
     ok = {"id": "n1", "type": "null_tokens", "columns": ["status"], "action": "nullify"}
     assert tools["test_rule"].invoke({"rule_json": json.dumps(ok)}).startswith("rule n1")

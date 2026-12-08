@@ -10,6 +10,7 @@ promoting never start Spark.
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from pathlib import Path
 from typing import Literal
@@ -144,6 +145,18 @@ def _short(e: Exception) -> str:
     return " ".join(str(e).split())[:300]
 
 
+_EXC_LINE = re.compile(r"^(?:Caused by: )?(?:[\w$]+\.)*([\w$]+(?:Exception|Error)): (.+)")
+
+
+def _spark_reason(e: Exception) -> str:
+    """The useful line of a Spark/Py4J error: its root cause, not the JVM stack trace."""
+    lines = [ln.strip() for ln in str(e).splitlines() if ln.strip()]
+    caused = [m for ln in lines if ln.startswith("Caused by: ") and (m := _EXC_LINE.match(ln))]
+    found = caused[-1] if caused else next((m for ln in lines if (m := _EXC_LINE.match(ln))), None)
+    text = f"{found.group(1)}: {found.group(2)}" if found else (lines[0] if lines else "")
+    return text[:200]
+
+
 def _dry_runnable(rule: Rule, base: set[str]) -> bool:
     """Only rules reading plain contract columns run on bronze_agent; enrichment outputs and
     columns produced by other rules do not exist there."""
@@ -196,7 +209,7 @@ def validate_proposal(spark, proposal: DQProposal, settings: Settings) -> list[s
             errs.append(f"rule {r.id}: dry-run failed: {_short(e)}")
             continue
         except Exception as e:  # Spark / Py4J errors (e.g. a Java-invalid regex): regenerate, never crash
-            errs.append(f"rule {r.id}: dry-run failed with {type(e).__name__} (check params such as regex syntax)")
+            errs.append(f"rule {r.id}: dry-run failed with {type(e).__name__}: {_spark_reason(e)}")
             continue
         total = max(total, st.total)
         if r.action == "quarantine":
