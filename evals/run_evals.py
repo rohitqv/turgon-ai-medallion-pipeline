@@ -151,10 +151,11 @@ def recall_from_affected(affected: dict[str, set[str]], planted: list[Planted]) 
 
 def score_dq_recall(rules: list[Rule], fixture_df, planted: list[Planted],
                     id_column: str = "row_id") -> dict[str, bool]:
-    """Dry-run every rule on the fixture (agents.evidence.tools, same code as `test_rule`) and compare its
+    """Dry-run every rule on the fixture (agents.evidence.dry_run, same code as `test_rule`) and compare its
     affected row ids with the planted ones. A rule that cannot run catches nothing."""
     from agents.evidence.profiler import VIEW
-    from agents.evidence.tools import CannotDryRun, ToolGuardError, rule_affected_ids
+    from agents.evidence.dry_run import CannotDryRun, rule_affected_ids
+    from agents.evidence.errors import ToolGuardError
     spark = fixture_df.sparkSession
     fixture_df.createOrReplaceTempView(VIEW)
     affected: dict[str, set[str]] = {}

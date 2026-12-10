@@ -9,7 +9,10 @@ from pyspark.sql import Row
 from agents.evidence import profiler
 from agents.evidence import tools as T
 from agents.evidence.profiler import masked_bronze
-from agents.evidence.tools import ToolGuardError, guard_select, make_tools
+from agents.evidence import dry_run, sql_guard
+from agents.evidence.errors import ToolGuardError
+from agents.evidence.sql_guard import guard_select
+from agents.evidence.tools import make_tools
 from pipeline.silver.contracts import ContractError, Rule, validate_rule
 
 SRC = "bronze.tools_fixture"
@@ -380,8 +383,9 @@ def test_validate_rule_pure():
         validate_rule(r, None, {"y"})
 
 
-def test_tools_module_has_no_write_apis():
-    src = Path(T.__file__).read_text()
+@pytest.mark.parametrize("mod", [T, dry_run, sql_guard, profiler], ids=lambda m: m.__name__)
+def test_evidence_modules_have_no_write_apis(mod):
+    src = Path(mod.__file__).read_text()
     code = "\n".join(l for l in src.splitlines() if not l.strip().startswith(("#", '"""')))
     for forbidden in ("saveAsTable", "insertInto", ".write", "INSERT INTO", "CREATE TABLE", "DROP TABLE", "DELETE FROM", "writeTo", "saveAsTextFile"):
         assert forbidden.lower() not in code.lower(), forbidden

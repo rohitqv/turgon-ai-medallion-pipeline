@@ -1,7 +1,7 @@
 """Data quality agent: proposes silver rules for `config/agent/silver_rules.yml` from the masked bronze profile.
 
 Rules are constrained to the generic rule-type catalog (`RULE_TYPES`). Validation is code: rules must
-pass `load_rules` against the committed contract, are dry-run through `agents.evidence.tools.rule_stats` (the
+pass `load_rules` against the committed contract, are dry-run through `agents.evidence.dry_run.rule_stats` (the
 function behind the `test_rule` tool) on the masked `bronze_agent` view, and the summed affected rows
 of quarantine rules must stay under `quarantine_rate_fail`. Error strings carry counts, rule ids and
 column names only, never data values. Spark is created lazily, so building the spec, rendering and
@@ -19,9 +19,11 @@ import yaml
 from pydantic import BaseModel, field_validator
 
 from agents.core.graph import AgentSpec
-from agents.evidence.profiler import masked_bronze, profile, resolve_pii
+from agents.evidence.dry_run import CannotDryRun, rule_stats
+from agents.evidence.errors import ToolGuardError
+from agents.evidence.profiler import bronze_view, masked_bronze, profile, resolve_pii
 from agents.core.registry import register
-from agents.evidence.tools import CannotDryRun, ToolGuardError, _view, make_tools, rule_stats
+from agents.evidence.tools import make_tools
 from pipeline.orchestration.alerts import load_thresholds
 from pipeline.common.settings import Settings
 from pipeline.silver.contracts import (ContractError, Rule, RuleSet, _referenced, load_contract, load_manual_rules,
@@ -166,7 +168,7 @@ def _dry_runnable(rule: Rule, base: set[str]) -> bool:
 def validate_proposal(spark, proposal: DQProposal, settings: Settings) -> list[str]:
     contract = load_contract(settings.contract_path, settings.wiring_path)
     threshold = float(load_thresholds(settings.thresholds_path)["quarantine_rate_fail"])
-    _view(spark)  # fail closed unless the masked temp view is registered
+    bronze_view(spark)  # fail closed unless the masked temp view is registered
     errs: list[str] = []
     ids = [r.id for r in proposal.rules]
     errs += [f"duplicate rule id {i!r}" for i in sorted({i for i in ids if ids.count(i) > 1})]
