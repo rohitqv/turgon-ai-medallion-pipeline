@@ -387,11 +387,11 @@ def test_promote_blocks_errors_and_incomplete():
 def test_score_dq_recall_narrow_except(spark, monkeypatch):
     df = spark.createDataFrame([Row(row_id="1", cost="-1")])
     planted = [E.Planted("p", [1], "column")]
-    from agents.evidence import tools
+    from agents.evidence import dry_run
 
     def explode(*a, **k):
         raise RuntimeError("unexpected")
-    monkeypatch.setattr(tools, "rule_affected_ids", explode)
+    monkeypatch.setattr(dry_run, "rule_affected_ids", explode)
     with pytest.raises(RuntimeError):
         E.score_dq_recall([rule("r", "range", ["cost"], "flag", sentinels=[-1])], df, planted)
 

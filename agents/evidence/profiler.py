@@ -24,6 +24,7 @@ from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import StringType
 
+from agents.evidence.errors import ToolGuardError
 from pipeline.silver.rule_types import is_null_token
 from pipeline.common.text import normalize_text_col, normalized_hash_col, template_col
 
@@ -198,6 +199,18 @@ def masked_bronze(
     df.createOrReplaceTempView(VIEW)
     _MASKED[VIEW] = frozenset(n for n in pii if not n.startswith("_"))
     return df
+
+
+def bronze_view(spark: SparkSession) -> DataFrame:
+    """The registered masked temp view `bronze_agent`. Fails closed (ToolGuardError) unless it is
+    registered as a temporary view: a same-named table never counts."""
+    try:
+        registered = bool(spark.catalog.getTable(VIEW).isTemporary)  # temp views shadow tables
+    except Exception:
+        registered = False
+    if not registered:
+        raise ToolGuardError(f"temporary view {VIEW} is not registered")
+    return spark.table(VIEW)
 
 
 def _q(name: str) -> Column:

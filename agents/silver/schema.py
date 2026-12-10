@@ -2,7 +2,7 @@
 
 Two modes share one graph spec; `AgentSpec.prompt` picks the generate prompt
 (`generate.md` for "initial", `drift.md` for "drift"). Validation is code, not the LLM: parse
-rates come from `agents.evidence.tools.cast_stats` (the function behind the `test_cast` tool).
+rates come from `agents.evidence.dry_run.cast_stats` (the function behind the `test_cast` tool).
 Spark is created lazily, so building the spec (and approving a proposal) never starts Spark.
 """
 from __future__ import annotations
@@ -18,9 +18,11 @@ from pydantic import BaseModel
 from pyspark.sql.types import StringType, StructField, StructType
 
 from agents.core.graph import AgentSpec
-from agents.evidence.profiler import masked_bronze, profile, resolve_pii
+from agents.evidence.dry_run import cast_stats
+from agents.evidence.errors import ToolGuardError
+from agents.evidence.profiler import bronze_view, masked_bronze, profile, resolve_pii
 from agents.core.registry import register
-from agents.evidence.tools import ToolGuardError, _view, cast_stats, make_tools
+from agents.evidence.tools import make_tools
 import pipeline.bronze.ingest as bronze
 from pipeline.common.settings import Settings
 from pipeline.silver.contracts import (ColumnSpec, SchemaContract, SemanticType, load_contract, load_wiring,
@@ -120,7 +122,7 @@ def validate_proposal(spark, proposal: SchemaProposal, mode: str, current: Schem
             errs += [f"drift not resolved: required column {m!r} is still missing from the candidate file"
                      for m in check_drift(spark, empty, c, None).missing]
 
-    df = _view(spark)  # fail closed unless the masked temp view is registered
+    df = bronze_view(spark)  # fail closed unless the masked temp view is registered
     bronze_cols = {n for n in df.columns if not n.startswith("_")}
     errs += [f"bronze column {b!r} is not covered by any contract column or alias"
              for b in sorted(bronze_cols - set(names))]
